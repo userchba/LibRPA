@@ -158,6 +158,7 @@ public:
                const BlacsCtxtHandler &blacs_ctxt_h, bool store_real_gamma = false);
     //! The optional real Gamma storage is for a consuming Wc calculation.
     //! Other builds keep the complex map contract used by RPA and cRPA.
+    bool is_mf_eigvec_k_distributed() const noexcept { return is_mf_eigvec_k_distributed_; }
     const Chi0QMap &get_chi0_q() const { return chi0_q; }
     const std::map<double, ap_n_map<Matd>> &get_real_gamma_chi0() const { return real_gamma_chi0_; }
     void promote_real_gamma_chi0(double freq);
