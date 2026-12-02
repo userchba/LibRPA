@@ -2908,7 +2908,7 @@ WcFreqQResult compute_Wc_freq_q(
             if (df_headwing == nullptr)
                 throw LIBRPA_RUNTIME_ERROR("Strict 2D complete-Wc requires head/wing data");
             df_headwing->wing_mu_to_lambda(sqrtveig_blacs, desc_nabf_nabf_opt,
-                                           as_size(n_nonsingular));
+                                           as_size(n_nonsingular), &blacs_h);
             // The analytic Gamma-cell average is assembled in the fixed Coulomb
             // eigenbasis. Keep the bare-Ewald square-root eigenvalues in that
             // basis; the ABF-space Wc Coulomb square root above cannot be used
@@ -3109,7 +3109,7 @@ WcFreqQResult compute_Wc_freq_q(
                                                 1, desc_nabf_nabf_opt.desc, C_ZERO,
                                                 chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
                     df_headwing->rewrite_strict_2d_wc(chi0_block, ifreq, desc_nabf_nabf_opt,
-                                                      strict_2d_regular_coulomb_basis);
+                                                      strict_2d_regular_coulomb_basis, &blacs_h);
                     ScalapackConnector::pgemm_f(
                         'N', 'N', n_abf, n_coulomb, n_coulomb, C_ONE, coul_eigen_block.ptr(), 1, 1,
                         desc_nabf_nabf_opt.desc, chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
