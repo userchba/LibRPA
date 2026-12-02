@@ -2255,9 +2255,7 @@ WcFreqQResult compute_Wc_freq_q(
     using global::profiler;
 
     WcFreqQResult Wc_freq_q;
-    const int natom = chi0.atbasis_abf.n_atoms;
     const int n_abf = chi0.atbasis_abf.nb_total;
-    const auto part_range = chi0.atbasis_abf.get_part_range();
 
     const auto &comm_h = blacs_h.comm_h();
 
@@ -2405,39 +2403,6 @@ WcFreqQResult compute_Wc_freq_q(
                  << host_bytes * 1e-6 << endl;
     };
     bool workspace_initialized = false, external_workspace = false;
-
-    const auto atpair_local = librpa_int::dispatch_upper_triangular_tasks(
-        natom, blacs_h.myid, blacs_h.nprows, blacs_h.npcols,
-        blacs_h.myprow, blacs_h.mypcol);
-#ifdef LIBRPA_DEBUG
-    ofs_myid << get_timestamp() << " atpair_local " << atpair_local << endl;
-    ofs_myid << get_timestamp() << " s0_s1 " << s0_s1 << endl;
-#endif
-
-    // IJ pair of Wc to be returned
-    pair<set<int>, set<int>> Iset_Jset_Wc;
-    for (const auto &ap : atpair_local)
-    {
-        Iset_Jset_Wc.first.insert(ap.first);
-        Iset_Jset_Wc.second.insert(ap.second);
-    }
-
-    // Prepare local basis indices for 2D->IJ map
-    int I, iI;
-    map<int, vector<int>> map_lor_v;
-    map<int, vector<int>> map_loc_v;
-    for (int i_lo = 0; i_lo != desc_nabf_nabf.m_loc(); i_lo++)
-    {
-        int i_glo = desc_nabf_nabf.indx_l2g_r(i_lo);
-        chi0.atbasis_abf.get_local_index(i_glo, I, iI);
-        map_lor_v[I].push_back(iI);
-    }
-    for (int i_lo = 0; i_lo != desc_nabf_nabf.n_loc(); i_lo++)
-    {
-        int i_glo = desc_nabf_nabf.indx_l2g_c(i_lo);
-        chi0.atbasis_abf.get_local_index(i_glo, I, iI);
-        map_loc_v[I].push_back(iI);
-    }
 
     vec<double> eigenvalues(n_abf);
     global::profiler.stop("compute_Wc_freq_q_init");
