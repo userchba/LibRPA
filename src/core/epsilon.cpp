@@ -2382,7 +2382,11 @@ struct WcInputCollector
                     for (const auto &[j, block] : rights)
                         tensors[as_int(i)][{as_int(j), qa}] = RI::Tensor<double>(
                             {chi.atbasis_abf[i], chi.atbasis_abf[j]}, block.sptr());
-        if (has_local || real != chi.get_real_gamma_chi0().end()) chi.free_chi0_q(freq, q);
+        if (has_local || real != chi.get_real_gamma_chi0().end())
+        {
+            chi.free_chi0_q(freq, q);
+            release_free_mem();
+        }
         collect(tensors, qa, tile, "epsilon_prepare_chi0_2d_comm_map2", "epsilon_prepare_chi0_2d_collect_block");
     }
 };
