@@ -105,17 +105,17 @@ cmake -B build -DLIBRPA_USE_LIBGDLA=ON \
       -DCMAKE_PREFIX_PATH="/path/to/libgdla;/path/to/libddla"
 ```
 
-Set either switch when launching the driver:
+In `librpa.in`, set `parallel_routing = libgdla` to select LibGDLA for both
+supported contractions. Set `parallel_routing = libri` to select LibRI in
+the same executable. The C and Fortran options provide the corresponding
+`LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
 
-- `LIBRPA_GDLA_CHI0=1` selects LibGDLA's atom-pair χ₀ contraction on the
-  CPU or the configured CUDA or HIP backend. The log prints `LibGDLA Gamma chi0`.
-- `LIBRPA_GDLA_CWCG=1` selects LibGDLA's CWCG contraction. CPU builds use
-  dense blocks with asynchronous panel broadcasts, and CUDA and HIP builds
-  use the GPU contractions. The log prints `LibGDLA Gamma CWCG enabled`.
-
-Each contraction defaults to LibRI independently. Spinor or complex tensors,
-multi-k calculations, and symmetry-reduced real-space sectors also use LibRI.
-Screened interaction and exact exchange keep using their existing backends.
+LibGDLA uses atom pairs for χ₀. CPU CWCG uses dense blocks with asynchronous
+panel broadcasts. CUDA and HIP builds use the GPU contractions. The log
+prints `LibGDLA Gamma chi0` and `LibGDLA Gamma CWCG enabled` for the selected
+stages. Spinor or complex tensors, multi-k calculations, and symmetry-reduced
+real-space sectors use LibRI. Screened interaction and exact exchange keep
+using their existing backends.
 
 (librpa-use-libri-gpu)=
 ### `LIBRPA_USE_LIBRI_GPU`

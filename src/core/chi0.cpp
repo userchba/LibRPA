@@ -51,8 +51,8 @@
 #ifdef LIBRPA_USE_LIBGDLA
 #include <optional>
 #include <gdla/contractions.hpp>
-#include "gdla_backend.h"
 #endif
+#include "gdla_backend.h"
 
 namespace librpa_int {
 
@@ -960,7 +960,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
     if (!band_selection_.empty())
     {
         const bool supported =
-            routing == LIBRPA_ROUTING_LIBRI && !is_mf_eigvec_k_distributed_ &&
+            uses_libri_layout(routing) && !is_mf_eigvec_k_distributed_ &&
             (!use_symmetry_context || qstar_only_symmetry) &&
             (mf.get_n_spinor() == 1 || (mf.get_n_spinor() == 2 && mf.get_n_spins() == 1)) &&
             use_space_time;
@@ -1008,7 +1008,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
         for ( auto R: this->pbc.Rlist )
             Rlist_gf.push_back(R);
 
-        if (routing == LIBRPA_ROUTING_LIBRI)
+        if (uses_libri_layout(routing))
         {
             const auto atpairs_gf = generate_atom_pair_from_nat(natom, true);
             if (comm_h.is_root())
@@ -1184,18 +1184,20 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
 {
     const bool use_soc = mf.get_n_spinor() > 1;
    // int R_tau_size = Rlist_gf.size() * tfg_.size();
-    if (routing == LIBRPA_ROUTING_LIBRI)
+    if (uses_libri_layout(routing))
     {
+        const bool request_gdla = gdla_backend_requested(routing);
         if (comm_h.is_root())
         {
-            std::cout << "Use LibRI for chi0" << std::endl;
+            std::cout << (request_gdla ? "Use LibGDLA for supported chi0 contractions" : "Use LibRI for chi0")
+                      << std::endl;
         }
         if (use_soc)
             build_chi0_q_space_time_LibRI_routing<std::complex<double>>(Cs, atpairs_ABF, abf_shrink,
-                                                                        sinvS, blacs_ctxt_h);
+                                                                        sinvS, blacs_ctxt_h, request_gdla);
         else
             build_chi0_q_space_time_LibRI_routing<double>(Cs, atpairs_ABF, abf_shrink, sinvS,
-                                                          blacs_ctxt_h);
+                                                          blacs_ctxt_h, request_gdla);
     }
     else if (routing == LIBRPA_ROUTING_RTAU)
     {
@@ -2151,7 +2153,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  const std::vector<atpair_t> &atpairs_ABF,
                                                  const AtomicBasis &abf_Cs,
                                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                                 const BlacsCtxtHandler &blacs_ctxt_h)
+                                                 const BlacsCtxtHandler &blacs_ctxt_h,
+                                                 [[maybe_unused]] bool request_gdla)
 {
     using global::profiler;
     using global::lib_printf;
@@ -2297,14 +2300,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::profiler.start("chi0_libri_routing_set_parallel");
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::Polarizability> gdla_rpa;
-    if (gdla_backend_requested(comm_h, "LIBRPA_GDLA_CHI0"))
+    if (request_gdla)
     {
         if constexpr (std::is_same_v<Tdata, double>)
         {
             if (gdla_gamma_grid(pbc) && !use_chi0_rspace_symmetry && natoms > 0)
             {
                 gdla_rpa.emplace();
-                gdla_rpa->use_atom_pairs(atom_nw, atbasis_abf.get_atom_nb_map<int>());
+                gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
 #if defined(LIBRPA_USE_HIP)
                 gdla_rpa->use_gpu();
                 constexpr const char *backend = "HIP";

@@ -717,10 +717,10 @@ void Task::prepare()
                 }
             });
     }
-    if (opts.parallel_routing != LIBRPA_ROUTING_LIBRI &&
+    if (!uses_libri_layout(opts.parallel_routing) &&
         opts.parallel_routing != LIBRPA_ROUTING_AUTO)
     {
-        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri or auto");
+        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri, libgdla, or auto");
     }
     prepared_ = true;
 }

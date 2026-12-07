@@ -87,6 +87,7 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_ROUTING_RTAU = 0              !< Real-space tau decomposition
    integer, parameter, public :: LIBRPA_ROUTING_ATOMPAIR = 1          !< Atom-pair parallelization
    integer, parameter, public :: LIBRPA_ROUTING_LIBRI = 2             !< Use LibRI for RI basis
+   integer, parameter, public :: LIBRPA_ROUTING_LIBGDLA = 3           !< Use LibGDLA contractions
    !> @}
 
    !> @name Time-frequency grid types

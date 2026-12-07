@@ -85,14 +85,14 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
 
     if (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
     {
-        if (routing == LIBRPA_ROUTING_LIBRI)
+        if (uses_libri_layout(routing))
             pds->redistribute_eigvecs_kpara_2d();
         else
             pds->redistribute_eigvecs_kpara();
     }
 
 #ifdef LIBRPA_USE_LIBRI
-    const bool use_blacs = routing == LIBRPA_ROUTING_ATOMPAIR || routing == LIBRPA_ROUTING_LIBRI;
+    const bool use_blacs = routing == LIBRPA_ROUTING_ATOMPAIR || uses_libri_layout(routing);
 #else
     const bool use_blacs = false;
 #endif

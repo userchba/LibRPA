@@ -90,6 +90,7 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_ROUTING_RTAU = 0              !< Real-space tau decomposition
    integer, parameter, public :: LIBRPA_ROUTING_ATOMPAIR = 1          !< Atom-pair parallelization
    integer, parameter, public :: LIBRPA_ROUTING_LIBRI = 2             !< Use LibRI for RI basis
+   integer, parameter, public :: LIBRPA_ROUTING_LIBGDLA = 3           !< Use LibGDLA contractions
    !> @}
 
    !> @name Time-frequency grid types
@@ -1994,7 +1995,7 @@ contains
          case (LIBRPA_ROUTING_AUTO)
          case (LIBRPA_ROUTING_RTAU)
          case (LIBRPA_ROUTING_ATOMPAIR)
-         case (LIBRPA_ROUTING_LIBRI)
+         case (LIBRPA_ROUTING_LIBRI, LIBRPA_ROUTING_LIBGDLA)
          case default
             write(*,*) "Invalid routing parameter:", routing
             error stop

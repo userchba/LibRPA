@@ -94,7 +94,7 @@ private:
                                                const std::vector<atpair_t> &atpairs_ABF,
                                                const AtomicBasis &abf_Cs,
                                                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                               const BlacsCtxtHandler &blacs_ctxt_h);
+                                               const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla);
 
     //! Internal procedure to compute chi0_q in the conventional method, i.e. in frequency domain and reciprocal space
     void build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI &Cs,

@@ -231,7 +231,7 @@ void initialize_ds_atpairs_local(Dataset &ds, LibrpaParallelRouting routing)
             "internal error: routing should be decided before initialize_ds_atpairs_local, not "
             "AUTO");
     }
-    else if (routing == LIBRPA_ROUTING_ATOMPAIR || routing == LIBRPA_ROUTING_LIBRI)
+    else if (routing == LIBRPA_ROUTING_ATOMPAIR || uses_libri_layout(routing))
     {
         auto tri_local_atpair = librpa_int::dispatch_upper_triangular_tasks(
             n_atoms, ds.blacs_h.myid, ds.blacs_h.nprows, ds.blacs_h.npcols, ds.blacs_h.myprow,

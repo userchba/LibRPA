@@ -593,7 +593,7 @@ void Exx::build(const LibrpaParallelRouting routing,
     using global::profiler;
     using global::ofs_myid;
 
-    assert(routing == LIBRPA_ROUTING_LIBRI);
+    assert(uses_libri_layout(routing));
 
     if (this->is_rspace_built_)
     {

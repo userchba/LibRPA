@@ -534,6 +534,7 @@ LibrpaParallelRouting get_parallel_routing(const std::string& routing_str_low)
     if (routing_str_low == "rtau") return LIBRPA_ROUTING_RTAU;
     if (routing_str_low == "atompair") return LIBRPA_ROUTING_ATOMPAIR;
     if (routing_str_low == "libri") return LIBRPA_ROUTING_LIBRI;
+    if (routing_str_low == "libgdla") return LIBRPA_ROUTING_LIBGDLA;
     throw std::runtime_error("Unknown parallel routing string: " + routing_str_low);
 }
 
@@ -543,6 +544,7 @@ std::string get_routing_string(LibrpaParallelRouting routing)
     if (routing == LIBRPA_ROUTING_ATOMPAIR) return "atompair";
     if (routing == LIBRPA_ROUTING_RTAU) return "rtau";
     if (routing == LIBRPA_ROUTING_LIBRI) return "libri";
+    if (routing == LIBRPA_ROUTING_LIBGDLA) return "libgdla";
     return "unset";
 }
 

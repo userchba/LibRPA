@@ -56,7 +56,9 @@ typedef struct
 
     //! Scheme of parallelization.
     /*!
-     * Available driver values: `auto`, `atompair`, `rtau`, `libri`.
+     * Available driver values: `auto`, `atompair`, `rtau`, `libri`, `libgdla`.
+     * With an enabled LibGDLA build, `libgdla` selects LibGDLA for supported
+     * real Gamma-point chi0 and GW contractions and uses the LibRI tensor layout.
      *
      * @par Default
      * LIBRPA_ROUTING_AUTO
