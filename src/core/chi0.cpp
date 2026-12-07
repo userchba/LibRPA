@@ -48,6 +48,11 @@
 #include <array>
 #include <map>
 
+#ifdef LIBRPA_USE_LIBGDLA
+#include <optional>
+#include <gdla/contractions.hpp>
+#include "gdla_backend.h"
+#endif
 
 namespace librpa_int {
 
@@ -2289,18 +2294,59 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
     RI::RPA<int, int, 3, Tdata> rpa;
-#ifdef __GPU_RI
-    rpa.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    rpa.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
     global::profiler.start("chi0_libri_routing_set_parallel");
-#ifndef __GPU_RI
-    rpa.lri.parallel =
-        std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw);
+#ifdef LIBRPA_USE_LIBGDLA
+    std::optional<gdla::contractions::Polarizability> gdla_rpa;
+    if (gdla_backend_requested(comm_h, "LIBRPA_GDLA_CHI0"))
+    {
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (gdla_gamma_grid(pbc) && !use_chi0_rspace_symmetry && natoms > 0)
+            {
+                gdla_rpa.emplace();
+                gdla_rpa->use_atom_pairs(atom_nw, atbasis_abf.get_atom_nb_map<int>());
+#if defined(LIBRPA_USE_HIP)
+                gdla_rpa->use_gpu();
+                constexpr const char *backend = "HIP";
+#elif defined(LIBRPA_USE_CUDA)
+                gdla_rpa->use_gpu();
+                constexpr const char *backend = "CUDA";
+#else
+                constexpr const char *backend = "CPU";
 #endif
-    rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                gdla_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                gdla_rpa->set_symmetry(false, {});
+                printf_comm_root(comm_h, "LibGDLA Gamma chi0 layout=pair backend=%s\n", backend);
+            }
+        }
+        if (!gdla_rpa)
+            printf_comm_root(comm_h, "Using LibRI chi0 for this calculation's tensor or symmetry settings\n");
+    }
+    if (!gdla_rpa)
+#endif
+    {
+#ifdef __GPU_RI
+        rpa.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
+#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
+        rpa.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
+#endif
+#ifndef __GPU_RI
+        rpa.lri.parallel =
+            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw);
+#endif
+        rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+    }
     global::profiler.stop("chi0_libri_routing_set_parallel");
+    const auto with_chi0_solver = [&](const auto &operation) -> decltype(auto) {
+#ifdef LIBRPA_USE_LIBGDLA
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (gdla_rpa)
+                return operation(*gdla_rpa);
+        }
+#endif
+        return operation(rpa);
+    };
     const auto libri_chi0_irreducible_sector =
         use_chi0_rspace_symmetry ? convert_symmetry_irreducible_sector_to_libri_chi0(
                                        this->symmetry_context.irreducible_sector, period_array)
@@ -2312,7 +2358,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 "Reducing chi0 real-space blocks with symmetry irreducible sectors\n");
         rpa.set_symmetry(true, libri_chi0_irreducible_sector);
     }
-    // rpa.chi0s is still produced on the global LibRI communicator.  The q/uhap
+    // Both solvers produce chi0s on the same full communicator. The q/uhap
     // split narrows the requested atom pairs first; once Cs/Gs are scoped to the
     // two-level groups, this is the communicator boundary to switch.
     const MPI_Comm chi0_collect_comm = comm_h.comm;
@@ -2363,7 +2409,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         rpa.set_Cs(data_libri, libri_threshold_C);
     }
     else
-        rpa.set_Cs(Cs.data_libri, libri_threshold_C);
+        with_chi0_solver([&](auto &solver) { solver.set_Cs(Cs.data_libri, libri_threshold_C); });
 
     // Cs_libri.clear();
     // librpa_int::utils::release_free_mem();
@@ -2508,21 +2554,25 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             for (auto &[JR, tensor] : blocks)
                                 for (auto &value : *tensor.data) value = std::conj(value);
                     global::profiler.start("chi0_set_Gs");
-                    rpa.set_Gs_pos(gf_po_libri, libri_threshold_G);
-                    rpa.set_Gs_neg(gf_ne_libri, libri_threshold_G);
+                    with_chi0_solver([&](auto &solver) {
+                        solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
+                        solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);
+                    });
                     global::profiler.stop("chi0_set_Gs");
                     global::profiler.start("chi0_cal_entry_wait", LIBRPA_VERBOSE_DEBUG);
                     comm_h.barrier();
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    rpa.cal_chi0s();
+                    with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
                     global::ofs_myid << "rpa.cal_chi0s finished, tau = " << tau << "\n";
 
                     global::profiler.start("chi0_libri_routing_free_gf");
-                    rpa.free_Gs_neg();
-                    rpa.free_Gs_pos();
+                    with_chi0_solver([](auto &solver) {
+                        solver.free_Gs_neg();
+                        solver.free_Gs_pos();
+                    });
                     global::profiler.stop("chi0_libri_routing_free_gf");
 
                     global::profiler.start("chi0_collect_entry_wait", LIBRPA_VERBOSE_DEBUG);
@@ -2530,6 +2580,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_collect_entry_wait");
                     // collect chi0 on selected atpairs and, for q/uhap split, selected R vectors
                     global::profiler.start("chi0_libri_routing_collect_Rs", "Collect R blocks");
+                    auto &local_chi0s = with_chi0_solver([](auto &solver) -> auto & { return solver.chi0s; });
                     if (comm_h.nprocs > 1)
                     {
                         if (use_chi0_rspace_symmetry)
@@ -2546,10 +2597,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                              << ", padding_request = " << padding_request << "\n";
                             const Chi0CollectMap<Tdata> tmp_chi0 =
                                 collect_chi0_map2<Tdata>(
-                                    chi0_collect_comm, rpa.chi0s, request);
+                                    chi0_collect_comm, local_chi0s, request);
                             if (!padding_request)
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else if (use_q_uhap_split)
                         {
@@ -2565,19 +2616,19 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                              << ", padding_request = " << padding_request << "\n";
                             const Chi0CollectMap<Tdata> tmp_chi0 =
                                 collect_chi0_map2<Tdata>(
-                                    chi0_collect_comm, rpa.chi0s, request);
+                                    chi0_collect_comm, local_chi0s, request);
                             if (!padding_request)
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else if (use_byte_collect_chunks)
                         {
-                            // Move, not copy, the freshly computed rpa.chi0s blocks into the
+                            // Move, not copy, the freshly computed local_chi0s blocks into the
                             // byte-budget chunks.  selected_chunks[ichunk] is cleared immediately
                             // after communication, so peak memory is roughly one communication
                             // chunk plus the accumulated locally owned result.
                             auto selected_chunks =
-                                split_chi0_map_by_collect_plan<Tdata>(byte_collect_plan, rpa.chi0s);
+                                split_chi0_map_by_collect_plan<Tdata>(byte_collect_plan, local_chi0s);
                             const auto nchunks = byte_collect_plan.nchunks();
                             for (std::size_t ichunk = 0; ichunk != nchunks; ++ichunk)
                             {
@@ -2632,7 +2683,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 const auto end = std::min(begin + s0_chunk, s0_all.size());
                                 for (auto i = begin; i != end; ++i)
                                     chunk_s0.insert(s0_all[i]);
-                                auto selected = take_chi0_collect_s0_chunk<Tdata>(rpa.chi0s, chunk_s0);
+                                auto selected = take_chi0_collect_s0_chunk<Tdata>(local_chi0s, chunk_s0);
                                 global::ofs_myid << "chi0_libri_routing_collect_Rs s0_chunk "
                                                  << (ichunk + 1) << " selected_blocks = "
                                  << get_num_keys(selected)
@@ -2647,21 +2698,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 selected.clear();
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
                             }
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else
                         {
                             const Chi0CollectMap<Tdata> tmp_chi0 =
-                                collect_chi0_map2_first<Tdata>(chi0_collect_comm, rpa.chi0s, s0_s1);
+                                collect_chi0_map2_first<Tdata>(chi0_collect_comm, local_chi0s, s0_s1);
                             accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                     }
                     else
                     {
                         // Single MPI task, no need to perform communication.
-                        accumulate_chi0_collect_map(chi0s_IJR, rpa.chi0s);
-                        rpa.chi0s.clear();
+                        accumulate_chi0_collect_map(chi0s_IJR, local_chi0s);
+                        local_chi0s.clear();
                     }
                     global::profiler.stop("chi0_libri_routing_collect_Rs");
                 }

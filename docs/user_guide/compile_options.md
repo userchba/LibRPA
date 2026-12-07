@@ -94,8 +94,8 @@ head and RPA calculations without an analytic wing remain available without LibR
 (librpa-use-libgdla)=
 ### `LIBRPA_USE_LIBGDLA`
 
-Builds an optional LibGDLA backend for the CWCG contraction in real
-Gamma-point G₀W₀. Install LibGDLA with the `GW::use_dense_panels` API
+Builds optional LibGDLA backends for real Gamma-point χ₀ and the CWCG
+contraction in G₀W₀. Install LibGDLA with the `GW::use_dense_panels` API
 and build both projects against the same LibRI headers and BLAS provider.
 When LibRPA also uses LibDDLA, set `LIBDDLA_PATH` to the installation used
 to build LibGDLA.
@@ -105,15 +105,17 @@ cmake -B build -DLIBRPA_USE_LIBGDLA=ON \
       -DCMAKE_PREFIX_PATH="/path/to/libgdla;/path/to/libddla"
 ```
 
-Set `LIBRPA_GDLA_CWCG=1` when launching the driver. With this setting, CPU
-builds use dense blocks with asynchronous panel broadcasts. CUDA and HIP
-builds use LibGDLA's GPU contractions. LibRPA prints
-`LibGDLA Gamma CWCG enabled` when it selects the backend.
+Set either switch when launching the driver:
 
-Without the environment variable, this build uses LibRI. Spinor or complex
-tensors, multi-k calculations, and irreducible real-space self-energy
-sectors also use LibRI. The response, screened interaction, and exact
-exchange keep using their existing backends.
+- `LIBRPA_GDLA_CHI0=1` selects LibGDLA's atom-pair χ₀ contraction on the
+  CPU or the configured CUDA or HIP backend. The log prints `LibGDLA Gamma chi0`.
+- `LIBRPA_GDLA_CWCG=1` selects LibGDLA's CWCG contraction. CPU builds use
+  dense blocks with asynchronous panel broadcasts, and CUDA and HIP builds
+  use the GPU contractions. The log prints `LibGDLA Gamma CWCG enabled`.
+
+Each contraction defaults to LibRI independently. Spinor or complex tensors,
+multi-k calculations, and symmetry-reduced real-space sectors also use LibRI.
+Screened interaction and exact exchange keep using their existing backends.
 
 (librpa-use-libri-gpu)=
 ### `LIBRPA_USE_LIBRI_GPU`

@@ -62,10 +62,9 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #endif
 
 #ifdef LIBRPA_USE_LIBGDLA
-#include <cstdlib>
 #include <optional>
-#include <string_view>
 #include <gdla/contractions.hpp>
+#include "gdla_backend.h"
 #endif
 
 namespace librpa_int
@@ -1818,21 +1817,11 @@ void G0W0::build_spacetime(
     const bool use_input_sigc_symmetry =
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
-    // Use the same route on every rank, including ranks with no local tensor blocks.
-    int request_gdla = 0;
-    if (comm_h.is_root())
-    {
-        const char *value = std::getenv("LIBRPA_GDLA_CWCG");
-        request_gdla = value && std::string_view(value) == "1";
-    }
-    MPI_Bcast(&request_gdla, 1, MPI_INT, 0, comm_h.comm);
     std::optional<gdla::contractions::GW> gw_gdla;
-    if (request_gdla)
+    if (gdla_backend_requested(comm_h, "LIBRPA_GDLA_CWCG"))
     {
         const auto time_nodes = tfg.get_time_nodes();
-        const bool gamma = pbc.period_array == std::array<int, 3>{1, 1, 1}
-                        && pbc.kfrac_list.size() == 1 && is_gamma_point(pbc.kfrac_list.front());
-        const bool supported = gamma && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
+        const bool supported = gdla_gamma_grid(pbc) && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
                             && std::all_of(time_nodes.begin(), time_nodes.end(), [](double t) { return t > 0.0; });
         if (supported)
         {
