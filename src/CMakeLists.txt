@@ -27,6 +27,22 @@ set_target_properties(rpa_lib PROPERTIES
 
 target_link_libraries(rpa_lib PRIVATE ${LIBRPA_GREENX_TARGET})
 
+if(LIBRPA_USE_LIBGDLA)
+  if(LIBRPA_BUNDLED_DDLA_PROJECT_TARGET)
+    message(FATAL_ERROR "Set LIBDDLA_PATH to the same installed LibDDLA used to build LibGDLA")
+  endif()
+  # Resolve the tensor headers from the same paths as LibRPA.
+  if(LibRI_INCLUDE_DIR)
+    set(LIBRI_INCLUDE_DIR "${LibRI_INCLUDE_DIR}")
+  endif()
+  if(Cereal_INCLUDE_DIR)
+    set(CEREAL_INCLUDE_DIR "${Cereal_INCLUDE_DIR}")
+  endif()
+  find_package(LibGDLA CONFIG REQUIRED)
+  target_link_libraries(rpa_lib PRIVATE gdla::gdla)
+  target_compile_definitions(rpa_lib PRIVATE LIBRPA_USE_LIBGDLA)
+endif()
+
 if(LIBRPA_ELPA_TARGET)
   # Public LibRPA headers include ELPA declarations, so consumers need the
   # selected ELPA target's include directories as part of the interface.
