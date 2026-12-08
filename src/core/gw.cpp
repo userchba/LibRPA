@@ -70,6 +70,35 @@ namespace librpa_int
 
 using std::vector;
 
+#ifdef LIBRPA_USE_LIBGDLA
+// The Gamma tuning APIs are optional across LibGDLA packages.
+template <typename Solver>
+static auto configure_gdla_cpu_panels(Solver &solver, int)
+    -> decltype(solver.use_dense_panels(8), void())
+{
+    solver.use_dense_panels(8);
+}
+
+template <typename Solver>
+static void configure_gdla_cpu_panels(Solver &, long)
+{
+}
+
+template <typename Solver, typename Result>
+static auto try_gdla_paired_sigmas(Solver &solver, const std::array<std::string, 2> &signs,
+                                  Result &result, int)
+    -> decltype(solver.try_cal_Sigmas_pair("", "", signs, result))
+{
+    return solver.try_cal_Sigmas_pair("", "", signs, result);
+}
+
+template <typename Solver, typename Result>
+static bool try_gdla_paired_sigmas(Solver &, const std::array<std::string, 2> &, Result &, long)
+{
+    return false;
+}
+#endif
+
 static int infer_target_n_bands(
     const MpiCommHandler &comm_h,
     const std::map<int, std::map<int, std::map<int, ComplexMatrix>>> &wfc_target,
@@ -1808,26 +1837,29 @@ void G0W0::build_spacetime(
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
+    const bool periodic_gdla = gdla_periodic_grid(pbc);
     if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
     {
         const auto time_nodes = tfg.get_time_nodes();
-        const bool supported = gdla_gamma_grid(pbc) && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
+        const bool supported = (periodic_gdla || gdla_gamma_grid(pbc))
+                            && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
                             && std::all_of(time_nodes.begin(), time_nodes.end(), [](double t) { return t > 0.0; });
         if (supported)
         {
             gw_gdla.emplace();
             const auto naux = atbasis_abf.get_atom_nb_map<int>();
             gw_gdla->use_gpu(use_gpu);
-            if (use_gpu && comm_h.nprocs > 1)
+            if (periodic_gdla || (use_gpu && comm_h.nprocs > 1))
                 gw_gdla->use_atom_pairs(atom_nw, naux);
             else
                 gw_gdla->use_dense_blocks(atom_nw, naux);
-            if (!use_gpu)
-                gw_gdla->use_dense_panels(8);
+            if (!periodic_gdla && !use_gpu)
+                configure_gdla_cpu_panels(*gw_gdla, 0);
             gw_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
             gw_gdla->set_symmetry(false, {});
             gw_gdla->set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
-            printf_comm_root(comm_h, "LibGDLA Gamma CWCG enabled (%s, %d MPI ranks)\n",
+            printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks)\n",
+                             periodic_gdla ? "periodic" : "Gamma",
                              gdla_contraction_device(use_gpu), comm_h.nprocs);
         }
         else
@@ -2203,7 +2235,7 @@ void G0W0::build_spacetime(
 
                         std::array<gdla::contractions::Native, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
-                        if (!gw_gdla->try_cal_Sigmas_pair("", "", signs, sigma))
+                        if (periodic_gdla || !try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0))
                         {
                             for (std::size_t sign = 0; sign < signs.size(); ++sign)
                             {

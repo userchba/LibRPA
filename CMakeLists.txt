@@ -25,7 +25,7 @@ set(LIBRPA_DRIVER_NAME         "chi0_main.exe")
 # - `LIBRPA_USE_` for thirdparty/external components
 # - `LIBRPA_ENABLE_` for internal components (binding, test, ...)
 option(LIBRPA_USE_LIBRI            "Use LibRI for tensor contraction in LibRPA" ON)
-option(LIBRPA_USE_LIBGDLA          "Build optional LibGDLA real Gamma chi0 and GW contractions" OFF)
+option(LIBRPA_USE_LIBGDLA          "Build optional LibGDLA real Gamma and periodic chi0 and GW contractions" OFF)
 option(LIBRPA_USE_LIBRI_GPU        "Use GPU tensor contractions in LibRI" OFF)
 option(LIBRPA_USE_ELPA             "Use ELPA for distributed eigensolvers" OFF)
 option(LIBRPA_ENABLE_TEST          "Flag to build LibRPA tests" ON)

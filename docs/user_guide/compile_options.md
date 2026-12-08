@@ -94,9 +94,10 @@ head and RPA calculations without an analytic wing remain available without LibR
 (librpa-use-libgdla)=
 ### `LIBRPA_USE_LIBGDLA`
 
-Builds optional LibGDLA backends for real Gamma-point χ₀ and the CWCG
-contraction in G₀W₀. Install LibGDLA with the `GW::use_dense_panels` API
-and build both projects against the same LibRI headers and BLAS provider.
+Builds optional LibGDLA backends for real Γ-point and periodic χ₀ and CWCG
+contractions in G₀W₀. Install LibGDLA with `PeriodicPolarizability` and
+the periodic atom-pair `GW` interface. Build both projects against the same
+LibRI headers and BLAS provider.
 When LibRPA also uses LibDDLA, set `LIBDDLA_PATH` to the installation used
 to build LibGDLA.
 
@@ -110,13 +111,14 @@ supported contractions. Set `parallel_routing = libri` to select LibRI in
 the same executable. The C and Fortran options provide the corresponding
 `LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
 
-LibGDLA uses atom pairs for χ₀. CPU CWCG uses dense blocks with asynchronous
-panel broadcasts. In CUDA and HIP builds, `use_gpu` selects the device for
-these contractions. The log
-prints `LibGDLA Gamma chi0` and `LibGDLA Gamma CWCG enabled` for the selected
-stages. Spinor or complex tensors, multi-k calculations, and symmetry-reduced
-real-space sectors use LibRI. Screened interaction and exact exchange keep
-using their existing backends.
+For Γ-point calculations, LibGDLA uses atom pairs for χ₀ and dense blocks
+for CPU CWCG. The available LibGDLA build determines support for
+asynchronous panels and paired-sign GPU CWCG. On a multi-k BvK grid,
+both contractions use periodic atom-pair blocks keyed by the atoms and
+their relative cell. In CUDA and HIP builds, `use_gpu` selects the device.
+The log identifies the selected Γ-point or periodic solver for each stage.
+Spinor or complex tensors and symmetry-reduced real-space sectors use
+LibRI. Screened interaction and exact exchange use their existing backends.
 
 (librpa-use-libri-gpu)=
 ### `LIBRPA_USE_LIBRI_GPU`

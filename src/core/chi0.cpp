@@ -2299,11 +2299,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::profiler.start("chi0_libri_routing_set_parallel");
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::Polarizability> gdla_rpa;
+    std::optional<gdla::contractions::PeriodicPolarizability<double>> gdla_periodic_rpa;
     if (request_gdla)
     {
         if constexpr (std::is_same_v<Tdata, double>)
         {
-            if (gdla_gamma_grid(pbc) && !use_chi0_rspace_symmetry && natoms > 0)
+            if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_periodic_grid(pbc))
+            {
+                gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
+                gdla_periodic_rpa->use_gpu(use_gpu);
+                gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s\n",
+                                 gdla_contraction_device(use_gpu));
+            }
+            else if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_gamma_grid(pbc))
             {
                 gdla_rpa.emplace();
                 gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
@@ -2314,10 +2323,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                  gdla_contraction_device(use_gpu));
             }
         }
-        if (!gdla_rpa)
+        if (!gdla_rpa && !gdla_periodic_rpa)
             printf_comm_root(comm_h, "Using LibRI chi0 for this calculation's tensor or symmetry settings\n");
     }
-    if (!gdla_rpa)
+    if (!gdla_rpa && !gdla_periodic_rpa)
 #endif
     {
         const bool libri_gpu = configure_libri_contraction_device(rpa.lri, atom_nw, use_gpu);
@@ -2331,6 +2340,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         {
             if (gdla_rpa)
                 return operation(*gdla_rpa);
+            if (gdla_periodic_rpa)
+                return operation(*gdla_periodic_rpa);
         }
 #endif
         return operation(rpa);
@@ -2346,7 +2357,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 "Reducing chi0 real-space blocks with symmetry irreducible sectors\n");
         rpa.set_symmetry(true, libri_chi0_irreducible_sector);
     }
-    // Both solvers produce chi0s on the same full communicator. The q/uhap
+    // The solvers produce chi0s on the same full communicator. The q/uhap
     // split narrows the requested atom pairs first; once Cs/Gs are scoped to the
     // two-level groups, this is the communicator boundary to switch.
     const MPI_Comm chi0_collect_comm = comm_h.comm;
