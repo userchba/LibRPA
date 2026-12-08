@@ -197,7 +197,11 @@ The same switch controls supported LibRI and LibGDLA tensor contractions,
 EXX and self-energy matrix operations, and mean-field matrix operations.
 Its default follows device availability. The input key
 `use_gpu_replace_scalapack` is accepted as an alias for `use_gpu` and has
-the same unified behavior. When both keys are given, `use_gpu` takes precedence.
+the same unified behavior. A valid `use_gpu` takes precedence over the alias.
+The driver warns about malformed values and prints the effective setting.
+It corrects `flase` to `false` and uses the detected default for `ture`.
+Other malformed values use a valid legacy alias when available, or the
+detected default.
 The C and Fortran option field is `use_gpu` in the existing ABI slot.
 
 For GPU matrix operations and screened Coulomb:
