@@ -54,7 +54,7 @@ LibrpaOptions workflow_options()
 {
     LibrpaOptions options;
     librpa_init_options(&options);
-    options.use_gpu_replace_scalapack = LIBRPA_SWITCH_OFF;
+    options.use_gpu = LIBRPA_SWITCH_OFF;
     options.use_shrink_abfs = LIBRPA_SWITCH_OFF;
     options.sqrt_coulomb_threshold = 0;
     std::strcpy(options.linear_algorithm, "ddla");
@@ -66,7 +66,7 @@ void select_workflow_policy(CrpaContext& context)
 {
     if (!workflow_policy_requested()) return;
     const auto options = workflow_options();
-    context.use_gpu_replace_scalapack = options.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON;
+    context.use_gpu = options.use_gpu == LIBRPA_SWITCH_ON;
     context.eigensolver_method = options.eigensolver_method;
     context.linear_algorithm = options.linear_algorithm;
 }
@@ -738,16 +738,16 @@ struct Fixture
                                  ds.vq, chi, {}, {}};
             const auto options = workflow_options();
             auto selected = make_crpa_context(task, options);
-            if (selected.use_gpu_replace_scalapack || selected.linear_algorithm != "ddla" ||
+            if (selected.use_gpu || selected.linear_algorithm != "ddla" ||
                 selected.eigensolver_method != "scalapack")
                 throw std::runtime_error("cRPA task factory dropped its resolved CPU DDLA policy");
             // Metadata-only check of the GPU policy, without invoking a GPU
             // solve or allocating another numerical resource in this CPU test.
             auto gpu_options = options;
-            gpu_options.use_gpu_replace_scalapack = LIBRPA_SWITCH_ON;
+            gpu_options.use_gpu = LIBRPA_SWITCH_ON;
             std::strcpy(gpu_options.eigensolver_method, "ddla");
             const auto gpu_context = make_crpa_context(task, gpu_options);
-            if (!gpu_context.use_gpu_replace_scalapack || gpu_context.linear_algorithm != "ddla" ||
+            if (!gpu_context.use_gpu || gpu_context.linear_algorithm != "ddla" ||
                 gpu_context.eigensolver_method != "ddla")
                 throw std::runtime_error("cRPA task factory dropped its requested GPU policy");
             return selected;
@@ -810,7 +810,7 @@ struct Fixture
                       << " owner=borrowed"
                       << " cpu_owner_before=" << had_cpu_owner
                       << " linear=" << context.linear_algorithm << " eigen=" << context.eigensolver_method
-                      << " gpu=" << context.use_gpu_replace_scalapack
+                      << " gpu=" << context.use_gpu
                       << " components=" << components << " bands=" << bands
                       << " projection_reached=1 mixed_marker=" << mixed_marker
                       << " workflow_measured=1 seconds=" << seconds
@@ -991,14 +991,14 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     raw.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
     raw.gf_threshold = raw.libri_chi0_threshold_C = raw.libri_chi0_threshold_G = 0;
     raw.sqrt_coulomb_threshold = 0;
-    raw.use_gpu_replace_scalapack = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    raw.use_gpu = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     std::strcpy(raw.linear_algorithm, gpu ? "scalapack" : "ddla");
     std::strcpy(raw.eigensolver_method, "scalapack");
     const auto original_raw = raw;
     LibrpaQsgwControls qsgw_controls;
     librpa_init_qsgw_controls(&qsgw_controls);
     const auto unchanged_options = [&] {
-        if (raw.use_gpu_replace_scalapack != original_raw.use_gpu_replace_scalapack ||
+        if (raw.use_gpu != original_raw.use_gpu ||
             std::strcmp(raw.linear_algorithm, original_raw.linear_algorithm) ||
             std::strcmp(raw.eigensolver_method, original_raw.eigensolver_method))
             throw std::runtime_error("Public cRPA modified caller-owned raw backend options");
@@ -1008,7 +1008,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     // public boundary. Without resolution, model preparation can succeed or
     // downstream code fails for an unrelated reason, so omission is detected.
     auto unsupported = raw;
-    unsupported.use_gpu_replace_scalapack = LIBRPA_SWITCH_ON;
+    unsupported.use_gpu = LIBRPA_SWITCH_ON;
     std::strcpy(unsupported.linear_algorithm, "scalapack");
     const auto reject_gpu = [&](auto call) {
         bool rejected = false;
@@ -1018,7 +1018,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
         }
         catch (const std::exception& error)
         {
-            rejected = std::string(error.what()).find("use_gpu_replace_scalapack requires a CUDA/HIP build with DDLA") != std::string::npos;
+            rejected = std::string(error.what()).find("use_gpu requires a CUDA/HIP build with DDLA") != std::string::npos;
         }
         if (!rejected) throw std::runtime_error("Public cRPA boundary did not resolve unsupported raw GPU options");
     };
@@ -1035,7 +1035,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     catch (const std::exception& error)
     {
         qsgw_rejected = std::string(error.what()).find(
-            "use_gpu_replace_scalapack requires a CUDA/HIP build with DDLA") != std::string::npos;
+            "use_gpu requires a CUDA/HIP build with DDLA") != std::string::npos;
     }
     if (!qsgw_rejected)
         throw std::runtime_error("Public QSGW task creation did not resolve unsupported raw GPU options");

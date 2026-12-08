@@ -111,7 +111,8 @@ the same executable. The C and Fortran options provide the corresponding
 `LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
 
 LibGDLA uses atom pairs for χ₀. CPU CWCG uses dense blocks with asynchronous
-panel broadcasts. CUDA and HIP builds use the GPU contractions. The log
+panel broadcasts. In CUDA and HIP builds, `use_gpu` selects the device for
+these contractions. The log
 prints `LibGDLA Gamma chi0` and `LibGDLA Gamma CWCG enabled` for the selected
 stages. Spinor or complex tensors, multi-k calculations, and symmetry-reduced
 real-space sectors use LibRI. Screened interaction and exact exchange keep
@@ -125,10 +126,10 @@ This option enables GPU-accelerated LibRI tensor contractions. It requires [`LIB
 [`LIBRPA_USE_HIP`](#librpa-use-hip) to be enabled.
 
 CPU and GPU builds use the same resolved LibRI headers.
-With this option enabled, LibRPA defines `__GPU_RI` and `__DDLA_RI` and selects
-LibRI's GPU calculation mode for RPA, EXX, and GW tensor contractions. LibDDLA
-uses the selected CUDA or HIP backend. With this option disabled, LibRI tensor
-contractions remain on the CPU even if CUDA or HIP is enabled for other operations.
+With this option enabled, LibRPA defines `__GPU_RI` and `__DDLA_RI` to compile
+LibRI's GPU contraction support. At runtime, `use_gpu` selects CPU or GPU for
+RPA, EXX, and GW tensor contractions. LibDDLA uses the selected CUDA or HIP
+backend. Builds with this capability disabled use CPU for LibRI contractions.
 
 When an external `LIBRI_INCLUDE_DIR` is supplied, its headers must support
 `__GPU_RI`, the DDLA backend, and `RI::LRI_Cal_Mode::GPU`.
@@ -162,7 +163,7 @@ They require host BLAS/LAPACK and MPI, but no GPU toolkit. Use
 
 `linear_algorithm = scalapack|ddla` separately selects distributed screened-Coulomb
 GEMM and LU/Cholesky operations dispatched through `LaConnector`, including
-the shared matrix-power reconstruction. With `use_gpu_replace_scalapack = false`, DDLA
+the shared matrix-power reconstruction. With `use_gpu = false`, DDLA
 uses its CPU interface. Unit-offset Cholesky factorization and solves use DDLA
 on both square and rectangular process grids. CPU submatrix operations with
 non-unit offsets retain the native route where the DDLA wrapper cannot
@@ -183,7 +184,7 @@ The filtered head/wing projection and screened-interaction transformations
 dispatched through `LaConnector` follow the selected backend. Matrix
 redistribution through `pgemr2d` remains native.
 
-`use_gpu_replace_scalapack = true` requires a CUDA/HIP build. It promotes
+`use_gpu = true` requires a CUDA/HIP build. It promotes
 ScaLAPACK linear operations to DDLA and a ScaLAPACK eigensolver choice to ELPA.
 When ELPA is not built, DDLA's GPU eigensolver is used instead. An explicitly
 chosen DDLA or ELPA eigensolver is retained when available. ELPA must support
@@ -192,13 +193,17 @@ For a managed CUDA ELPA source build, enable its GPU kernels, for example
 `-DLIBRPA_ELPA_CONFIGURE_ARGS="--enable-nvidia-gpu-kernels --with-cuda-path=/path/to/cuda --with-NVIDIA-GPU-compute-capability=sm_80"`.
 Use the corresponding AMD GPU build options for HIP, or supply a matching
 GPU-enabled external ELPA installation.
-This existing switch also controls GPU EXX, mean-field and self-energy matrix
-operations. Its default follows device availability.
+The same switch controls supported LibRI and LibGDLA tensor contractions,
+EXX and self-energy matrix operations, and mean-field matrix operations.
+Its default follows device availability. The input key
+`use_gpu_replace_scalapack` is accepted as an alias for `use_gpu` and has
+the same unified behavior. When both keys are given, `use_gpu` takes precedence.
+The C and Fortran option field is `use_gpu` in the existing ABI slot.
 
 For GPU matrix operations and screened Coulomb:
 
 ```text
-use_gpu_replace_scalapack = true
+use_gpu = true
 linear_algorithm = scalapack
 eigensolver_method = scalapack
 ```

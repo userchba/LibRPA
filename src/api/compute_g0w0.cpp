@@ -444,7 +444,7 @@ void ensure_band_sigc_ks_blacs(librpa_int::Dataset &ds, const LibrpaOptions &opt
     ds.p_g0w0->build_sigc_matrix_KS_band_blacs(ds.mf_band.get_eigenvectors(),
                                                ds.kfrac_band_list,
                                                bvk_remap, ds.blacs_h,
-                                               opts.use_gpu_replace_scalapack,
+                                               opts.use_gpu,
                                                &iks_output);
     ds.is_band_calc_done = true;
 }
@@ -755,7 +755,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         profiler.stop("ft_vq_cut");
 
         profiler.start("g0w0_exx_real_work");
-        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated);
+        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated,
+                          opts.use_gpu == LIBRPA_SWITCH_ON);
         // pds->p_exx->build_KS_kgrid_blacs(pds->blacs_h);
         profiler.stop("g0w0_exx_real_work");
         profiler.stop("g0w0_exx");
@@ -798,7 +799,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
     chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
-               basis_aux_chi0, sinvS_chi0, pds->blacs_h);
+               basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
     profiler.stop("chi0_build");
     pds->comm_h.barrier();
     if (on_response) on_response(chi0.get_chi0_q());
@@ -893,7 +894,7 @@ void librpa_int::api::build_gw_sigma_for_task(
         opts.replace_w_head == LIBRPA_SWITCH_ON,
         opts.option_dielect_func, epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h,
         wc_desc_abf, debug, opts.output_dir,
-        opts.use_gpu_replace_scalapack, opts.eigensolver_method, opts.linear_algorithm);
+        opts.use_gpu, opts.eigensolver_method, opts.linear_algorithm);
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         Wc_freq_q_atom_pair;
@@ -959,7 +960,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs
             ? &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb
                                               : pds->desc_wfc_kb_full)
-            : nullptr);
+            : nullptr,
+        opts.use_gpu == LIBRPA_SWITCH_ON);
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 
@@ -999,7 +1001,7 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
     }
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
-    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu_replace_scalapack);
+    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)
@@ -1157,7 +1159,7 @@ void librpa_get_g0w0_spectral_function_kgrid(
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
     pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h,
-                                                  opts.use_gpu_replace_scalapack);
+                                                  opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)

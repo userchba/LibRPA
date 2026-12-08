@@ -1316,9 +1316,9 @@ void Task::run()
                 dataset->p_g0w0->output_sigc_ks_mat_kf);
             ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, reference);
             dataset->p_exx->build_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
         }
         const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
         const SigmaMatrixMap sigma =
@@ -1341,10 +1341,10 @@ void Task::run()
                     dataset->p_g0w0->output_sigc_ks_mat_kf);
                 dataset->p_exx->build_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
                 dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             }
             sigma_band =
                 collect_sigma_root(*dataset->p_g0w0, *band_reference, frequencies, dataset->comm_h);

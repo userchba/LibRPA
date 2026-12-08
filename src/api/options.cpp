@@ -123,11 +123,11 @@ void librpa_init_options(LibrpaOptions *opts)
     const bool device_available = hipGetDeviceCount(&deviceCount) == hipSuccess;
 #endif
     if(device_available && deviceCount > 0)
-        opts->use_gpu_replace_scalapack = LIBRPA_SWITCH_ON;
+        opts->use_gpu = LIBRPA_SWITCH_ON;
     else
-        opts->use_gpu_replace_scalapack = LIBRPA_SWITCH_OFF;
+        opts->use_gpu = LIBRPA_SWITCH_OFF;
 #else
-    opts->use_gpu_replace_scalapack = LIBRPA_SWITCH_OFF;
+    opts->use_gpu = LIBRPA_SWITCH_OFF;
 #endif
     std::strncpy(opts->linear_algorithm, "scalapack", LIBRPA_MAX_STRLEN);
 #ifdef LIBRPA_USE_ELPA
@@ -185,12 +185,9 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
 #ifndef LIBRPA_USE_LIBGDLA
     if (input.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
         throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON at build time");
-#elif (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)) && !DDLA_HAS_GPU
-    if (input.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
-        throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla in a CUDA/HIP build requires a GPU-enabled LibDDLA");
 #endif
     auto opts = input;
-    const bool gpu = opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON;
+    const bool gpu = opts.use_gpu == LIBRPA_SWITCH_ON;
     std::string linear(opts.linear_algorithm, strnlen(opts.linear_algorithm, LIBRPA_MAX_STRLEN));
     std::string eigen(opts.eigensolver_method, strnlen(opts.eigensolver_method, LIBRPA_MAX_STRLEN));
     if (linear != "ddla") linear = "scalapack";
@@ -205,6 +202,10 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
     if (gpu)
     {
 #if (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)) && defined(LIBRPA_USE_DDLA)
+#if defined(LIBRPA_USE_LIBGDLA) && !DDLA_HAS_GPU
+        if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+            throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla with use_gpu=true requires a GPU-enabled LibDDLA");
+#endif
         linear = "ddla";
         if (eigen == "scalapack")
 #ifdef LIBRPA_USE_ELPA
@@ -213,7 +214,7 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
             eigen = "ddla";
 #endif
 #else
-        throw LIBRPA_RUNTIME_ERROR("use_gpu_replace_scalapack requires a CUDA/HIP build with DDLA");
+        throw LIBRPA_RUNTIME_ERROR("use_gpu requires a CUDA/HIP build with DDLA");
 #endif
     }
     std::strcpy(opts.linear_algorithm, linear.c_str());

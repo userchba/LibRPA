@@ -754,7 +754,10 @@ void parse_inputfile_to_params(const std::string &fn)
         parser.parse_bool("read_sigc", btmp, flag);
         if (flag == 0) opts.read_sigc_mat_rf = get_switch(btmp);
     }
-    _parse_switch(opts, use_gpu_replace_scalapack);
+    // The canonical spelling takes precedence if both keys are present.
+    parser.parse_bool("use_gpu_replace_scalapack", btmp, flag);
+    if (flag == 0) opts.use_gpu = get_switch(btmp);
+    _parse_switch(opts, use_gpu);
     if (get_last_assigned_value(parser, "linear_algorithm", stmp))
     {
         if (stmp != "scalapack" && stmp != "ddla")

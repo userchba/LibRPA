@@ -21,7 +21,7 @@ CrpaContext make_crpa_context(CrpaTaskContext& ds, const LibrpaOptions& opts)
             ds.blacs_h,   shrink ? ds.desc_abf_shrink : ds.desc_abf,
             shrink,       opts.sqrt_coulomb_threshold,
             nullptr,      nullptr,
-            opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON,
+            opts.use_gpu == LIBRPA_SWITCH_ON,
             opts.eigensolver_method, opts.linear_algorithm};
 }
 

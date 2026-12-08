@@ -44,6 +44,12 @@ int main(int argc, char **argv)
     {
         require(argc == 2, "backend input test requires a fixture path");
         const std::string path(argv[1]);
+        parse(path, "");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "the legacy GPU switch spelling was not accepted");
+        parse(path, "use_gpu_replace_scalapack = true\nuse_gpu = false\n");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "use_gpu must take precedence over the legacy alias");
 #ifdef LIBRPA_USE_DDLA
         const char *ddla = "ddla";
 #else

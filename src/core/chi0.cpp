@@ -40,9 +40,7 @@
 #include "ri.h"
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
-#endif
+#include "../utils/libri_contraction_device.h"
 #include <RI/physics/RPA.h>
 #endif
 #include <array>
@@ -938,7 +936,7 @@ void Chi0::replace_chi0_q_by_difference(const Chi0QMap &full)
 void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
                  const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                 const BlacsCtxtHandler &blacs_ctxt_h)
+                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu)
 {
     using librpa_int::global::lib_printf;
 
@@ -1037,7 +1035,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
                 global::lib_printf("| Discarded Green's function: %zu\n\n", gf_discard);
             }
         }
-        build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h);
+        build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, use_gpu);
     }
     else
     {
@@ -1180,7 +1178,7 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const vector<atpair_t> &atpairs_ABF,
                                    const AtomicBasis &abf_shrink,
                                    std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                   const BlacsCtxtHandler &blacs_ctxt_h)
+                                   const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu)
 {
     const bool use_soc = mf.get_n_spinor() > 1;
    // int R_tau_size = Rlist_gf.size() * tfg_.size();
@@ -1194,10 +1192,10 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
         }
         if (use_soc)
             build_chi0_q_space_time_LibRI_routing<std::complex<double>>(Cs, atpairs_ABF, abf_shrink,
-                                                                        sinvS, blacs_ctxt_h, request_gdla);
+                                                                        sinvS, blacs_ctxt_h, request_gdla, use_gpu);
         else
             build_chi0_q_space_time_LibRI_routing<double>(Cs, atpairs_ABF, abf_shrink, sinvS,
-                                                          blacs_ctxt_h, request_gdla);
+                                                          blacs_ctxt_h, request_gdla, use_gpu);
     }
     else if (routing == LIBRPA_ROUTING_RTAU)
     {
@@ -2154,7 +2152,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  const AtomicBasis &abf_Cs,
                                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
                                                  const BlacsCtxtHandler &blacs_ctxt_h,
-                                                 [[maybe_unused]] bool request_gdla)
+                                                 [[maybe_unused]] bool request_gdla,
+                                                 [[maybe_unused]] bool use_gpu)
 {
     using global::profiler;
     using global::lib_printf;
@@ -2308,18 +2307,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             {
                 gdla_rpa.emplace();
                 gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
-#if defined(LIBRPA_USE_HIP)
-                gdla_rpa->use_gpu();
-                constexpr const char *backend = "HIP";
-#elif defined(LIBRPA_USE_CUDA)
-                gdla_rpa->use_gpu();
-                constexpr const char *backend = "CUDA";
-#else
-                constexpr const char *backend = "CPU";
-#endif
+                gdla_rpa->use_gpu(use_gpu);
                 gdla_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
                 gdla_rpa->set_symmetry(false, {});
-                printf_comm_root(comm_h, "LibGDLA Gamma chi0 layout=pair backend=%s\n", backend);
+                printf_comm_root(comm_h, "LibGDLA Gamma chi0 layout=pair backend=%s\n",
+                                 gdla_contraction_device(use_gpu));
             }
         }
         if (!gdla_rpa)
@@ -2328,15 +2320,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     if (!gdla_rpa)
 #endif
     {
-#ifdef __GPU_RI
-        rpa.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-        rpa.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
-#ifndef __GPU_RI
-        rpa.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw);
-#endif
+        const bool libri_gpu = configure_libri_contraction_device(rpa.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI chi0 backend=%s\n", libri_gpu ? "GPU" : "CPU");
         rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
     }
     global::profiler.stop("chi0_libri_routing_set_parallel");

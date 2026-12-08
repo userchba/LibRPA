@@ -16,7 +16,7 @@ int main()
                 {
                     LibrpaOptions input;
                     librpa_init_options(&input);
-                    input.use_gpu_replace_scalapack = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+                    input.use_gpu = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
                     std::strcpy(input.linear_algorithm, linear);
                     std::strcpy(input.eigensolver_method, eigen);
                     bool threw = false;
@@ -24,7 +24,7 @@ int main()
                     {
                         const auto resolved = resolve_linear_algebra_options(input);
                         const auto again = resolve_linear_algebra_options(resolved);
-                        assert(resolved.use_gpu_replace_scalapack == input.use_gpu_replace_scalapack);
+                        assert(resolved.use_gpu == input.use_gpu);
                         std::string want_linear = linear, want_eigen = eigen;
 #ifndef LIBRPA_USE_DDLA
                         if (want_linear == "ddla") want_linear = "scalapack";

@@ -121,7 +121,7 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
 
     profiler.start("chi0_build", "Build response function chi0");
     chi0.build(routing, opts.chi0_method, pds->cs_data, pds->atpairs_local, pds->basis_aux,
-               pds->sinvS, pds->blacs_h);
+               pds->sinvS, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
     profiler.stop("chi0_build");
 
     if (debug)
@@ -163,7 +163,7 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
     {
         if(pds->mf.get_n_kpoints() == 1 && !use_rpa_headwing)
             corr = compute_RPA_correlation_blacs_2d_gamma_only(chi0, pds->vq, pds->atpairs_local, pds->blacs_h,
-                                                             opts.use_gpu_replace_scalapack, opts.linear_algorithm);
+                                                             opts.use_gpu, opts.linear_algorithm);
         else
         {
             RpaHeadwingSettings headwing_settings;
@@ -173,7 +173,7 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
             headwing_settings.rpa_headwing_body_start = opts.rpa_headwing_body_start;
             headwing_settings.rpa_headwing_mode = rpa_headwing_mode;
             headwing_settings.eigensolver_method = opts.eigensolver_method;
-            headwing_settings.use_gpu_eigensolver = opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON;
+            headwing_settings.use_gpu_eigensolver = opts.use_gpu == LIBRPA_SWITCH_ON;
             headwing_settings.linear_algorithm = opts.linear_algorithm;
             headwing_settings.sqrt_coulomb_threshold = opts.sqrt_coulomb_threshold;
             corr = compute_RPA_correlation_blacs_2d(chi0, pds->vq, pds->atpairs_local,

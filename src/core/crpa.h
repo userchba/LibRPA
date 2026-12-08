@@ -42,7 +42,7 @@ struct CrpaContext
     diele_func *full_headwing = nullptr;
     diele_func *constrained_headwing = nullptr;
     //! Resolved by the owning task; manual contexts retain legacy defaults.
-    bool use_gpu_replace_scalapack = false;
+    bool use_gpu = false;
     std::string eigensolver_method = "scalapack";
     std::string linear_algorithm = "scalapack";
 };

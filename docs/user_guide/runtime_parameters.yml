@@ -262,7 +262,7 @@ blocks:
       - api.istate_ref_hedin_shift
       - api.sf_gf_omega_shift
       - api.sf_sigc_omega_shift
-      - api.use_gpu_replace_scalapack
+      - api.use_gpu
       - api.linear_algorithm
       - api.eigensolver_method
       - api.replace_w_head

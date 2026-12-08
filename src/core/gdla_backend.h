@@ -13,4 +13,15 @@ inline bool gdla_gamma_grid(const PeriodicBoundaryData &pbc)
         && pbc.kfrac_list.size() == 1 && is_gamma_point(pbc.kfrac_list.front());
 }
 
+inline const char *gdla_contraction_device(bool use_gpu)
+{
+#if defined(LIBRPA_USE_HIP)
+    return use_gpu ? "HIP" : "CPU";
+#elif defined(LIBRPA_USE_CUDA)
+    return use_gpu ? "CUDA" : "CPU";
+#else
+    return use_gpu ? "GPU" : "CPU";
+#endif
+}
+
 }  // namespace librpa_int

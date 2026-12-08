@@ -146,7 +146,8 @@ public:
         const AtomicBasis *basis_aux_compressed = nullptr,
         const AtomicBasis *basis_aux_unfold = nullptr,
         const BlacsCtxtHandler *blacs_ctxt_h = nullptr,
-        const ArrayDesc *desc_wfc_in = nullptr);
+        const ArrayDesc *desc_wfc_in = nullptr,
+        bool use_gpu = false);
 
     void build_sigc_matrix_KS_kgrid(const Atoms &geometry = Atoms());
     void build_sigc_matrix_KS_band(const std::map<int, std::map<int, std::map<int, ComplexMatrix>>> &wfc_band,

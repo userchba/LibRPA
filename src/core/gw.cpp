@@ -50,10 +50,8 @@
 #include "utils_complexmatrix.h"
 
 #ifdef LIBRPA_USE_LIBRI
+#include "../utils/libri_contraction_device.h"
 #include <RI/global/Tensor.h>
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
-#endif
 #include <RI/physics/GW.h>
 #include "../utils/libri_output_filter.h"
 using RI::Tensor;
@@ -1510,7 +1508,8 @@ void G0W0::build_spacetime(
     const AtomicBasis *basis_aux_compressed,
     const AtomicBasis *basis_aux_unfold,
     const BlacsCtxtHandler *blacs_ctxt_h,
-    const ArrayDesc *desc_wfc_in)
+    const ArrayDesc *desc_wfc_in,
+    [[maybe_unused]] bool use_gpu)
 {
     using global::profiler;
     using global::lib_printf_root;
@@ -1758,13 +1757,6 @@ void G0W0::build_spacetime(
 
     RI::GW<int, int, 3, double> gw_libri;
     RI::GW<int, int, 3, cplxdb> gw_libri_cplx;
-#ifdef __GPU_RI
-    gw_libri.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-    gw_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    gw_libri.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-    gw_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
 
     std::map<int,std::array<double,3>> atoms_pos;
     // Dummy atoms position
@@ -1775,10 +1767,8 @@ void G0W0::build_spacetime(
     global::profiler.start("g0w0_build_spacetime_2", "Setup LibRI G0W0 object and C data");
     if (use_complex_tensor)
     {
-#ifndef __GPU_RI
-        gw_libri_cplx.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
-#endif
+        const bool libri_gpu = configure_libri_contraction_device(gw_libri_cplx.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
         gw_libri_cplx.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
         ztensor_map data_libri;
         for (const auto &I_JR_C : LRI_Cs.data_libri)
@@ -1827,23 +1817,18 @@ void G0W0::build_spacetime(
         {
             gw_gdla.emplace();
             const auto naux = atbasis_abf.get_atom_nb_map<int>();
-#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-            gw_gdla->use_gpu();
-            if (comm_h.nprocs == 1)
-                gw_gdla->use_dense_blocks(atom_nw, naux);
-            else
+            gw_gdla->use_gpu(use_gpu);
+            if (use_gpu && comm_h.nprocs > 1)
                 gw_gdla->use_atom_pairs(atom_nw, naux);
-            constexpr const char *backend = "GPU";
-#else
-            gw_gdla->use_dense_blocks(atom_nw, naux);
-            gw_gdla->use_dense_panels(8);
-            constexpr const char *backend = "CPU Dense";
-#endif
+            else
+                gw_gdla->use_dense_blocks(atom_nw, naux);
+            if (!use_gpu)
+                gw_gdla->use_dense_panels(8);
             gw_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
             gw_gdla->set_symmetry(false, {});
             gw_gdla->set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
             printf_comm_root(comm_h, "LibGDLA Gamma CWCG enabled (%s, %d MPI ranks)\n",
-                             backend, comm_h.nprocs);
+                             gdla_contraction_device(use_gpu), comm_h.nprocs);
         }
         else
             printf_comm_root(comm_h, "Using LibRI CWCG for this calculation's tensor or symmetry settings\n");
@@ -1853,10 +1838,8 @@ void G0W0::build_spacetime(
     if (!use_complex_tensor)
 #endif
     {
-#ifndef __GPU_RI
-        gw_libri.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
-#endif
+        const bool libri_gpu = configure_libri_contraction_device(gw_libri.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
         gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
         gw_libri.set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
     }

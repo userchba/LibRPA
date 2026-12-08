@@ -253,7 +253,7 @@ module librpa_f03
       !> Broadening/shift used for correlation self-energy in spectral-function output, in Hartree.
       real(dp) :: sf_sigc_omega_shift
       !> Experimental: GPU screened-Coulomb, EXX, self-energy and mean-field operations.
-      logical :: use_gpu_replace_scalapack
+      logical :: use_gpu
       !> Distributed screened-Coulomb matrix operations: scalapack or ddla.
       character(len=LIBRPA_MAX_STRLEN) :: linear_algorithm
       !> Distributed Coulomb eigensolver: scalapack, ddla or elpa.
