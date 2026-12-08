@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <cstring>
 
+#if defined(LIBRPA_USE_LIBGDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+#include <ddla/ddla_config.h>
+#endif
+
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
 #ifdef LIBRPA_USE_CUDA
 #include <cuda_runtime_api.h>
@@ -178,6 +182,13 @@ void librpa_set_restart_from_dir(LibrpaOptions *opts, const char *restart_from_d
 
 LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& input)
 {
+#ifndef LIBRPA_USE_LIBGDLA
+    if (input.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+        throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON at build time");
+#elif (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)) && !DDLA_HAS_GPU
+    if (input.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+        throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla in a CUDA/HIP build requires a GPU-enabled LibDDLA");
+#endif
     auto opts = input;
     const bool gpu = opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON;
     std::string linear(opts.linear_algorithm, strnlen(opts.linear_algorithm, LIBRPA_MAX_STRLEN));

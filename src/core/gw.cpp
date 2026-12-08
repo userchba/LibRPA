@@ -64,8 +64,8 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #ifdef LIBRPA_USE_LIBGDLA
 #include <optional>
 #include <gdla/contractions.hpp>
-#endif
 #include "gdla_backend.h"
+#endif
 
 namespace librpa_int
 {
@@ -1516,7 +1516,6 @@ void G0W0::build_spacetime(
     using global::lib_printf_root;
     using global::ofs_myid;
 
-    [[maybe_unused]] const bool request_gdla = gdla_backend_requested(parallel_routing);
     if (!uses_libri_layout(parallel_routing))
     {
         comm_h.barrier();
@@ -1819,7 +1818,7 @@ void G0W0::build_spacetime(
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
-    if (request_gdla)
+    if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
     {
         const auto time_nodes = tfg.get_time_nodes();
         const bool supported = gdla_gamma_grid(pbc) && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0

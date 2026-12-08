@@ -51,8 +51,8 @@
 #ifdef LIBRPA_USE_LIBGDLA
 #include <optional>
 #include <gdla/contractions.hpp>
-#endif
 #include "gdla_backend.h"
+#endif
 
 namespace librpa_int {
 
@@ -1186,7 +1186,7 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
    // int R_tau_size = Rlist_gf.size() * tfg_.size();
     if (uses_libri_layout(routing))
     {
-        const bool request_gdla = gdla_backend_requested(routing);
+        const bool request_gdla = routing == LIBRPA_ROUTING_LIBGDLA;
         if (comm_h.is_root())
         {
             std::cout << (request_gdla ? "Use LibGDLA for supported chi0 contractions" : "Use LibRI for chi0")
