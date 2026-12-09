@@ -1837,6 +1837,7 @@ void G0W0::build_spacetime(
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
+    std::optional<bool> last_gdla_cwcg_paired;
     const bool periodic_gdla = gdla_periodic_grid(pbc);
     if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
     {
@@ -2235,7 +2236,8 @@ void G0W0::build_spacetime(
 
                         std::array<gdla::contractions::Native, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
-                        if (periodic_gdla || !try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0))
+                        const bool paired = !periodic_gdla && try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0);
+                        if (!paired)
                         {
                             for (std::size_t sign = 0; sign < signs.size(); ++sign)
                             {
@@ -2244,6 +2246,13 @@ void G0W0::build_spacetime(
                             }
                         }
                         global::profiler.stop("g0w0_build_spacetime_5");
+                        if (comm_h.is_root() && paired != last_gdla_cwcg_paired)
+                        {
+                            printf_comm_root(comm_h, "LibGDLA %s CWCG dispatch i_spin=%d i_tau=%d signed_calls=%s\n",
+                                             periodic_gdla ? "periodic" : "Gamma", ispin + 1, itau + 1,
+                                             paired ? "paired" : "separate");
+                            last_gdla_cwcg_paired = paired;
+                        }
                         global::profiler.start("g0w0_build_spacetime_5_clean", LIBRPA_VERBOSE_DEBUG);
                         for (const auto &sign : signs) gw_gdla->free_Gs(sign);
                         sigc_posi_tau = std::move(sigma[0]);

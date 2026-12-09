@@ -2300,6 +2300,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::Polarizability> gdla_rpa;
     std::optional<gdla::contractions::PeriodicPolarizability<double>> gdla_periodic_rpa;
+    std::optional<GdlaChi0Dispatch> last_gdla_chi0_dispatch;
     if (request_gdla)
     {
         if constexpr (std::is_same_v<Tdata, double>)
@@ -2319,7 +2320,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 gdla_rpa->use_gpu(use_gpu);
                 gdla_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
                 gdla_rpa->set_symmetry(false, {});
-                printf_comm_root(comm_h, "LibGDLA Gamma chi0 layout=pair backend=%s\n",
+                printf_comm_root(comm_h, "LibGDLA Gamma chi0 backend=%s\n",
                                  gdla_contraction_device(use_gpu));
             }
         }
@@ -2565,6 +2566,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
                     with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (comm_h.is_root() && (gdla_rpa || gdla_periodic_rpa))
+                    {
+                        const auto dispatch = gdla_rpa ? gdla_chi0_dispatch(*gdla_rpa, 0)
+                                                      : gdla_chi0_dispatch(*gdla_periodic_rpa, 0);
+                        if (dispatch != last_gdla_chi0_dispatch)
+                        {
+                            printf_comm_root(comm_h, "LibGDLA %s chi0 dispatch i_tau=%zu layout=%s transport=%s\n",
+                                             gdla_rpa ? "Gamma" : "periodic", it + 1,
+                                             dispatch.first.data(), dispatch.second.data());
+                            last_gdla_chi0_dispatch = dispatch;
+                        }
+                    }
+#endif
                     global::ofs_myid << "rpa.cal_chi0s finished, tau = " << tau << "\n";
 
                     global::profiler.start("chi0_libri_routing_free_gf");

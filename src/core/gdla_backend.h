@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <string_view>
+#include <utility>
 
 #include "pbc.h"
 
@@ -27,6 +29,23 @@ inline const char *gdla_contraction_device(bool use_gpu)
 #else
     return use_gpu ? "GPU" : "CPU";
 #endif
+}
+
+using GdlaChi0Dispatch = std::pair<std::string_view, std::string_view>;
+
+template <typename Solver>
+auto gdla_chi0_dispatch(const Solver &solver, int)
+    -> decltype(solver.chi0_dispatch(), GdlaChi0Dispatch{})
+{
+    const auto dispatch = solver.chi0_dispatch();
+    return {dispatch.layout, dispatch.transport};
+}
+
+// Older installed LibGDLA packages can still run the same contraction.
+template <typename Solver>
+GdlaChi0Dispatch gdla_chi0_dispatch(const Solver &, long)
+{
+    return {"unavailable", "unavailable"};
 }
 
 }  // namespace librpa_int
