@@ -2309,9 +2309,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             {
                 gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
                 gdla_periodic_rpa->use_gpu(use_gpu);
+                const char *symmetry = gdla_use_chi0_transpose_symmetry(*gdla_periodic_rpa);
                 gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
-                printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s\n",
-                                 gdla_contraction_device(use_gpu));
+                printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s symmetry=%s\n",
+                                 gdla_contraction_device(use_gpu), symmetry);
             }
             else if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_gamma_grid(pbc))
             {

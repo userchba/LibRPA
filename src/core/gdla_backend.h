@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdlib>
 #include <string_view>
 #include <utility>
 
@@ -46,6 +47,21 @@ template <typename Solver>
 GdlaChi0Dispatch gdla_chi0_dispatch(const Solver &, long)
 {
     return {"unavailable", "unavailable"};
+}
+
+// The real G(R) is the real part of a Fourier sum of Hermitian G(k), so
+// G_IJ(R) = G_JI(-R)^T and chi0_AB(R) = chi0_BA(-R)^T. The periodic solver
+// then contracts one block of each chi0 mirror pair and transposes it into the
+// other. LibGDLA reads LIBGDLA_PERIODIC_CHI0_SYMMETRY only when the caller has
+// not chosen, so a value set on all ranks still decides. Call before
+// set_parallel; returns the symmetry for the log.
+template <typename Solver>
+const char *gdla_use_chi0_transpose_symmetry(Solver &solver)
+{
+    if (const char *mode = std::getenv("LIBGDLA_PERIODIC_CHI0_SYMMETRY"))
+        return mode;
+    solver.use_transpose_symmetry();
+    return "transpose";
 }
 
 }  // namespace librpa_int

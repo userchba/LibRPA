@@ -95,8 +95,9 @@ head and RPA calculations without an analytic wing remain available without LibR
 ### `LIBRPA_USE_LIBGDLA`
 
 Builds optional LibGDLA backends for real Γ-point and periodic χ₀ and CWCG
-contractions in G₀W₀. Install LibGDLA with `PeriodicPolarizability` and
-the periodic atom-pair `GW` interface. Build both projects against the same
+contractions in G₀W₀. Install LibGDLA at commit `46b0504` or later, which
+provides `PeriodicPolarizability` with its transpose symmetry and the periodic
+atom-pair `GW` interface. Build both projects against the same
 LibRI headers and BLAS provider.
 When LibRPA also uses LibDDLA, set `LIBDDLA_PATH` to the installation used
 to build LibGDLA.
@@ -116,6 +117,10 @@ for CPU CWCG. The available LibGDLA build determines support for
 asynchronous panels and paired-sign GPU CWCG. On a multi-k BvK grid,
 both contractions use periodic atom-pair blocks keyed by the atoms and
 their relative cell. In CUDA and HIP builds, `use_gpu` selects the device.
+Periodic χ₀ uses the transpose symmetry of LibGDLA: the real G(R) satisfies
+G_IJ(R) = G_JI(−R)ᵀ, so the solver contracts one block of each χ₀ mirror pair
+and transposes it into the other. Set `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` on
+all ranks to contract every block.
 The log identifies the selected Γ-point or periodic solver for each stage.
 Spinor or complex tensors and symmetry-reduced real-space sectors use
 LibRI. Screened interaction and exact exchange use their existing backends.
