@@ -477,9 +477,6 @@ static void validate_input_parameters()
         if (params.qsgw_update_hartree && params.prefix_lri_coeff_hartree.empty())
             throw std::runtime_error(
                 "qsgw_update_hartree requires prefix_lri_coeff_hartree with unwrapped physical translations");
-        if (driver::opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
-            throw std::runtime_error(
-                "QSGW fixed-basis iteration requires replicated SCF wavefunctions; set use_kpara_scf_eigvec = false");
         if (params.qsgw_vxc_basis != "state" && params.qsgw_vxc_basis != "nao")
             throw std::runtime_error("qsgw_vxc_basis must be state or nao");
         if (params.qsgw_mixer != "none" && params.qsgw_mixer != "linear")

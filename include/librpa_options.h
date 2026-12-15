@@ -73,6 +73,7 @@ typedef struct
 
     //! Parallel distribution of SCF eigenvectors and screened-interaction W.
     //! When enabled, W uses the SCF k-point process-group decomposition.
+    //! QSGW extracts local blocks for each GW build from replicated input states.
     //! @par Default
     //! false
     //! @par Status

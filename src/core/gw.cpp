@@ -1975,7 +1975,7 @@ void G0W0::build_spacetime(
         {
             gw_gdla->set_symmetry(true, libri_sigc_irreducible_sector);
 #if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
-            if (periodic_gdla && use_gf_symmetry && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+            if (periodic_gdla && use_gf_symmetry && symmetry_allows_x_reuse(mf, symmetry_ctx) &&
                 atbasis_abf.has_l_shells() && atbasis_wfc.has_l_shells())
             {
                 const auto allowed = gw_x_symmetry_operations(mf, symmetry_ctx, pbc.kfrac_list);

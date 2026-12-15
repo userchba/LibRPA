@@ -17,6 +17,9 @@ namespace librpa_int
 bool symmetry_allows_gf_reuse(const MeanField &mf, const SymmetryContext &ctx,
                               const std::vector<Vector3_Order<double>> &kfrac);
 
+// Real C-G products must transform inside a single spin channel.
+bool symmetry_allows_x_reuse(const MeanField &mf, const SymmetryContext &ctx);
+
 // GW uses the same real-space X rotations for both time signs. Restrict
 // them to operations preserving the full spectrum on the input grid.
 std::vector<bool> gw_x_symmetry_operations(const MeanField &mf, const SymmetryContext &ctx,

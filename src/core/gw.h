@@ -120,6 +120,7 @@ public:
 
     //! Reset the k-space matrices
     void reset_kspace();
+    void use_replicated_eigenvectors() { is_eigvec_k_distributed_ = false; }
 
     //! Check if the real-space self-energy matrix is built
     bool is_rspace_built() const { return is_rspace_built_; }

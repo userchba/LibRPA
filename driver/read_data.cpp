@@ -55,6 +55,17 @@ using std::string;
 namespace
 {
 
+// QSGW needs a replicated reference for projections, state updates and restarts.
+// Each iteration extracts k-BLACS blocks from the current state at the GW boundary.
+bool read_distributed_eigenvectors()
+{
+    if (!driver::get_bool(driver::opts.use_kpara_scf_eigvec)) return false;
+    auto task = driver::driver_params.task;
+    std::transform(task.begin(), task.end(), task.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return task != "qsgw";
+}
+
 librpa::reader::ReaderContext driver_reader_context()
 {
     librpa::reader::ReaderParameters params;
@@ -64,7 +75,9 @@ librpa::reader::ReaderContext driver_reader_context()
     params.use_spinor_wfc = driver::driver_params.use_spinor_wfc;
     params.sternheimer_partial_input =
         !driver::driver_params.fn_sternheimer_partial_manifest.empty();
-    return {driver::h, driver::reader_state, params, driver::opts,
+    auto opts = driver::opts;
+    if (!read_distributed_eigenvectors()) opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+    return {driver::h, driver::reader_state, params, opts,
             librpa_int::global::mpi_comm_global_h};
 }
 
@@ -217,7 +230,7 @@ void read_scf_occ_eigenvalues(const string &file_path)
     const auto &kbctxt = pds->scfk_blacs_ctxt;
 
     iks_eigvec_this.clear();
-    if (driver::get_bool(driver::opts.use_kpara_scf_eigvec))
+    if (read_distributed_eigenvectors())
     {
         // reusing the internal distribution
         if (kbctxt.comm_blacs_h.myid == 0) iks_eigvec_this = kbctxt.kpoints_local();
@@ -870,7 +883,7 @@ void read_stru(const std::string &file_path)
 
 void read_band_meanfield_data(const string &dir_path)
 {
-    if (!driver::get_bool(driver::opts.use_kpara_scf_eigvec) ||
+    if (!read_distributed_eigenvectors() ||
         !librpa_int::uses_libri_layout(driver::opts.parallel_routing))
     {
         auto ctx = driver_reader_context();
@@ -1644,7 +1657,7 @@ int read_eigenvector(const std::string &dir_path)
 {
     auto ctx = driver_reader_context();
     auto pds = librpa_int::api::get_dataset_instance(driver::h.get_c_handler());
-    const bool direct_kblacs_2d = driver::get_bool(driver::opts.use_kpara_scf_eigvec) &&
+    const bool direct_kblacs_2d = read_distributed_eigenvectors() &&
                                   librpa_int::uses_libri_layout(driver::opts.parallel_routing);
     if (direct_kblacs_2d)
     {

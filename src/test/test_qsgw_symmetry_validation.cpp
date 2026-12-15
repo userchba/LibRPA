@@ -77,6 +77,23 @@ struct InversionModel
     }
 };
 
+void test_collinear_product_reuse()
+{
+    const InversionModel model;
+    const auto state = model.meanfield(0.0, 1, 2);
+    auto ctx = model.explicit_spin_symmetry();
+    ctx.kstars.resize(1);
+    ctx.kstars.front().members.resize(1);
+    require(!symmetry_allows_x_reuse(state, ctx), "unchecked full-grid collinear reuse");
+    ctx.kstars.front().members.resize(2);
+    require(symmetry_allows_x_reuse(state, ctx), "spin-preserving collinear IBZ refused");
+    require(!symmetry_allows_x_reuse(model.meanfield(0.0, 2), ctx), "spinor product reuse");
+    ctx.spin_operations.back().antiunitary = true;
+    require(!symmetry_allows_x_reuse(state, ctx), "spin-swapping collinear reuse");
+    ctx.spin_operations.pop_back();
+    require(!symmetry_allows_x_reuse(state, ctx), "missing spin operation accepted");
+}
+
 void test_numerical_frames()
 {
     const InversionModel model;
@@ -123,6 +140,7 @@ int main()
     try
     {
         test_numerical_frames();
+        test_collinear_product_reuse();
     }
     catch (const std::exception& error)
     {

@@ -21,6 +21,21 @@ Iteration, numerical state and checkpoint handling live in `src/core/qsgw`;
 the driver's output callback writes the requested tables and native CSR files.
 The task API is available without building the command-line driver.
 
+## Parallel GW builds
+
+Set `use_kpara_scf_eigvec = true` with `parallel_routing = libri` to distribute
+the current wavefunctions over k-point groups during each GW build. This works
+with `libri_option = libri` and `libri_option = libgdla`. For a symmetry-reduced
+SCF mesh, provide the magnetic symmetry data and enable `use_symmetry = true`.
+Shared QSGW/cRPA still requires `use_kpara_scf_eigvec = false`.
+
+The driver reads replicated SCF and optional band-path wavefunctions. API
+callers must also supply complete wavefunctions on every rank. Each iteration
+extracts the local blocks for the response, exchange and correlation kernels.
+Fixed-basis projections, live-state updates, optical preparation and checkpoints
+retain the replicated layout. Budget for a complete reference and current
+wavefunctions on each rank even with k-point parallelism enabled.
+
 ## Hartree density feedback
 
 `qsgw_update_hartree` defaults to `true`. Every update includes the change in

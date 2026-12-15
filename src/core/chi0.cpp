@@ -2574,7 +2574,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #if defined(LIBRPA_USE_LIBGDLA) && __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
         if constexpr (std::is_same_v<Tdata, double>)
         {
-            if (gdla_periodic_rpa && use_gf_symmetry && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+            if (gdla_periodic_rpa && use_gf_symmetry && symmetry_allows_x_reuse(mf, symmetry_context) &&
                 band_mask.empty() && atbasis_wfc.has_l_shells())
             {
                 gdla_periodic_rpa->set_x_stars(gdla_x_stars(

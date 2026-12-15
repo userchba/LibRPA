@@ -23,6 +23,7 @@
 #include "dielecmodel.h"
 #include "librpa_enums.h"
 #include "symmetry_context.h"
+#include "symmetry_spin_kernel.h"
 #include "sparse_symmetry_rotation.h"
 #include "utils_atomic_basis_blacs.h"
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
@@ -1696,6 +1697,29 @@ bool symmetry_allows_gf_reuse(const MeanField &mf, const SymmetryContext &ctx,
         }
     }
     return true;
+}
+
+bool symmetry_allows_x_reuse(const MeanField &mf, const SymmetryContext &ctx)
+{
+    if (mf.get_n_spinor() != 1) return false;
+    if (mf.get_n_spins() == 1) return true;
+    // For collinear IBZ input each channel already reconstructs the full star.
+    // A full-grid calculation would need independent spectral checks for both
+    // channels. Never transfer a product across channels or spinor components.
+    if (mf.get_n_spins() != 2 || !ctx.available ||
+        ctx.kstars.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
+        ctx.count_kstar_members() <= ctx.kstars.size() || ctx.spin_operations.empty())
+        return false;
+    std::vector<bool> covered(ctx.rspace_operations.size());
+    for (const auto &op : ctx.spin_operations)
+    {
+        if (op.spatial_id >= covered.size() ||
+            classify_collinear_action_effective(op.spin_u, op.antiunitary, 1e-8) !=
+                CollinearChannelAction::Keep)
+            return false;
+        covered[op.spatial_id] = true;
+    }
+    return std::all_of(covered.begin(), covered.end(), [](bool present) { return present; });
 }
 
 std::vector<bool> gw_x_symmetry_operations(const MeanField &mf, const SymmetryContext &ctx,

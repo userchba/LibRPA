@@ -110,6 +110,7 @@ class Exx
                                           int istate_end) const;
         void reset_rspace();
         void reset_kspace();
+        void use_replicated_eigenvectors() { is_mf_eigvec_k_distributed_ = false; }
 };
 
 } /* end of namespace librpa_int */

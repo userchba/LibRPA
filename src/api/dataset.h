@@ -185,6 +185,12 @@ public:
         band_eigvecs_kpara_2d_redistributed_ = true;
     }
     bool eigvecs_kpara_2d_ready() const { return eigvecs_kpara_2d_redistributed_; }
+    bool eigvecs_kpara_ready() const { return eigvecs_kpara_redistributed_; }
+    void reset_scf_eigvecs_kpara_state()
+    {
+        eigvecs_kpara_redistributed_ = false;
+        eigvecs_kpara_2d_redistributed_ = false;
+    }
     bool band_eigvecs_kpara_2d_ready() const
     {
         return band_eigvecs_kpara_2d_redistributed_;

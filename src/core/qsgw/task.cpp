@@ -598,12 +598,6 @@ void Task::prepare()
     {
         throw LIBRPA_RUNTIME_ERROR("QSGW analytic head/wing requires option_dielect_func = 3 or 4");
     }
-    if (enabled(opts.use_kpara_scf_eigvec))
-    {
-        throw LIBRPA_RUNTIME_ERROR(
-            "QSGW fixed-basis iteration requires replicated SCF wavefunctions; set "
-            "use_kpara_scf_eigvec = false");
-    }
 
     const auto& dataset = dataset_;
     auto& ibz_reference = ibz_reference_;
@@ -1244,16 +1238,19 @@ void Task::run()
                 return;
             }
             dataset->initialize_tfgrids(opts);
+            // Optical preparation runs before the temporary k-BLACS decomposition.
+            auto optical_opts = opts;
+            optical_opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
             // Legacy option-4 head reused the first k-point occupation row.
             // Preserve it only for the unchanged reference-entries map.
             if (controls_.qsgw_headwing_velocity == "reference")
             {
                 ScopedLegacyHeadOccupations legacy_head_occupations(dataset->mf);
-                dataset->initialize_headwing(opts, false);
+                dataset->initialize_headwing(optical_opts, false);
             }
             else
             {
-                dataset->initialize_headwing(opts, update_wing);
+                dataset->initialize_headwing(optical_opts, update_wing);
             }
             // The analytic object is replaced every update. Reapply the fixed producer
             // normalization while retaining its live eigenpairs, velocity and frequencies.
