@@ -172,8 +172,8 @@ void collect_block_from_IJ_storage_tensor(matrix_m<Tdst> &mat_lo, const ArrayDes
     mat_lo = tmp_loc;
 }
 
-// Assume the matrix_m in TMAP are row major
-// TODO: merge it with collect_block_from_IJ_storage_tensor_transform
+// A transform weight depends on (I,J,cell) only. Visit the cells in
+// map order for every matrix entry, including inequivalent BvK images.
 template <typename Tdst, typename Tsrc, typename TA, typename TC>
 void collect_block_from_IJ_storage_matrix_transform(
     matrix_m<Tdst> &mat_lo,
@@ -187,51 +187,60 @@ void collect_block_from_IJ_storage_matrix_transform(
     assert(as_size(ad.m()) == atbasis_row.nb_total && as_size(ad.n()) == atbasis_col.nb_total );
     if (TMAP.size() == 0) return;
 
-    matrix_m<Tdst> tmp_loc(mat_lo.nr(),mat_lo.nc(), MAJOR::ROW);
-    size_t cp_size= ad.n_loc()*sizeof(Tdst);
-
-    omp_lock_t mat_lock;
-    omp_init_lock(&mat_lock);
-
-    #pragma omp parallel for
-    for (int ilo = 0; ilo != ad.m_loc(); ilo++)
+    using Index = std::pair<int, int>;  // local BLACS index, index within atom
+    std::map<TA, std::vector<Index>> rows, cols;
+    for (int i = 0; i < ad.m_loc(); ++i)
     {
-        int I_loc, J_loc, i_ab, j_ab;
-        int i_gl = ad.indx_l2g_r(ilo);
-        atbasis_row.get_local_index(i_gl, I_loc, i_ab);
-        std::vector<Tdst> tmp_loc_row(ad.n_loc(), 0);
-        for (int jlo = 0; jlo != ad.n_loc(); jlo++)
+        const auto [atom, row] = atbasis_row.get_local_index(ad.indx_l2g_r(i));
+        rows[atom].emplace_back(i, row);
+    }
+    for (int j = 0; j < ad.n_loc(); ++j)
+    {
+        const auto [atom, col] = atbasis_col.get_local_index(ad.indx_l2g_c(j));
+        cols[atom].emplace_back(j, col);
+    }
+
+    struct Block
+    {
+        const std::vector<Index> *columns;
+        std::vector<std::pair<const matrix_m<Tsrc> *, Tdst>> terms;
+    };
+    std::vector<std::vector<Block>> blocks;
+    blocks.reserve(rows.size());
+    std::vector<std::pair<Index, std::size_t>> jobs;
+    for (const auto &[I, indices] : rows)
+    {
+        const auto row = TMAP.find(I);
+        if (row == TMAP.end()) continue;
+        auto &group = blocks.emplace_back();
+        for (const auto &[J, columns] : cols)
         {
-            int j_gl = ad.indx_l2g_c(jlo);
-            atbasis_col.get_local_index(j_gl, J_loc, j_ab);
-            auto it_I = TMAP.find(I_loc);
-            if (it_I != TMAP.cend())
-            {
-                const auto &JMAP = it_I->second;
-                auto it_J = JMAP.find(J_loc);
-                if (it_J != JMAP.cend())
-                {
-                    for (const auto &cell_mat: it_J->second)
-                    {
-                        const auto &cell = cell_mat.first;
-                        const auto &mat = cell_mat.second;
-                        tmp_loc_row[jlo] += mat(i_ab, j_ab) * transform(I_loc, J_loc, cell);
-                    }
-                }
-            }
+            const auto pair = row->second.find(J);
+            if (pair == row->second.end()) continue;
+            auto &block = group.emplace_back();
+            block.columns = &columns;
+            block.terms.reserve(pair->second.size());
+            for (const auto &[cell, mat] : pair->second)
+                block.terms.emplace_back(&mat, transform(I, J, cell));
         }
-        Tdst *row_ptr=tmp_loc.ptr() + ilo* ad.n_loc();
-        omp_set_lock(&mat_lock);
-        if (cp_size > 0) memcpy(row_ptr, tmp_loc_row.data(), cp_size);
-        omp_unset_lock(&mat_lock);
+        for (const auto &index : indices) jobs.emplace_back(index, blocks.size() - 1);
     }
-    #pragma omp barrier
-    omp_destroy_lock(&mat_lock);
-    if(mat_lo.is_col_major())
+
+    // Each worker updates one contiguous local row. Cells of a given
+    // pair all reuse the same local column mapping and phase table.
+    matrix_m<Tdst> result(ad.m_loc(), ad.n_loc(), MAJOR::ROW);
+    result.zero_out();
+    #pragma omp parallel for schedule(static)
+    for (std::size_t k = 0; k < jobs.size(); ++k)
     {
-        tmp_loc.swap_to_col_major();
+        const auto [i, row] = jobs[k].first;
+        for (const auto &block : blocks[jobs[k].second])
+            for (const auto &[mat, weight] : block.terms)
+                for (const auto &[j, col] : *block.columns)
+                    result(i, j) += (*mat)(row, col) * weight;
     }
-    mat_lo = tmp_loc;
+    if (mat_lo.is_col_major()) result.swap_to_col_major();
+    mat_lo = std::move(result);
 }
 
 // TMAP tensor is always row major

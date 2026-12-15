@@ -1071,6 +1071,56 @@ void test_restore_local_mat_sy(const std::vector<size_t> &nbs, MAJOR major)
     blacs_ctxt_h.exit();
 }
 
+void test_pair_phase_reuse()
+{
+    blacs_ctxt_h.set_square_grid();
+    ArrayDesc ad(blacs_ctxt_h);
+    ad.init(7, 9, 2, 2, 0, 0);
+    AtomicBasis rows(vector<size_t>{3, 4}), cols(vector<size_t>{5, 4});
+    using Z = complex<double>;
+    map<int, map<int, map<int, matrix_m<Z>>>> input;
+    for (int i : {0, 1})
+        for (int j : {0, 1})
+            for (int r : {-2, 0, 3})
+            {
+                if (i == 1 && j == 0) continue;
+                auto &block = input[i][j][r];
+                block.resize(rows[i], cols[j], r < 0 ? MAJOR::COL : MAJOR::ROW);
+                for (int a = 0; a < block.nr(); ++a)
+                    for (int b = 0; b < block.nc(); ++b)
+                        block(a, b) = Z(1.5 * a - b + r, a + 2.0 * b + j);
+            }
+    auto phase = [](int i, int j, int r) { return polar(1., .31 * r + .5 * i - .27 * j); };
+    for (auto major : {MAJOR::ROW, MAJOR::COL})
+    {
+        auto out = init_local_mat<Z>(ad, major);
+        out = Z(1., -2.);
+        int calls = 0;
+        const function<Z(int, int, const int &)> weight = [&](int i, int j, int r) {
+            ++calls;
+            return phase(i, j, r);
+        };
+        collect_block_from_IJ_storage_matrix_transform(out, ad, rows, cols, weight, input);
+        assert(out.is_col_major() == (major == MAJOR::COL));
+        set<pair<int, int>> used;
+        for (int i = 0; i < ad.m_loc(); ++i)
+            for (int j = 0; j < ad.n_loc(); ++j)
+            {
+                const auto [I, a] = rows.get_local_index(ad.indx_l2g_r(i));
+                const auto [J, b] = cols.get_local_index(ad.indx_l2g_c(j));
+                Z expected{};
+                if (input.at(I).count(J))
+                {
+                    used.emplace(I, J);
+                    for (const auto &[r, block] : input.at(I).at(J))
+                        expected += block(a, b) * phase(I, J, r);
+                }
+                assert(abs(out(i, j) - expected) < 1.e-12);
+            }
+        assert(calls == 3 * static_cast<int>(used.size()));
+    }
+}
+
 static void initialize()
 {
     init_global_mpi(MPI_COMM_WORLD);
@@ -1089,6 +1139,7 @@ int main (int argc, char *argv[])
     int provided;
     MPI_Init_thread(&argc, &argv, LIBRPA_MPI_THREAD_LEVEL, &provided);
     initialize();
+    test_pair_phase_reuse();
 
     // test_pgemm<float>(-2, 1);
     // test_pgemm<double>(-2, 1);
