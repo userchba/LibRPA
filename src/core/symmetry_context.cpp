@@ -20,6 +20,7 @@
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "qpoint_view.h"
+#include "sparse_symmetry_rotation.h"
 #include "symmetry_spin_kernel.h"
 
 namespace librpa_int
@@ -2084,11 +2085,18 @@ static symmetry_atom_block_matrix_map_t rotate_symmetry_kspace_operator_blocks_i
                                                                 k_bz_target,
                                                                 "K-space rotation");
 
+    // The sparse kernel forms L X R^dagger. Transpose both shell rotations
+    // once per atom so each ordered pair uses M_i^T X conj(M_j).
+    std::vector<SparseSymmetryRotation> rotations;
+    rotations.reserve(plan.atom_M_blocks.size());
+    for (const auto& matrix : plan.atom_M_blocks)
+        rotations.emplace_back(matrix, true);
+    std::vector<std::complex<double>> row;
     symmetry_atom_block_matrix_map_t rotated_blocks;
     for (std::size_t atom_i = 0; atom_i < atom_nbasis.size(); ++atom_i)
     {
         const auto* rot_i = plan.rotations_by_from[atom_i];
-        const auto& M_i = plan.atom_M_blocks[atom_i];
+        const auto& left = rotations[atom_i];
         for (std::size_t atom_j = 0; atom_j < atom_nbasis.size(); ++atom_j)
         {
             if (target_atom_pairs != nullptr
@@ -2098,7 +2106,7 @@ static symmetry_atom_block_matrix_map_t rotate_symmetry_kspace_operator_blocks_i
                 continue;
             }
             const auto* rot_j = plan.rotations_by_from[atom_j];
-            const auto& M_j = plan.atom_M_blocks[atom_j];
+            const auto& right = rotations[atom_j];
             const auto target_i = static_cast<atom_t>(atom_i);
             const auto target_j = static_cast<atom_t>(atom_j);
             const auto source_i = static_cast<atom_t>(rot_i->atom_to);
@@ -2126,18 +2134,20 @@ static symmetry_atom_block_matrix_map_t rotate_symmetry_kspace_operator_blocks_i
                     "The atom block dimension is incompatible with the rotated source atom pair");
             }
 
-            ComplexMatrix block_rotated;
-            if (plan.apply_time_reversal)
+            if (block_ibz.nr != left.size() || block_ibz.nc != right.size())
+                throw LIBRPA_RUNTIME_ERROR("Incompatible shell rotation and source block dimensions");
+            ComplexMatrix block_rotated(block_ibz.nr, block_ibz.nc);
+            row.resize(block_ibz.nc);
+            for (int i = 0; i < block_ibz.nr; ++i)
             {
-                // Use the same row-major convention as the AO-side k-space rotation:
-                //   TRS: O_bz[I,J] = M_I^dagger · conj(O_ibz[S(I),S(J)]) · M_J
-                block_rotated = transpose(M_i, true) * conj(block_ibz) * M_j;
-            }
-            else
-            {
-                // Row-major equivalent of the ABACUS col-major rotation:
-                //   non-TRS: O_bz[I,J] = M_I^T · O_ibz[S(I),S(J)] · conj(M_J)
-                block_rotated = transpose(M_i, false) * block_ibz * conj(M_j);
+                left.multiply_row(i, block_ibz.c, block_ibz.nc, row.data());
+                for (int j = 0; j < block_ibz.nc; ++j)
+                {
+                    // Antiunitary members conjugate the product before the
+                    // target gauge, giving M_i^dagger conj(X) M_j.
+                    const auto value = right.multiply_adjoint_column(row.data(), j);
+                    block_rotated(i, j) = plan.apply_time_reversal ? std::conj(value) : value;
+                }
             }
             if (plan.apply_target_gauge)
             {

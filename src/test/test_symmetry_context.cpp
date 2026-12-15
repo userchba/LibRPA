@@ -1169,6 +1169,61 @@ void test_dense_operator_rotation_matches_atom_blocks_for_asymmetric_swap_phases
     assert_matrix_close(actual, expected);
 }
 
+void test_rectangular_shell_rotations_with_time_reversal()
+{
+    SymmetryContext ctx;
+    ctx.rspace_operations.push_back(SpaceGroupSymOp::IDENTITY);
+    ctx.input_coord_frac = {{0, {0.125, 0., 0.}}, {1, {0.5, 0., 0.}}};
+    ctx.basis_convention = {-1, 1, LIBRPA_ANGULAR_ORDER_NATURAL,
+                            LIBRPA_RSH_COEFF_1_M, LIBRPA_RSH_COEFF_1_M};
+    SymmetryKStarMember member;
+    member.spatial_isym = 0;
+    member.k_bz = {0.25, 0., 0.};
+    const Vector3_Order<double> target{1.25, 0., 0.};
+    std::vector<SpeciesBasisLayout> layouts(2);
+    layouts[0].set({0, 1});
+    layouts[1].set({1, 1});
+    for (int a = 0; a < 2; ++a)
+    {
+        SymmetryKAtomRotation atom;
+        atom.atom_from = atom.atom_to = atom.atom_type = a;
+        atom.lmax = 1;
+        atom.bloch_rsh_rotations[0] = ComplexMatrix(1, 1);
+        atom.bloch_rsh_rotations[0](0, 0) = std::polar(1., 0.3);
+        auto& p = atom.bloch_rsh_rotations[1];
+        p.create(3, 3);
+        for (int i = 0; i < 3; ++i)
+            p(i, (i + 1) % 3) = std::polar(1., 0.2 * (1 + a + i));
+        member.atom_rotations.push_back(atom);
+    }
+    const std::map<atom_t, size_t> sizes{{0, 4}, {1, 6}};
+    const std::set<std::pair<atom_t, atom_t>> requested{{1, 0}};
+    const auto full = dense_to_atom_blocks(make_test_dense_operator(10), sizes);
+    symmetry_atom_block_matrix_map_t upper;
+    upper[0][1] = full.at(0).at(1);
+    const auto x = transpose(upper.at(0).at(1), true);
+    const auto left = build_symmetry_rotation_matrix(layouts[1], member.atom_rotations[1].bloch_rsh_rotations);
+    const auto right = build_symmetry_rotation_matrix(layouts[0], member.atom_rotations[0].bloch_rsh_rotations);
+    for (bool tr : {false, true})
+    {
+        member.time_reversal = tr;
+        const auto blocks = rotate_symmetry_kspace_operator_blocks(
+            ctx, layouts, member, upper, sizes, member.k_bz, false, &requested, &target);
+        auto dense = tr ? transpose(left, true) * conj(x) * right
+                        : transpose(left, false) * x * conj(right);
+        const auto transform = build_symmetry_kspace_operator_transform_matrix(
+            ctx, layouts, member, sizes, member.k_bz, false, &target);
+        ComplexMatrix source(10, 10);
+        for (int i = 0; i < 6; ++i)
+            for (int j = 0; j < 4; ++j) source(4+i, j) = x(i, j);
+        const auto expected = rotate_dense_operator_from_transform_matrix(source, transform, tr);
+        assert_matrix_close(blocks.at(1).at(0), dense_to_atom_blocks(expected, sizes).at(1).at(0));
+        const auto unshifted = rotate_symmetry_kspace_operator_blocks(
+            ctx, layouts, member, upper, sizes, member.k_bz, false, &requested, &member.k_bz);
+        assert_matrix_close(unshifted.at(1).at(0), dense);
+    }
+}
+
 void test_equivalent_kpoint_gauge_respects_bloch_atom_phase_convention()
 {
     SymmetryContext ctx;
@@ -3166,6 +3221,7 @@ int main()
     test_kstar_routes_prefer_improper_spatial_operation_over_time_reversal();
     test_dense_kspace_rotation_matrix_orders_atom_swap_blocks();
     test_dense_operator_rotation_matches_atom_blocks_for_asymmetric_swap_phases();
+    test_rectangular_shell_rotations_with_time_reversal();
     test_equivalent_kpoint_gauge_respects_bloch_atom_phase_convention();
     test_glide_phase_with_equivalent_kpoint_labels();
     test_mgo_dense_kspace_rotation_matches_atom_block_rotation();
