@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../core/epsilon.h"
+#include "../core/wc_fft_tiles.h"
 #include "../core/qpoint_view.h"
 #include "../io/global_io.h"
 #include "../math/lebedev_laikov.h"
@@ -629,6 +630,66 @@ void assert_dense_wq_rspace_maps_close(
     }
 }
 
+// Force narrow slabs even for a tiny mesh. The second slab is empty on
+// some owners. A non-Hermitian source distinguishes the two conjugations.
+void test_wq_slab_routes(const BlacsCtxtHandler &blacs)
+{
+    constexpr int n = 7;
+    ArrayDesc desc(blacs);
+    desc.init(n, n, 2, 2, 0, 0);
+    ComplexMatrix u(n, n), v(n, n);
+    for (int i = 0; i < n; ++i)
+    {
+        u(i, (i+2)%n) = std::polar(1., .1*i);
+        v(i, n-1-i) = std::polar(1., -.3*i);
+    }
+    u(0, 2) = u(0, 3) = u(1, 2) = std::sqrt(.5);
+    u(1, 3) = -std::sqrt(.5);
+    Matz source(desc.m_loc(), desc.n_loc(), MAJOR::COL);
+    const auto raw = [](int i, int j) { return cplxdb(.1*i + j, i - .4*j); };
+    for (int j = 0; j < desc.n_loc(); ++j)
+        for (int i = 0; i < desc.m_loc(); ++i)
+            source(i,j) = raw(desc.indx_l2g_r(i), desc.indx_l2g_c(j));
+    for (bool reverse : {false, true})
+    {
+        WcFFTTiles plan(desc, n);
+        assert(plan.can_cache(1));
+        assert(!plan.can_cache(std::numeric_limits<std::size_t>::max()));
+        plan.begin_star({}, reverse);
+        plan.representative(0);
+        for (int k = 1; k <= 2; ++k)
+            plan.image(k, SparseSymmetryRotation(u), SparseSymmetryRotation(v), k == 2);
+        plan.prepare(3);
+        plan.bind([&](const auto &) -> const Matz & { return source; });
+        std::vector<cplxdb> slab(3 * plan.stride());
+        int checked = 0;
+        for (int b = 0; b < plan.batches(); ++b)
+        {
+            plan.restore(b, slab.data());
+            const int cols = plan.stride() / std::max(1, desc.m_loc());
+            for (int j = 0; j < cols && b*cols+j < desc.n_loc(); ++j)
+                for (int i = 0; i < desc.m_loc(); ++i)
+                {
+                    const int row = desc.indx_l2g_r(i), col = desc.indx_l2g_c(b*cols+j);
+                    cplxdb expected{};
+                    for (int a = 0; a < n; ++a)
+                        for (int z = 0; z < n; ++z)
+                        {
+                            const auto w = raw(n-1-a, n-1-z);
+                            expected += u(row,a)*v(a,n-1-a) * (reverse ? std::conj(w) : w)
+                                        * std::conj(u(col,z)*v(z,n-1-z));
+                        }
+                    const auto idx = i + j*desc.m_loc();
+                    assert_complex_close(slab[idx], raw(row, col), 1e-12);
+                    assert_complex_close(slab[plan.stride()+idx], expected, 1e-12);
+                    assert_complex_close(slab[2*plan.stride()+idx], std::conj(expected), 1e-12);
+                    ++checked;
+                }
+        }
+        if (checked != source.size()) throw std::runtime_error("Wc slab coverage mismatch");
+    }
+}
+
 void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandler &blacs_h,
                                                          int block_size)
 {
@@ -677,10 +738,14 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
 
     const auto expected = librpa_int::FT_Wc_freq_q(
         librpa_int::global::mpi_comm_global_h, wq_full, pbc_full, false);
+    FFTTestLog log;
     const auto actual = librpa_int::FT_Wc_freq_q(
         librpa_int::global::mpi_comm_global_h, wq_sym, pbc_sym, false,
         &qpoint_view, &ctx, &basis_abf, &ad_Wc);
 
+#ifdef LIBRPA_USE_FFTW
+    if (block_size == 1) log.require("tile_slabs=1 ");
+#endif
     assert_dense_wq_rspace_maps_close(actual, expected);
 }
 
@@ -1941,6 +2006,7 @@ int main(int argc, char *argv[])
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 2);
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 1);
         test_dense_wq_antiunitary_restore(blacs_h);
+        test_wq_slab_routes(blacs_h);
 #ifdef LIBRPA_USE_DDLA
         blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
 #endif

@@ -38,6 +38,8 @@ endmacro()
 
 # add serial tests
 config_test(test_la_connector_single_rank 1)
+config_test(test_mesh_fft 1)
+set_tests_properties(test_mesh_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")
 if(LIBRPA_USE_FFTW)
   config_test(test_spatial_fft 1)
   set_tests_properties(test_spatial_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")

@@ -94,17 +94,27 @@ Coulomb matrix from q to R. Configure with
 `fftw3` library. OpenMP parallelizes independent matrix elements, so no
 FFTW thread library is required.
 
-The FFT path needs a complete unshifted mesh in the local transform.
-It retains the positive phase and spin weights for the response and the
-negative phase and inverse grid size for Wc and EXX. Dense Wc uses the
-existing full-grid packing after symmetry restoration. EXX uses the same
-transform for full and truncated Coulomb matrices with either contraction
-backend. It packs time-reversal partners locally and retains the direct
-q-star sum when space-group rotations are needed. Gamma-only, incomplete and
-off-grid transforms retain the existing algorithms. The FFT scratch arrays
-are limited to 64 MiB per active transform. If a single worker cannot fit,
-the original transform is used. The order of summation can change roundoff.
-No driver input or file format changes are required.
+The FFTW path uses a complete unshifted mesh. It retains the positive
+phase and spin weights for the response and the negative phase and inverse
+grid size for Wc and EXX. For dense Wc with crystal symmetry, eligible
+column-major BLACS layouts restore the q mesh one group of local columns
+at a time. Each group reuses the same storage for the FFT result. This
+reduces temporary storage while retaining every real-space cell needed by
+GW. Other layouts retain the full-matrix restoration path. FFTW scratch
+space is limited to 64 MiB per active transform.
+
+LibRPA also includes a CPU FFT for regular k meshes, including uniformly
+shifted meshes. It runs independently of this build option. Eligible
+density-matrix and Green's function transforms reuse the k-space blocks
+across cells. For symmetry-reduced input, each k group can rotate its own
+star members once and reuse their Fourier transform across the owners of
+the real-space blocks. The wave functions remain distributed. Large batches
+fall back to the existing per-owner transform.
+
+EXX and correlation self-energy projections onto a complete k mesh use
+the actual Born–von Karman images for each atom pair, including their
+weights and phases. Arbitrary band paths retain the direct sum. The
+order of summation can change roundoff. No new runtime option is needed.
 
 (librpa-use-libri)=
 ### `LIBRPA_USE_LIBRI`

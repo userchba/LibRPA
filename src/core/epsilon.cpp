@@ -35,6 +35,7 @@
 #include "../utils/utils_mem.h"
 #include "symmetry_context.h"
 #include "sparse_symmetry_rotation.h"
+#include "wc_fft_tiles.h"
 #include "atom.h"
 #include "atomic_basis.h"
 #include "librpa_enums.h"
@@ -4079,7 +4080,7 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
     const std::map<Vector3_Order<double>, Matz> &Wq_rep_map, const PeriodicBoundaryData &pbc,
     const SymmetryQPointView &qpoint_view, const SymmetryContext &symmetry_context,
     const AtomicBasis &atbasis_Wc, const ArrayDesc &ad_Wc,
-    WqRotations &rotations)
+    WqRotations &rotations, WcFFTTiles *tiles = nullptr)
 {
     const auto atom_nabf = build_atom_nabf_map(atbasis_Wc);
     const auto abf_layouts =
@@ -4122,6 +4123,7 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
             throw LIBRPA_RUNTIME_ERROR("Dense Wc symmetry restore could not find the representative in its q-star");
         }
         const auto& source_member = star.members[source_member_index];
+        if (tiles) tiles->begin_star(q_rep, source_member.time_reversal);
         const auto build_source = [&] {
             return build_symmetry_kspace_operator_transform_matrix(
                 symmetry_context, abf_layouts, source_member, atom_nabf, star.k_ibz,
@@ -4142,7 +4144,8 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
                 for (int i = 0; i < transform.size; ++i) transform.c[i] = std::conj(transform.c[i]);
                 it = rotations.inverse.try_emplace(q_rep, transform, true).first;
             }
-            source = invert_wq_local(Wq_iter->second, ad_Wc, it->second, source_member.time_reversal);
+            if (!tiles)
+                source = invert_wq_local(Wq_iter->second, ad_Wc, it->second, source_member.time_reversal);
         }
         else if (needs_rotation)
             Wq_star_source = restore_symmetry_blacs_wq_to_star_source(
@@ -4171,7 +4174,8 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
             const auto& member = star.members[star_member_index];
             if (star_member_index == source_member_index)
             {
-                Wq_full_map[q_member_internal] = Wq_iter->second.copy();
+                if (tiles) tiles->representative(static_cast<int>(full_key - pbc.klist_full.begin()));
+                else Wq_full_map[q_member_internal] = Wq_iter->second.copy();
                 continue;
             }
 
@@ -4185,6 +4189,14 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
                 auto it = rotations.members.find(q_member_internal);
                 if (it == rotations.members.end())
                     it = rotations.members.try_emplace(q_member_internal, build_transform()).first;
+                if (tiles)
+                {
+                    if (it->second.size() != ad_Wc.m())
+                        throw LIBRPA_RUNTIME_ERROR("Dense symmetry rotation matrix dimension mismatch");
+                    tiles->image(full_key - pbc.klist_full.begin(), it->second,
+                                 rotations.inverse.at(q_rep), member.time_reversal);
+                    continue;
+                }
                 if (it->second.size() != source.nr || source.nc != source.nr)
                     throw LIBRPA_RUNTIME_ERROR("Dense symmetry rotation matrix dimension mismatch");
                 const auto target = Wq_full_map.try_emplace(
@@ -4418,18 +4430,50 @@ static void FT_Wc_freq_q_into(
     const auto max_elements = packing_bytes / (2 * sizeof(cplxdb));
     if (as_size(n_k_points) > max_elements)
         throw LIBRPA_RUNTIME_ERROR("Wc Fourier grid exceeds the packing budget");
-    const auto size_batch_max = std::max<std::size_t>(1, std::min(max_elements / n_k_points, size));
-    const auto n_data_batches = ceil_div(size, size_batch_max);
+    // A rank may have fewer local columns than its peers. The tiled
+    // route uses one common schedule, including the last empty slabs.
+    std::unique_ptr<WcFFTTiles> tiles;
+    WqRotations rotations;
+    double restore_seconds = 0, transform_seconds = 0, unpack_seconds = 0;
+    const double grid_start = omp_get_wtime();
+    double plan_seconds = 0;
+#ifdef LIBRPA_USE_FFTW
+    const auto capacity = std::min(max_elements, (256u << 20) / sizeof(cplxdb)) / n_k_points;
+    if (use_full_crystal_restore && use_local_wq_rotation(*ad_Wc) &&
+        capacity >= as_size(ad_Wc->m()))
+    {
+        int eligible = fft.available() && major_orig == MAJOR::COL &&
+                       nr == ad_Wc->m_loc() && nc == ad_Wc->n_loc();
+        for (const auto &[freq, blocks] : Wc_freq_q)
+        {
+            eligible &= blocks.size() == qpoint_view->representatives.size();
+            for (const auto &[q, block] : blocks)
+                eligible &= block.major() == MAJOR::COL && block.nr() == nr && block.nc() == nc;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, ad_Wc->comm());
+        if (eligible)
+        {
+            tiles = std::make_unique<WcFFTTiles>(*ad_Wc, capacity);
+            if (!tiles->can_cache(qpoint_view->representatives.size())) tiles.reset();
+        }
+        if (tiles)
+        {
+            restore_symmetry_dense_wq_map_impl(Wc_freq_q.begin()->second, pbc, *qpoint_view,
+                *symmetry_context, *atbasis_Wc, *ad_Wc, rotations, tiles.get());
+            tiles->prepare(n_k_points);
+            plan_seconds = omp_get_wtime() - grid_start;
+            restore_seconds += plan_seconds;
+        }
+    }
+#endif
+    const auto size_batch_max = tiles ? tiles->stride() :
+        std::max<std::size_t>(1, std::min(max_elements / n_k_points, size));
+    const auto n_data_batches = tiles ? as_size(tiles->batches()) : ceil_div(size, size_batch_max);
     const auto n_r_batch_max = std::min(max_elements / size_batch_max, as_size(n_k_points));
     const auto n_r_batches = ceil_div(as_size(n_k_points), n_r_batch_max);
 
     std::vector<cplxdb> kmat; // Only pack for the direct sum and time-reversal fallback.
-    double restore_seconds = 0, transform_seconds = 0, unpack_seconds = 0;
-    const double grid_start = omp_get_wtime();
-    std::vector<cplxdb> rmat(size ? size_batch_max * n_r_batch_max : 0);
-
-    // The target gauge and shell rotations are fixed across frequencies.
-    WqRotations rotations;
+    std::vector<cplxdb> rmat((size || tiles) ? size_batch_max * n_r_batch_max : 0);
     for (auto it_freq = Wc_freq_q.begin(); it_freq != Wc_freq_q.end();)
     {
         const auto freq = it_freq->first;
@@ -4437,7 +4481,16 @@ static void FT_Wc_freq_q_into(
             it_freq->second.size() == qpoint_view->representatives.size();
         std::map<Vector3_Order<double>, Matz> restored_map_q_mat;
         std::vector<const cplxdb *> full_sources;
-        if (use_full_crystal_restore_this_freq)
+        if (tiles)
+        {
+            tiles->bind([&](const auto &q) -> const Matz & {
+                const auto it = find_matching_symmetry_qpoint(it_freq->second, q);
+                if (it == it_freq->second.end())
+                    throw LIBRPA_RUNTIME_ERROR("Missing representative Wc on Fourier mesh");
+                return it->second;
+            });
+        }
+        else if (use_full_crystal_restore_this_freq)
         {
             const double begin = omp_get_wtime();
             restored_map_q_mat = restore_symmetry_dense_wq_map_impl(
@@ -4465,6 +4518,16 @@ static void FT_Wc_freq_q_into(
         for (size_t i_data_batch = 0; i_data_batch < n_data_batches; i_data_batch++)
         {
             const size_t displ_data = i_data_batch * size_batch_max;
+            if (tiles)
+            {
+                const auto start = omp_get_wtime();
+                tiles->restore(i_data_batch, rmat.data());
+                restore_seconds += omp_get_wtime() - start;
+                if (displ_data >= size) continue;
+                full_sources.resize(n_k_points);
+                for (int i = 0; i < n_k_points; ++i)
+                    full_sources[i] = rmat.data() + i * size_batch_max;
+            }
             const size_t size_this_batch = std::min(size_batch_max, size - displ_data);
             for (size_t i_r_batch = 0; i_r_batch < n_r_batches; i_r_batch++)
             {
@@ -4478,11 +4541,12 @@ static void FT_Wc_freq_q_into(
                 if (use_full_crystal_restore_this_freq && fft.available() &&
                     n_r_this_batch == as_size(n_k_points))
                 {
+                    const auto offset = tiles ? 0 : displ_data;
                     auto src = full_sources;
                     std::vector<cplxdb *> dst(n_k_points);
                     for (int i = 0; i < n_k_points; ++i)
                     {
-                        src[i] += displ_data;
+                        src[i] += offset;
                         dst[i] = rmat.data() + i * size_batch_max;
                     }
                     transformed = fft.q_to_r(Rlist, src, dst, size_this_batch);
@@ -4495,7 +4559,7 @@ static void FT_Wc_freq_q_into(
                 {
                     #pragma omp parallel for schedule(static)
                     for (int iq = 0; iq < n_k_points; ++iq)
-                        std::copy_n(full_sources[iq] + displ_data, size_this_batch,
+                        std::copy_n(full_sources[iq] + (tiles ? 0 : displ_data), size_this_batch,
                                     kmat.data() + iq * size_batch_max);
                 }
                 else if (!transformed)
@@ -4633,6 +4697,8 @@ static void FT_Wc_freq_q_into(
     ofs_myid << "Wc q->R seconds: restore=" << restore_seconds
              << " transform=" << transform_seconds << " unpack=" << unpack_seconds
              << " total=" << omp_get_wtime() - grid_start
+             << " tile_slabs=" << (tiles ? tiles->batches() : 0)
+             << " tile_plan=" << plan_seconds
              << " sparse_sources=" << rotations.inverse.size()
              << " sparse_targets=" << rotations.members.size() << std::endl;
 #ifdef LIBRPA_USE_FFTW

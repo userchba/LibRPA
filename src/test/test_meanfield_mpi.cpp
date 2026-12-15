@@ -87,12 +87,15 @@ static MeanField init_mf_pbc(int nk, int nb, int nocc, double gap,
     return mf;
 }
 
-static void test_dmat_cplx_Rs_kpara(int nk, int nb, int nocc)
+static void test_dmat_cplx_Rs_kpara(int nk, int nb, int nocc, int periods = 0)
 {
     // ofs_myid << kfrac_list << endl;
     std::vector<Vector3_Order<double>> kfrac_list;
     std::vector<Vector3_Order<int>> Rs;
     const auto mf = init_mf_pbc(nk, nb, nocc, 1.0, kfrac_list, Rs);
+    // Whole periods must cancel before forming phases on the direct path.
+    for (auto &r : Rs)
+        if (r.x != 0) r.x += periods * nk;
 
     // cout << mf.get_n_kpoints() << endl;
     // cout << mf.get_n_spinor() << endl;
@@ -204,7 +207,7 @@ static void get_BCC_He_k222_light_min_2p_aims_ref(int &nk, int &nb, std::vector<
     }, MAJOR::ROW);
 }
 
-static void test_dmat_cplx_Rs_kblacs_para_full_wfc()
+static void test_dmat_cplx_Rs_kblacs_para_full_wfc(bool full_mesh = false)
 {
     if (size_global < 2 || size_global % 2 != 0) return;
 
@@ -245,7 +248,8 @@ static void test_dmat_cplx_Rs_kblacs_para_full_wfc()
     set_common_mf_data(mf_ref);
     for (int ik = 0; ik != nk; ++ik) set_wfc(mf_ref, ik);
 
-    KPointBlacsProcessShape shape(2, size_global / 2, false);
+    const int groups = full_mesh ? 1 : 2;
+    KPointBlacsProcessShape shape(groups, size_global / groups, false);
     KPointBlacsParallelContext context(shape, mpi_comm_global_h.comm, nk);
     const auto desc_wfc = make_permanent_wfc_desc(context, nao, nb);
     const auto desc_wfc_full = context.create_array_desc(nao, nb, nao, nb);
@@ -262,6 +266,7 @@ static void test_dmat_cplx_Rs_kblacs_para_full_wfc()
         mf, context, desc_wfc_full, desc_wfc, "test density matrix");
 
     const std::vector<Vector3_Order<int>> Rs =
+        full_mesh ? construct_R_grid({2, 2, 2}) :
         context.comm_kpoint_h.myid == 0
             ? std::vector<Vector3_Order<int>>{{-1, 0, 0}, {0, 0, 0}}
             : std::vector<Vector3_Order<int>>{{1, 0, 0}};
@@ -287,7 +292,7 @@ static void test_dmat_cplx_Rs_kblacs_para_full_wfc()
     }
 }
 
-static void test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(bool masked = false)
+static void test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(bool masked = false, bool full_mesh = false)
 {
     if (size_global < 2 || size_global % 2 != 0) return;
 
@@ -328,7 +333,8 @@ static void test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(bool masked = false)
     set_common_mf_data(mf_ref);
     for (int ik = 0; ik != nk; ++ik) set_wfc(mf_ref, ik);
 
-    KPointBlacsProcessShape shape(2, size_global / 2, false);
+    const int groups = full_mesh ? 1 : 2;
+    KPointBlacsProcessShape shape(groups, size_global / groups, false);
     KPointBlacsParallelContext context(shape, mpi_comm_global_h.comm, nk);
     const auto desc_wfc = make_permanent_wfc_desc(context, nao, nb);
     const auto desc_wfc_full = context.create_array_desc(nao, nb, nao, nb);
@@ -345,6 +351,7 @@ static void test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(bool masked = false)
         mf, context, desc_wfc_full, desc_wfc, "test Green function");
 
     const std::vector<Vector3_Order<int>> Rs =
+        full_mesh ? construct_R_grid({2, 2, 2}) :
         context.comm_kpoint_h.myid == 0
             ? std::vector<Vector3_Order<int>>{{-1, 0, 0}, {0, 0, 0}}
             : std::vector<Vector3_Order<int>>{{1, 0, 0}};
@@ -790,6 +797,72 @@ static void test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier(
                 }
             }
         }
+    }
+}
+
+// The two k groups request unequal, overlapping R lists. Compare both
+// owners with the serial star sum, including a nonzero mesh shift.
+static void test_kstar_fft_across_owners()
+{
+    if (size_global < 2 || size_global % 2) return;
+    KPointBlacsProcessShape shape(2, size_global / 2, false);
+    KPointBlacsParallelContext context(shape, mpi_comm_global_h.comm, 2);
+    const auto wfc = context.create_array_desc(2, 2, 2, 2);
+    const auto dm = context.create_array_desc(2, 2);
+    const std::vector<Vector3_Order<int>> rs = context.comm_kpoint_h.myid == 0
+        ? std::vector<Vector3_Order<int>>{{1,0,0}, {-2,0,0}, {0,0,0}}
+        : std::vector<Vector3_Order<int>>{{0,0,0}, {-1,0,0}};
+    const std::vector<Vector3_Order<double>> ks{{.125,0.,0.}, {.375,0.,0.}};
+    const std::vector<double> taus{-.25,.25};
+    auto ctx = build_two_atom_swap_kstar_context();
+    ctx.kstars.resize(2, ctx.kstars.front());
+    AtomicBasis basis(std::vector<std::size_t>{1,1});
+    basis.set_l_shells({{0},{0}});
+    const auto layouts = basis.build_species_basis_layouts(ctx.atom_to_type);
+    const auto sizes = basis.get_atom_nb_map();
+    PeriodicBoundaryData pbc;
+    MeanField ref(1, 2, 2, 2), local(1, 2, 2, 2);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto &star = ctx.kstars[i];
+        star.star_index = i;
+        star.k_ibz = star.members.front().k_bz = ks[i];
+        star.members.back() = star.members.front();
+        star.members.back().k_bz = -ks[i];
+        star.members.back().time_reversal = true;
+        for (auto *mf : {&ref, &local})
+        {
+            mf->get_efermi() = 0.;
+            mf->get_eigenvals()[0](i,0) = -.4 - .1*i;
+            mf->get_eigenvals()[0](i,1) = .6 + .2*i;
+            mf->get_weight()[0](i,0) = 1.;
+            mf->get_weight()[0](i,1) = 0.;
+            if (mf == &local && context.kpoint_blacs_root_global_rank(i) != myid_global) continue;
+            auto &a = mf->get_eigenvectors()[0][0][i];
+            a.create(2,2);
+            a(0,0) = {.6, .2*i};
+            a(0,1) = {-.4, .5};
+            a(1,0) = {.1, -.2};
+            a(1,1) = {.8, -.2*i};
+        }
+    }
+    const auto density = get_symmetry_restored_dmat_cplx_Rs_kblacs_para(
+        0, 0, 0, local, ks, rs, context, wfc, dm, ctx, pbc, basis);
+    const auto gf = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
+        0, 0, 0, local, ks, taus, rs, context, wfc, dm, ctx, pbc, basis);
+    const auto exact = get_symmetry_restored_gf_cplx_imagtimes_Rs(
+        ctx, layouts, ref, 0, 0, 0, ks, taus, rs, sizes);
+    for (const auto &r : rs)
+    {
+        const auto d = get_symmetry_restored_dmat_cplx_R(ctx, layouts, ref, 0, 0, 0, ks, r, sizes);
+        for (int i = 0; i < dm.m_loc(); ++i)
+            for (int j = 0; j < dm.n_loc(); ++j)
+            {
+                const int a = dm.indx_l2g_r(i), b = dm.indx_l2g_c(j);
+                assert(std::abs(density.at(r)(i,j) - d(a,b)) < 1.e-12);
+                for (double tau : taus)
+                    assert(std::abs(gf.at(tau).at(r)(i,j) - exact.at(tau).at(r)(a,b)) < 1.e-12);
+            }
     }
 }
 
@@ -1312,6 +1385,9 @@ int main (int argc, char *argv[])
     // Fictious examples
     test_dmat_cplx_Rs_kpara(3, 8, 2);
     test_dmat_cplx_Rs_kpara(15, 4, 2);
+    test_dmat_cplx_Rs_kpara(8, 8, 2, 1024);
+    test_dmat_cplx_Rs_kpara(512, 8, 2);
+    test_gf_cplx_Rs_kpara(512, 8, 2, 1.0, -0.5);
     test_gf_cplx_Rs_kpara(3, 7, 2, 1.0, 1.0);
     test_gf_cplx_Rs_kpara(15, 3, 2, 0.5, -1.0);
     test_gf_cplx_Rs_kpara(3, 7, 2, 1.0, -1.0, 1);
@@ -1322,6 +1398,8 @@ int main (int argc, char *argv[])
     // Actual examples
     test_dmat_cplx_Rs_kpara();
     test_dmat_cplx_Rs_kblacs_para_full_wfc();
+    test_dmat_cplx_Rs_kblacs_para_full_wfc(true);
+    test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true, true);
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc();
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true);
     test_dm_gf_kblacs_para_redistributed_full_wfc();
@@ -1329,6 +1407,7 @@ int main (int argc, char *argv[])
     test_gf_full_grid_representatives(false);
     test_gf_full_grid_representatives(true);
     test_dmat_kblacs_reduced_kstar_matches_symmetry_restore();
+    test_kstar_fft_across_owners();
     test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier();
     test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier(false, false, true);
     test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier(true);
