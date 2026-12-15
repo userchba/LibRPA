@@ -5,6 +5,29 @@ in the C++ `DevOptions` structure (`src/utils/dev_options.h`). They are intended
 for development and prototype comparisons rather than the public C/Fortran
 options interface.
 
+## RI contraction backend
+
+Set `parallel_routing = libri` to use the LibRI tensor layout. The
+driver option `libri_option` selects which library performs the contractions.
+
+```ini
+parallel_routing = libri
+libri_option = libgdla
+```
+
+Omit `libri_option` or set it to `libri` to run LibRI. Selecting `libgdla`
+requires a build with `LIBRPA_USE_LIBGDLA=ON`. Device selection still uses
+`use_gpu`. The driver prints the layout and backend separately.
+
+Set `libri_option` only with the explicit `libri` route. The driver rejects
+it with `auto`, `rtau`, `atompair` or an omitted route. Old inputs with
+`parallel_routing = libgdla` select the combination above. Combining that
+alias with `libri_option = libri` is an error.
+
+The driver translates the pair to the existing C API routing value before
+resolving the linear solver settings. No developer option is needed by
+C or Fortran callers.
+
 ## Crystal symmetry in periodic calculations
 
 Space-group operations first assign each real-space atom-pair image to

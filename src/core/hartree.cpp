@@ -346,7 +346,8 @@ std::map<int, Matz> compute_hartree_ao_k(
         if (active_comm != MPI_COMM_NULL) MPI_Comm_free(&active_comm);
         for (auto& k : output) allreduce_matrix_in_place(k.second, comm_h);
 #else
-        throw std::runtime_error("LibRI Hartree is unavailable. Select parallel_routing=libgdla");
+        throw std::runtime_error(
+            "LibRI Hartree is unavailable. Set parallel_routing=libri and libri_option=libgdla");
 #endif
     }
     if (evaluation_kpoints)

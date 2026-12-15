@@ -19,7 +19,8 @@ def run(args, name, directory, route):
     work = directory / route
     work.mkdir()
     text = (case / "librpa/librpa.in").read_text()
-    text, replaced = re.subn(r"(?m)^parallel_routing *= *libri$", "parallel_routing = " + route, text)
+    text, replaced = re.subn(r"(?m)^parallel_routing *= *libri$",
+                             "parallel_routing = libri\nlibri_option = " + route, text)
     if replaced != 1:
         raise ValueError("Unexpected input route in " + name)
     text = text.replace("output_dir = .\n", "output_dir = librpa.d\n")
@@ -32,7 +33,7 @@ def run(args, name, directory, route):
         subprocess.run([args.mpiexec, "-np", str(args.ranks), str(args.binary.resolve())],
                        cwd=work, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
     log = (work / "run.log").read_text()
-    required = ["libRPA finished successfully"]
+    required = ["libRPA finished successfully", "parallel_routing = libri", "libri_option = " + route]
     if route == "libgdla":
         required.append("LibGDLA periodic Hartree backend=" + args.backend)
         if name.startswith("qsgw"):
@@ -41,6 +42,11 @@ def run(args, name, directory, route):
                          "LibGDLA periodic CWCG enabled (" + args.backend]
         if re.search(r"LibRI (chi0|EXX|CWCG) backend=", log):
             raise AssertionError("Unexpected LibRI kernel in " + str(work))
+    else:
+        if "LibGDLA periodic" in log:
+            raise AssertionError("Unexpected LibGDLA kernel in " + str(work))
+        if name.startswith("qsgw"):
+            required += ["LibRI " + stage + " backend=" for stage in ("chi0", "EXX", "CWCG")]
     for marker in required:
         if marker not in log:
             raise AssertionError(f"Missing {marker} in {work}")

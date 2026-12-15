@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace librpa_int {
 
 struct DevOptions
@@ -18,6 +20,8 @@ struct DevOptions
     bool use_real_dense_gw_wc;
     // Experimental FP64 real/complex products; no public C/Fortran ABI field.
     bool use_mixed_type_ddla;
+    // Standalone driver only. Both backends use the LibRI coefficient layout.
+    std::string libri_option = "libri";
 
     DevOptions();
 };

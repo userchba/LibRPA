@@ -186,7 +186,7 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
 {
 #ifndef LIBRPA_USE_LIBGDLA
     if (input.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
-        throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON at build time");
+        throw LIBRPA_RUNTIME_ERROR("libri_option=libgdla requires LIBRPA_USE_LIBGDLA=ON at build time");
 #endif
     auto opts = input;
     const bool gpu = opts.use_gpu == LIBRPA_SWITCH_ON;
@@ -206,7 +206,7 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
 #if (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)) && defined(LIBRPA_USE_DDLA)
 #if defined(LIBRPA_USE_LIBGDLA) && !DDLA_HAS_GPU
         if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
-            throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla with use_gpu=true requires a GPU-enabled LibDDLA");
+            throw LIBRPA_RUNTIME_ERROR("libri_option=libgdla with use_gpu=true requires a GPU-enabled LibDDLA");
 #endif
         linear = "ddla";
         // HIP LibGDLA can use device GEMMs with a host Coulomb eigensolver.

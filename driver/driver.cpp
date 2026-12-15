@@ -8,6 +8,7 @@
 #include <string>
 #include "librpa_enums.h"
 #include "../src/io/global_io.h"
+#include "../src/mpi/base_mpi.h"
 
 namespace driver
 {
@@ -457,6 +458,9 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
         };
 
     for (const auto &[k, v] : str_params) ss << k << " = " << v << endl;
+    if (librpa_int::uses_libri_layout(opts.parallel_routing))
+        ss << "libri_option = "
+           << (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA ? "libgdla" : "libri") << endl;
     ss << "anacon_method = " << get_anacon_string(opts.anacon_method) << endl;
 
     for (const auto &[k, v] : int_params) ss << k << " = " << v << endl;
@@ -536,7 +540,6 @@ LibrpaParallelRouting get_parallel_routing(const std::string& routing_str_low)
     if (routing_str_low == "rtau") return LIBRPA_ROUTING_RTAU;
     if (routing_str_low == "atompair") return LIBRPA_ROUTING_ATOMPAIR;
     if (routing_str_low == "libri") return LIBRPA_ROUTING_LIBRI;
-    if (routing_str_low == "libgdla") return LIBRPA_ROUTING_LIBGDLA;
     throw std::runtime_error("Unknown parallel routing string: " + routing_str_low);
 }
 
@@ -545,8 +548,7 @@ std::string get_routing_string(LibrpaParallelRouting routing)
     if (routing == LIBRPA_ROUTING_AUTO) return "auto";
     if (routing == LIBRPA_ROUTING_ATOMPAIR) return "atompair";
     if (routing == LIBRPA_ROUTING_RTAU) return "rtau";
-    if (routing == LIBRPA_ROUTING_LIBRI) return "libri";
-    if (routing == LIBRPA_ROUTING_LIBGDLA) return "libgdla";
+    if (librpa_int::uses_libri_layout(routing)) return "libri";
     return "unset";
 }
 

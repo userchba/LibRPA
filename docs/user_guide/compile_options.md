@@ -142,10 +142,18 @@ cmake -B build -DLIBRPA_USE_LIBGDLA=ON \
       -DCMAKE_PREFIX_PATH="/path/to/libgdla;/path/to/libddla"
 ```
 
-In `librpa.in`, set `parallel_routing = libgdla` to select LibGDLA for all
-supported contractions. Set `parallel_routing = libri` to select LibRI in
-the same executable. The C and Fortran options provide the corresponding
-`LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
+In `librpa.in`, select the LibRI tensor layout and use the developer
+option `libri_option` to choose the contraction backend.
+
+```ini
+parallel_routing = libri
+libri_option = libgdla
+```
+
+Omitting `libri_option` or setting it to `libri` selects LibRI. The driver
+accepts `parallel_routing = libgdla` as a legacy alias for the example above.
+C and Fortran callers continue to use `LIBRPA_ROUTING_LIBGDLA` or
+`LIBRPA_ROUTING_LIBRI` directly.
 
 Unrestricted real Γ-point calculations use atom pairs for χ₀ and dense
 blocks for CPU CWCG and EXX. Multi-k grids, spinors and irreducible output
@@ -202,7 +210,8 @@ cmake -S . -B build -DLIBRPA_USE_LIBRI=ON -DLIBRPA_USE_LIBRI_GPU=ON \
   -DFFTW3_ROOT="$FFTW_PREFIX"
 ```
 
-With HIP, `parallel_routing = libgdla` and `use_gpu = t`, the default
+With HIP, `parallel_routing = libri`, `libri_option = libgdla` and
+`use_gpu = t`, the default
 ScaLAPACK selection in builds without ELPA keeps the Coulomb eigensolver
 on the CPU. Set `eigensolver_method = ddla` to select the device solver.
 Both choices retain the LibGDLA GPU contractions and DDLA linear algebra.

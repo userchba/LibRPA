@@ -44,6 +44,51 @@ void check_selected(const char *linear, const char *eigen)
     require(std::strcmp(driver::opts.eigensolver_method, eigen) == 0,
             "eigensolver changed because of input whitespace/comments");
 }
+
+void check_libri_option(const std::string &path)
+{
+    const auto check = [&](const std::string &input, LibrpaParallelRouting expected,
+                           const std::string &backend) {
+        parse(path, input);
+        require(driver::opts.parallel_routing == expected, "wrong RI contraction backend");
+        const auto echo = driver::format_runtime_options(driver::opts);
+        require(echo.find("parallel_routing = libri\n") != std::string::npos &&
+                    echo.find("libri_option = " + backend + "\n") != std::string::npos,
+                "expected separate LibRI layout and contraction backend in the log");
+    };
+    const auto reject = [&](const std::string &input, const std::string &reason) {
+        try { parse(path, input); }
+        catch (const std::runtime_error &error)
+        {
+            require(std::string(error.what()).find(reason) != std::string::npos,
+                    "unexpected libri_option error");
+            return;
+        }
+        throw std::runtime_error("accepted invalid libri_option input: " + input);
+    };
+    const std::string layout = "parallel_routing = libri  # shared layout\n";
+    const std::string gdla = "libri_option = libgdla ! contractions\n";
+    check(layout + "libri_option = libri\n", LIBRPA_ROUTING_LIBRI, "libri");
+#ifdef LIBRPA_USE_LIBGDLA
+    check("libri_option = libri\n" + gdla + layout, LIBRPA_ROUTING_LIBGDLA, "libgdla");
+    check("parallel_routing = libgdla\n", LIBRPA_ROUTING_LIBGDLA, "libgdla");
+#else
+    reject(layout + gdla, "LIBRPA_USE_LIBGDLA");
+    reject("parallel_routing = libgdla\n", "LIBRPA_USE_LIBGDLA");
+#endif
+    check(layout, LIBRPA_ROUTING_LIBRI, "libri");
+    for (const char *value : {"", "auto", "libgdla extra", "unknown"})
+        reject(layout + "libri_option = " + value + "\n", "libri_option");
+    for (const std::string route : {"auto", "rtau", "atompair"})
+    {
+        parse(path, "parallel_routing = " + route + "\n");
+        require(driver::get_routing_string(driver::opts.parallel_routing) == route,
+                "unrelated parallel routing changed");
+        reject("parallel_routing = " + route + "\n" + gdla, "libri_option");
+    }
+    reject(gdla, "libri_option");
+    reject("parallel_routing = libgdla\nlibri_option = libri\n", "libri_option");
+}
 }
 
 int main(int argc, char **argv)
@@ -52,6 +97,7 @@ int main(int argc, char **argv)
     {
         require(argc == 2, "backend input test requires a fixture path");
         const std::string path(argv[1]);
+        check_libri_option(path);
         parse(path, "");
         require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
                 "the legacy GPU switch spelling was not accepted");

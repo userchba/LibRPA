@@ -566,7 +566,8 @@ current eigenvectors; no extra physical KS solve is required.
 
 The coupled path currently requires replicated full-BZ states, native minimax
 frequencies and the shared RI coefficient layout. With
-`parallel_routing=libgdla`, LibGDLA computes both the total and excluded
+`parallel_routing = libri` and `libri_option = libgdla`, LibGDLA computes
+both the total and excluded
 responses. When GW provides the total response, cRPA reuses it and builds
 only the excluded response. Explicit magnetic q reduction is
 supported for compatible live states and targets. The QSGW task can expand

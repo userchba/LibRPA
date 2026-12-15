@@ -307,7 +307,8 @@ LibGDLA build. All default to false. Enable `use_shrink_abfs = t` and
 | `use_gpu_q_batch = t` | Request both batches and run their dense products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
 
 For the GPU path, set `use_gpu = t` and `use_gpu_q_batch = t` with
-`parallel_routing = libgdla`. Each q owner uses two complex FP64 batched
+`parallel_routing = libri` and `libri_option = libgdla`. Each q owner uses
+two complex FP64 batched
 GEMMs per window. Compression computes `U chi0 U^H` and expansion computes
 `U^H Wc U`, where U has the compressed basis on its rows. The intermediate
 stays on the device. MPI redistribution, packing and Fourier transforms

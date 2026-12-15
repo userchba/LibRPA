@@ -720,7 +720,7 @@ void Task::prepare()
     if (!uses_libri_layout(opts.parallel_routing) &&
         opts.parallel_routing != LIBRPA_ROUTING_AUTO)
     {
-        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri, libgdla, or auto");
+        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri or auto");
     }
     prepared_ = true;
 }

@@ -33,7 +33,7 @@ def prepare(workspace, backend):
         shutil.copytree(ROOT / "testcases" / name, folder)
         path = folder / "librpa/librpa.in"
         data, count = re.subn(r"(?m)^parallel_routing[ \t]*=[ \t]*libri[ \t]*$",
-                              "parallel_routing = libgdla", path.read_text())
+                              "parallel_routing = libri\nlibri_option = libgdla", path.read_text())
         if count != 1:
             raise ValueError("Check parallel_routing in " + str(path))
         data += "\neigensolver_method = scalapack\n"
@@ -49,7 +49,8 @@ def prepare(workspace, backend):
 
 def check_dispatch(output, name, backend, paired):
     log = output.read_text()
-    required = ["libRPA finished successfully", "LibGDLA periodic chi0 backend=" + backend]
+    required = ["libRPA finished successfully", "parallel_routing = libri",
+                "libri_option = libgdla", "LibGDLA periodic chi0 backend=" + backend]
     if name in (REAL, FULL_SOC):
         value = "true" if name == REAL else "false"
         required += ["use_symmetry_" + stage + " = " + value for stage in ("exx", "gw", "rpa")]

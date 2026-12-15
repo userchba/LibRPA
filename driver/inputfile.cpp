@@ -104,6 +104,31 @@ static bool get_last_assigned_value(const InputParser &parser,
     return true;
 }
 
+static LibrpaParallelRouting parse_parallel_routing(const InputParser &parser,
+                                                   std::string &libri_option)
+{
+    std::string route = "auto";
+    get_last_assigned_value(parser, "parallel_routing", route);
+    const bool legacy_gdla = route == "libgdla";
+    if (legacy_gdla) route = "libri";
+    const auto layout = driver::get_parallel_routing(route);
+
+    libri_option = legacy_gdla ? "libgdla" : "libri";
+    if (get_last_assigned_value(parser, "libri_option", libri_option))
+    {
+        if (libri_option != "libri" && libri_option != "libgdla")
+            throw std::runtime_error("Invalid libri_option '" + libri_option +
+                                     "'. Expected libri or libgdla");
+        if (layout != LIBRPA_ROUTING_LIBRI)
+            throw std::runtime_error("libri_option requires parallel_routing = libri");
+        if (legacy_gdla && libri_option != "libgdla")
+            throw std::runtime_error("parallel_routing = libgdla conflicts with libri_option = libri");
+    }
+
+    // Encode the choice once for the existing API, before resolving the GPU solver policy.
+    return libri_option == "libgdla" ? LIBRPA_ROUTING_LIBGDLA : layout;
+}
+
 static void parse_qsgw_string(const InputParser &parser,
                               const std::string &name,
                               std::string &value)
@@ -705,7 +730,7 @@ void parse_inputfile_to_params(const std::string &fn)
     parser.parse_string("restart_from_dir", stmp, flag);
     if (flag == 0)
         opts.set_restart_from_dir(stmp.c_str());
-    _parse_string_post(opts, parallel_routing, get_parallel_routing);
+    opts.parallel_routing = parse_parallel_routing(parser, dev_opts.libri_option);
 
     parser.parse_bool("debug", btmp, false, flag);  // backward-compatible
     if (btmp) driver_params.output_level = LIBRPA_VERBOSE_DEBUG;

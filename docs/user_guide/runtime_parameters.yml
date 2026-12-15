@@ -136,6 +136,11 @@ blocks:
       - driver.sternheimer_matrix_only
 
   - heading: Common Settings
+    text: |
+      With `parallel_routing = libri`, the standalone driver accepts the developer
+      option `libri_option = libri` (default) or `libri_option = libgdla`. Both
+      backends use the LibRI coefficient layout. LibGDLA requires a build with
+      `LIBRPA_USE_LIBGDLA=ON`. Omit this option for all other routes.
     fields:
       - api.output_dir
       - api.restart_from_dir

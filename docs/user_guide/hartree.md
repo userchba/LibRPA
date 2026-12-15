@@ -83,8 +83,8 @@ The first implementation requires a complete Gamma-centered BZ mean-field grid, 
 three-dimensional periodic geometry, and no atomic-position Bloch phase
 (`bloch_ratom=0`). The producer's remaining Bloch convention must match the
 computation API and native comparison; these restrictions are not a claim of
-support for arbitrary basis gauges. Select `parallel_routing=libri` or
-`parallel_routing=libgdla`.
+support for arbitrary basis gauges. Select `parallel_routing = libri` and set
+`libri_option` to `libri` (default) or `libgdla`.
 `parallel_routing=auto` selects `libri` before any data input. Explicit `rtau`
 and `atompair` routes are rejected collectively at that point. The `rtau`
 setter uses a different coefficient representation that this Hartree backend
