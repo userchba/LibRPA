@@ -22,6 +22,10 @@ struct DevOptions
     bool use_mixed_type_ddla;
     // Standalone driver only. Both backends use the LibRI coefficient layout.
     std::string libri_option = "libri";
+    // Solve (I - V chi0) Wc = V chi0 V directly with Lanczos+Householder (lambda0, u0) head/wing.
+    bool use_direct_wc;
+    // Direct Wc linear solver variant: bpiv, nopiv, lu, or cholesky_v.
+    std::string wc_direct_solver;
 
     DevOptions();
 };

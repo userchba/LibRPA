@@ -21,6 +21,8 @@ void parse(const std::string &path, const std::string &settings, bool set_cpu_de
     driver::driver_params = driver::DriverParams{};
     librpa_init_options(&driver::opts);
     librpa_int::global::dev_opts.use_mixed_type_ddla = false;
+    librpa_int::global::dev_opts.use_direct_wc = true;
+    librpa_int::global::dev_opts.wc_direct_solver = "bpiv";
     {
         std::ofstream input(path);
         input << "task = print_minimax\n";
@@ -176,6 +178,19 @@ int main(int argc, char **argv)
         try { parse(path, "linear_algorithm = elpa\n"); }
         catch (const std::runtime_error &) { rejected = true; }
         require(rejected, "ELPA is an eigensolver, not a dense linear backend");
+        parse(path, "use_direct_wc = false\nwc_direct_solver = lu\n");
+        require(!librpa_int::global::dev_opts.use_direct_wc &&
+                librpa_int::global::dev_opts.wc_direct_solver == "lu",
+                "direct Wc dev options must parse");
+#ifdef LIBRPA_USE_DDLA
+        parse(path, "linear_algorithm = ddla\nwc_direct_solver = nopiv\n");
+        require(librpa_int::global::dev_opts.wc_direct_solver == "nopiv",
+                "nopiv solver must parse with linear_algorithm = ddla");
+        rejected = false;
+        try { parse(path, "linear_algorithm = scalapack\nwc_direct_solver = nopiv\n"); }
+        catch (const std::runtime_error &) { rejected = true; }
+        require(rejected, "nopiv solver must require linear_algorithm = ddla");
+#endif
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }

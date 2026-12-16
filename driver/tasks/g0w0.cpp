@@ -724,26 +724,34 @@ void driver::task_g0w0()
 
     profiler.start("g0w0", "G0W0 quasi-particle calculation");
 
-    profiler.start("read_vq_cut", "Load truncated Coulomb");
-
-    // Prepare input specific to G0W0
     auto routing = opts.parallel_routing;
     if (routing == LIBRPA_ROUTING_AUTO) routing = librpa_int::decide_auto_routing(n_atoms, n_kpoints * opts.nfreq);
 
-    if (routing == LIBRPA_ROUTING_RTAU)
+    const bool need_coul_cut = !driver::get_bool(opts.use_fullcoul_exx) ||
+                               !driver::get_bool(opts.use_fullcoul_eps) ||
+                               !driver::get_bool(opts.use_fullcoul_wc);
+    if (need_coul_cut)
     {
-        read_Vq_full(driver_params.input_dir, driver_params.prefix_coul_cut, true,
-                     driver_params.version_coul_reader,
-                     driver::get_bool(driver::opts.use_shrink_abfs));
+        profiler.start("read_vq_cut", "Load truncated Coulomb");
+        if (routing == LIBRPA_ROUTING_RTAU)
+        {
+            read_Vq_full(driver_params.input_dir, driver_params.prefix_coul_cut, true,
+                         driver_params.version_coul_reader,
+                         driver::get_bool(driver::opts.use_shrink_abfs));
+        }
+        else
+        {
+            // NOTE: local_atpair set during read_data::read_ri.
+            read_Vq_row(driver_params.input_dir, driver_params.prefix_coul_cut, opts.vq_threshold,
+                        local_atpair, true, driver_params.version_coul_reader,
+                        driver::get_bool(driver::opts.use_shrink_abfs));
+        }
+        profiler.stop("read_vq_cut");
     }
     else
     {
-        // NOTE: local_atpair set during read_data::read_ri.
-        read_Vq_row(driver_params.input_dir, driver_params.prefix_coul_cut, opts.vq_threshold,
-                    local_atpair, true, driver_params.version_coul_reader,
-                    driver::get_bool(driver::opts.use_shrink_abfs));
+        lib_printf_root("Skipping truncated Coulomb input because full Coulomb is selected for EXX, eps, and Wc\n");
     }
-    profiler.stop("read_vq_cut");
 
     const auto file_df = driver_params.input_dir + driver_params.fn_dielfunc;
     const bool need_wing = opts.option_dielect_func == 3 || opts.option_dielect_func == 53;

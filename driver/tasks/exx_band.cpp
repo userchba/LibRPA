@@ -22,24 +22,27 @@ void driver::task_exx_band()
 
     profiler.start("exx_band", "Exact-exchange-only calculation of band structure");
 
-    profiler.start("read_vq_cut", "Load truncated Coulomb");
     auto routing = opts.parallel_routing;
     if (routing == LIBRPA_ROUTING_AUTO) routing = librpa_int::decide_auto_routing(n_atoms, n_kpoints * opts.nfreq);
 
-    if (routing == LIBRPA_ROUTING_RTAU)
+    if (!driver::get_bool(opts.use_fullcoul_exx))
     {
-        read_Vq_full(driver_params.input_dir, driver_params.prefix_coul_cut, true,
-                     driver_params.version_coul_reader,
-                     driver::get_bool(driver::opts.use_shrink_abfs));
+        profiler.start("read_vq_cut", "Load truncated Coulomb");
+        if (routing == LIBRPA_ROUTING_RTAU)
+        {
+            read_Vq_full(driver_params.input_dir, driver_params.prefix_coul_cut, true,
+                         driver_params.version_coul_reader,
+                         driver::get_bool(driver::opts.use_shrink_abfs));
+        }
+        else
+        {
+            // NOTE: local_atpair set during read_data::read_ri.
+            read_Vq_row(driver_params.input_dir, driver_params.prefix_coul_cut, opts.vq_threshold,
+                        local_atpair, true, driver_params.version_coul_reader,
+                        driver::get_bool(driver::opts.use_shrink_abfs));
+        }
+        profiler.stop("read_vq_cut");
     }
-    else
-    {
-        // NOTE: local_atpair set during read_data::read_ri.
-        read_Vq_row(driver_params.input_dir, driver_params.prefix_coul_cut, opts.vq_threshold,
-                    local_atpair, true, driver_params.version_coul_reader,
-                    driver::get_bool(driver::opts.use_shrink_abfs));
-    }
-    profiler.stop("read_vq_cut");
 
     profiler.start("read_vxc", "Load DFT xc potential");
     std::vector<matrix> vxc;

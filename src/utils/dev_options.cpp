@@ -10,7 +10,9 @@ DevOptions::DevOptions() :
     use_wc_q_batch(false),
     use_gpu_q_batch(false),
     use_real_dense_gw_wc(false),
-    use_mixed_type_ddla(false)
+    use_mixed_type_ddla(false),
+    use_direct_wc(true),
+    wc_direct_solver("bpiv")
 {}
 
 namespace global
