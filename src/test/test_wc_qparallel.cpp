@@ -125,7 +125,7 @@ Matz reference(int iq, int f)
 int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_cpu,
            bool enabled, bool inconsistent = false, bool factor_failure = false,
            bool interleaved = false, bool oversized = false, int allocation_attempt = 0,
-           bool dense_symmetry = false, bool shell_metadata = true)
+           bool dense_symmetry = false, bool shell_metadata = true, bool split_blocks = false)
 {
     PeriodicBoundaryData pbc;
     pbc.set_latvec({4., 0., 0., 0., 5., 0., 0., 0., 6.});
@@ -139,6 +139,7 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
     const int naux = oversized ? 65536 : allocation_attempt ? 17 : 3;
     const int ninput = oversized ? 3 : naux;
     AtomicBasis wfc({2}), aux({static_cast<std::size_t>(naux)});
+    if (split_blocks) aux.set(std::vector<std::size_t>{1, 2});
     MeanField mf(1, nq, 2, 2);
     TFGrids times(6);
     times.generate_minimax(1., 8.);
@@ -147,8 +148,17 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
     {
         // A unitary identity group keeps every q distinct while exercising
         // collective symmetry restoration and dense chi0 materialization.
-        if (shell_metadata) aux.set_l_shells({{0, 0, 0}});
-        symmetry.set_crystal_structure(pbc.latvec, pbc.G, {{0, 0}}, {{0, {0., 0., 0.}}});
+        if (split_blocks)
+        {
+            aux.set_l_shells({{0}, {0, 0}});
+            symmetry.set_crystal_structure(pbc.latvec, pbc.G, {{0, 0}, {1, 1}},
+                                           {{0, {0., 0., 0.}}, {1, {.25, .25, .25}}});
+        }
+        else
+        {
+            if (shell_metadata) aux.set_l_shells({{0, 0, 0}});
+            symmetry.set_crystal_structure(pbc.latvec, pbc.G, {{0, 0}}, {{0, {0., 0., 0.}}});
+        }
         symmetry.set_rspace_operations({SpaceGroupSymOp::IDENTITY});
         symmetry.set_symmetry_spin_operations({SymmetrySpinOperation{}}, false);
         symmetry.set_available();
@@ -175,6 +185,42 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
     for (int iq = 0; iq != nq; ++iq)
     {
         const auto q = pbc.klist_coul.at(iq);
+        if (split_blocks)
+        {
+            // Two unequal atom sizes, omitted off-diagonal Coulomb blocks
+            // and two additive sources per chi0 block. Change the sources
+            // with q and frequency, including in the one-q tail.
+            for (int a = 0; a < 2; ++a)
+            {
+                if (grid.myid == a)
+                {
+                    auto u = std::make_shared<ComplexMatrix>(a + 1, a + 1);
+                    auto v = std::make_shared<ComplexMatrix>(a + 1, a + 1);
+                    for (int i = 0; i <= a; ++i)
+                    {
+                        (*u)(i, i) = 2. + a + i + iq;
+                        (*v)(i, i) = 1. + a + i + iq;
+                    }
+                    veps[a][a][q] = u;
+                    vwc[a][a][q] = v;
+                }
+                for (int b = a; b < 2; ++b)
+                    for (int f = 0; f < times.get_freq_nodes().size(); ++f)
+                    {
+                        const int source = (iq + f + a + b) % grid.nprocs;
+                        if (grid.myid != source && grid.myid != (source + 1) % grid.nprocs) continue;
+                        const int row = dense_symmetry ? b : a;
+                        const int col = dense_symmetry ? a : b;
+                        auto &block = response[times.get_freq_nodes()[f]][q][row][col];
+                        block.create(row + 1, col + 1);
+                        const auto dense = dense_response(iq, f);
+                        for (int i = 0; i <= row; ++i)
+                            for (int j = 0; j <= col; ++j)
+                                block(i, j) = 0.5 * dense(row + i, col + j);
+                    }
+            }
+            continue;
+        }
         if (grid.myid == 0)
         {
             auto a = std::make_shared<ComplexMatrix>(ninput, ninput);
@@ -194,6 +240,25 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
             }
     }
     chi.swap_chi0_q(response);
+    if (split_blocks && !dense_symmetry && !interleaved && !gpu && !ddla_cpu)
+    {
+        // Reject a malformed source before entering the first all-to-all.
+        // All ranks must be able to retry with the same inputs.
+        auto bad = veps;
+        if (grid.myid == 1) bad.at(1).at(1).at(pbc.klist_coul.front()) = std::make_shared<ComplexMatrix>(1, 2);
+        bool caught = false;
+        try
+        {
+            compute_Wc_freq_q(chi, bad, vwc, 0., false, 0, {}, nullptr, grid, ad,
+                              false, ".", false, "scalapack", "scalapack");
+        }
+        catch (const std::exception &e)
+        {
+            caught = std::string(e.what()).find("W q batch sources") != std::string::npos;
+            global::profiler.terminate();
+        }
+        assert(caught);
+    }
     allocation_fault = {};
     const bool failing_rank = kctx.kpoint_group_id() == 1 && kctx.blacs_h.myid == 0;
     if (allocation_attempt && failing_rank)
@@ -340,7 +405,12 @@ int main(int argc, char **argv)
             if (grid.nprocs > 1) check(grid, 3, 1, gpu, cpu, true, true);
             if (grid.nprocs == 4)
                 for (bool interleaved : {false, true})
+                {
                     check(grid, 5, 4, gpu, cpu, true, false, false, interleaved, true);
+                    for (bool symmetry : {false, true})
+                        check(grid, 5, 4, gpu, cpu, true, false, false, interleaved,
+                              false, 0, symmetry, true, true);
+                }
         }
         assert(!preparation_only || (grid.nprocs == 4 && !gpu && !cpu));
         if (!preparation_only && grid.nprocs % 2 == 0)

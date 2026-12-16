@@ -2273,6 +2273,229 @@ void prepare_wc_input_collectively(const MpiCommHandler &comm, const char *stage
 }
 
 #ifdef LIBRPA_USE_LIBRI
+// With one rank per q group every recipient owns a complete matrix.
+// Exchange one field for all active groups together, in upper atom-pair
+// order. Counts describe sparse senders independently for every q and
+// frequency. Several ranks may contribute to the same block.
+class WcQWave
+{
+    const MpiCommHandler &comm_;
+    const AtomicBasis &basis_;
+    const ArrayDesc &desc_;
+    struct Source
+    {
+        const ComplexMatrix *block = nullptr;
+        bool adjoint = false;
+    };
+    std::vector<atpair_t> pairs_;
+    std::vector<int> ranks_, send_sizes_, recv_sizes_, send_count_, recv_count_, send_pos_, recv_pos_;
+    std::vector<Source> sources_;
+    std::vector<cplxdb> send_, recv_;
+
+    template <class Visit>
+    symmetry_atom_block_matrix_map_t gather(bool active, bool restore, Visit visit)
+    {
+        const int stride = as_int(pairs_.size());
+        prepare_wc_input_collectively(comm_, "q batch sources", [&]
+        {
+            std::fill(sources_.begin(), sources_.end(), Source{});
+            std::fill(send_sizes_.begin(), send_sizes_.end(), 0);
+            for (std::size_t k = 0; k < ranks_.size(); ++k)
+                visit(k, [&](atom_t i, atom_t j, const ComplexMatrix *v)
+                {
+                    if (i >= basis_.n_atoms || j >= basis_.n_atoms || !v || !v->c ||
+                        v->nr != as_int(basis_[i]) || v->nc != as_int(basis_[j]) ||
+                        v->size != as_int(basis_[i] * basis_[j]))
+                        throw LIBRPA_RUNTIME_ERROR("Invalid W q batch atom block");
+                    // The ordinary collector reads upper blocks only. Symmetry
+                    // uses a local lower block in preference to its upper mate.
+                    if (i > j && !restore) return;
+                    const atpair_t key = std::minmax(i, j);
+                    const auto it = std::lower_bound(pairs_.begin(), pairs_.end(), key);
+                    if (it == pairs_.end() || *it != key)
+                        throw LIBRPA_RUNTIME_ERROR("Unknown W q batch atom pair");
+                    const auto slot = ranks_[k] * stride + (it - pairs_.begin());
+                    if (!sources_[slot].adjoint) sources_[slot] = {v, i > j};
+                    send_sizes_[slot] = v->size;
+                });
+        });
+        MPI_Alltoall(send_sizes_.data(), stride, MPI_INT, recv_sizes_.data(), stride, MPI_INT, comm_.comm);
+
+        symmetry_atom_block_matrix_map_t blocks;
+        prepare_wc_input_collectively(comm_, "q batch packing", [&]
+        {
+            if (active)
+                for (const auto &[i, j] : pairs_) blocks[i][j].create(as_int(basis_[i]), as_int(basis_[j]));
+            int ns = 0, nr = 0;
+            for (int r = 0; r < comm_.nprocs; ++r)
+            {
+                send_pos_[r] = ns;
+                recv_pos_[r] = nr;
+                for (int k = 0; k < stride; ++k)
+                {
+                    const auto [i, j] = pairs_[k];
+                    const int n = recv_sizes_[r * stride + k];
+                    if (n && (!active || n != as_int(basis_[i] * basis_[j])))
+                        throw LIBRPA_RUNTIME_ERROR("Incompatible W q batch receive layout");
+                    ns += send_sizes_[r * stride + k];
+                    nr += n;
+                }
+                send_count_[r] = ns - send_pos_[r];
+                recv_count_[r] = nr - recv_pos_[r];
+            }
+            send_.resize(ns);
+            recv_.resize(nr);
+            auto *out = send_.data();
+            for (const auto &[v, adjoint] : sources_)
+            {
+                if (!v) continue;
+                if (adjoint)
+                    for (int j = 0; j < v->nc; ++j)
+                        for (int i = 0; i < v->nr; ++i) *out++ = std::conj((*v)(i, j));
+                else
+                    out = std::copy_n(v->c, v->size, out);
+            }
+        });
+        MPI_Alltoallv(send_.data(), send_count_.data(), send_pos_.data(), MPI_C_DOUBLE_COMPLEX,
+                      recv_.data(), recv_count_.data(), recv_pos_.data(), MPI_C_DOUBLE_COMPLEX, comm_.comm);
+        prepare_wc_input_collectively(comm_, "q batch assembly", [&]
+        {
+            if (!active) return;
+            // Accumulate in source-rank order. Absent blocks remain zero.
+            const auto *in = recv_.data();
+            for (int r = 0; r < comm_.nprocs; ++r)
+                for (int k = 0; k < stride; ++k)
+                {
+                    const int n = recv_sizes_[r * stride + k];
+                    if (!n) continue;
+                    const auto [i, j] = pairs_[k];
+                    auto *dst = blocks.at(i).at(j).c;
+                    for (int t = 0; t < n; ++t) dst[t] += *in++;
+                }
+        });
+        return blocks;
+    }
+
+    Matz materialize(const symmetry_atom_block_matrix_map_t &blocks, bool hermitize) const
+    {
+        auto result = init_local_mat<cplxdb>(desc_, MAJOR::COL);
+        for (const auto &[i, j] : pairs_)
+        {
+            const auto &v = blocks.at(i).at(j);
+            const int row = as_int(basis_.get_global_index(i, 0));
+            const int col = as_int(basis_.get_global_index(j, 0));
+            for (int y = 0; y < v.nc; ++y)
+                for (int x = 0; x < v.nr; ++x)
+                {
+                    const auto z = v(x, y);
+                    result(row + x, col + y) = hermitize && i == j ? 0.5 * (z + std::conj(v(y, x))) : z;
+                    if (i != j) result(col + y, row + x) = std::conj(z);
+                }
+        }
+        return result;
+    }
+
+public:
+    WcQWave(const MpiCommHandler &comm, const AtomicBasis &basis, const ArrayDesc &desc)
+        : comm_(comm), basis_(basis), desc_(desc) {}
+
+    // Bound each packed buffer by 256 MiB even with replicated inputs.
+    // A positive block size also bounds the number of metadata entries.
+    bool supported(const WcCollectionRequest &request) const
+    {
+        const auto n = basis_.nb_total;
+        const auto atoms = basis_.n_atoms;
+        constexpr auto limit = (std::size_t(256) << 20) / sizeof(cplxdb);
+        if (!n || n > limit / comm_.nprocs / n ||
+            request.symmetry_pairs.size() != atoms * (atoms + 1) / 2 ||
+            request.symmetry_pairs.size() > (1u << 20) / comm_.nprocs)
+            return false;
+        for (std::size_t i = 0; i < atoms; ++i)
+            if (!basis_[i]) return false;
+        return true;
+    }
+
+    void collect(Chi0 &chi0, const atpair_k_cplx_mat_t &eps, const atpair_k_cplx_mat_t &wc,
+                 const KPointBlacsParallelContext &pool, const std::vector<Vector3_Order<double>> &qs,
+                 std::size_t begin, std::size_t end, WcPreparedInputs &input)
+    {
+        const std::size_t iq = begin + pool.kpoint_group_id();
+        const bool active = iq < end;
+        std::map<atom_t, size_t> sizes;
+        std::vector<SpeciesBasisLayout> layouts;
+        std::vector<double> frequencies;
+        const Vector3_Order<double> *fractional = nullptr;
+        bool restore = false;
+        prepare_wc_input_collectively(comm_, "q batch layout", [&]
+        {
+            frequencies = chi0.tfg.get_freq_nodes();
+            const auto &pairs = input.request.symmetry_pairs;
+            pairs_.assign(pairs.begin(), pairs.end());
+            ranks_.resize(end - begin);
+            for (std::size_t k = 0; k < ranks_.size(); ++k) ranks_[k] = pool.global_rank(as_int(k), 0);
+            const auto p = comm_.nprocs;
+            sources_.resize(p * pairs_.size());
+            send_sizes_.resize(sources_.size());
+            recv_sizes_.resize(sources_.size());
+            send_count_.resize(p);
+            recv_count_.resize(p);
+            send_pos_.resize(p);
+            recv_pos_.resize(p);
+            sizes = build_atom_nabf_map(basis_);
+            layouts = basis_.build_species_basis_layouts(chi0.symmetry_context.atom_to_type);
+            restore = chi0.use_symmetry_context && !chi0.qstar_only_symmetry &&
+                can_symmetrize_symmetry_chi0_ibz_blocks(chi0.symmetry_context, layouts, sizes, chi0.pbc);
+            if (active && restore)
+            {
+                const auto &list = chi0.pbc.klist;
+                const auto it = find_matching_symmetry_qpoint_in_sequence(list, qs[iq]);
+                if (it != list.end()) fractional = &chi0.pbc.kfrac_list.at(it - list.begin());
+            }
+        });
+        auto coulomb = [&](const auto &field, Matz &out, const char *stage)
+        {
+            const auto blocks = gather(active, false, [&](std::size_t k, auto add)
+            {
+                for (const auto &[i, row] : field)
+                    for (const auto &[j, values] : row) add(i, j, values.at(qs[begin + k]).get());
+            });
+            prepare_wc_input_collectively(comm_, stage, [&]
+            {
+                if (active) out = materialize(blocks, false);
+            });
+        };
+        coulomb(eps, input.coulomb_eps, "bare Coulomb materialization");
+        coulomb(wc, input.coulomb_wc, "truncated Coulomb materialization");
+        for (double freq : frequencies)
+        {
+            const auto &all = chi0.get_chi0_q();
+            auto f = all.find(freq);
+            auto blocks = gather(active, restore, [&](std::size_t k, auto add)
+            {
+                if (f == all.end()) return;
+                auto q = f->second.find(qs[begin + k]);
+                if (q == f->second.end()) return;
+                for (const auto &[i, row] : q->second)
+                    for (const auto &[j, v] : row) add(i, j, &v);
+            });
+            prepare_wc_input_collectively(comm_, "chi0 materialization", [&]
+            {
+                if (active)
+                {
+                    if (fractional)
+                        blocks = symmetrize_symmetry_ibz_kspace_operator_blocks(
+                            chi0.symmetry_context, layouts, *fractional, blocks, sizes,
+                            &input.request.symmetry_pairs);
+                    input.chi0.emplace(freq, materialize(blocks, restore));
+                }
+                if (f != all.end())
+                    for (auto k = begin; k < end; ++k)
+                        if (f->second.count(qs[k])) chi0.free_chi0_q(freq, qs[k]);
+            });
+        }
+    }
+};
+
 // Source ownership is on source_comm; only ranks in the selected q group
 // request blocks. No full response-map replication is needed between groups.
 Matz collect_wc_coulomb(const Chi0 &chi0, const atpair_k_cplx_mat_t &coulomb,
@@ -3741,9 +3964,21 @@ WcFreqQResult compute_Wc_freq_q(
     {
         collection_request = make_wc_collection_request(chi0.atbasis_abf, local_desc);
     });
+    WcQWave batch(world, chi0.atbasis_abf, local_desc);
+    int batched = 0;
+    if (n_q_groups == world.nprocs)
+    {
+        // MPI_Alltoall requires the same metadata stride on every rank.
+        const int stride = batch.supported(collection_request) ? as_int(collection_request.symmetry_pairs.size()) : 0;
+        int min_stride = 0, max_stride = 0;
+        world.allreduce(&stride, &min_stride, 1, MPI_MIN);
+        world.allreduce(&stride, &max_stride, 1, MPI_MAX);
+        batched = min_stride > 0 && min_stride == max_stride;
+    }
     const WcCollectionRequest empty_request;
     global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid\n",
         n_q_groups, world.nprocs / n_q_groups, grid.nprows, grid.npcols);
+    if (batched) global::lib_printf_root("W q collection: batched atom blocks per frequency\n");
     WcMatrices result;
     for (std::size_t wave = 0; wave < qpoints.size(); wave += n_q_groups)
     {
@@ -3752,21 +3987,26 @@ WcFreqQResult compute_Wc_freq_q(
         printf_comm_root(world, "Computing Wc(q) batch, %zu-%zu / %zu\n",
                          wave + 1, end, qpoints.size());
         global::profiler.start("epsilon_q_pool_collect");
-        for (std::size_t iq = wave; iq < end; ++iq)
+        if (batched)
+            batch.collect(chi0, coulmat_eps, coulmat_wc, pool, qpoints, wave, end, input);
+        else
         {
-            const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
-            // The descriptor and basis do not change between q points or frequencies.
-            const auto &request = target ? collection_request : empty_request;
-            auto veps = collect_wc_coulomb(chi0, coulmat_eps, qpoints[iq], world, local_desc, target, request);
-            auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
-            if (target) { input.coulomb_eps = std::move(veps); input.coulomb_wc = std::move(vwc); }
-            for (double freq : chi0.tfg.get_freq_nodes())
+            for (std::size_t iq = wave; iq < end; ++iq)
             {
-                auto response = collect_wc_chi0(chi0, freq, qpoints[iq], world, local_desc, target, request);
-                prepare_wc_input_collectively(world, "chi0 retention", [&]
+                const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
+                // The descriptor and basis do not change between q points or frequencies.
+                const auto &request = target ? collection_request : empty_request;
+                auto veps = collect_wc_coulomb(chi0, coulmat_eps, qpoints[iq], world, local_desc, target, request);
+                auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
+                if (target) { input.coulomb_eps = std::move(veps); input.coulomb_wc = std::move(vwc); }
+                for (double freq : chi0.tfg.get_freq_nodes())
                 {
-                    if (target) input.chi0.emplace(freq, std::move(response));
-                });
+                    auto response = collect_wc_chi0(chi0, freq, qpoints[iq], world, local_desc, target, request);
+                    prepare_wc_input_collectively(world, "chi0 retention", [&]
+                    {
+                        if (target) input.chi0.emplace(freq, std::move(response));
+                    });
+                }
             }
         }
         global::profiler.stop("epsilon_q_pool_collect");

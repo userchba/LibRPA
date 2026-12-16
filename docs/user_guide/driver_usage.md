@@ -352,10 +352,18 @@ uses the full dataset grid.
 
 Inputs are collected from their atom-pair owners into the assigned group,
 and W is returned to the original dataset distribution for self-energy,
-Fourier, symmetry and auxiliary-basis unfolding consumers. Additional retained
-host storage is limited to the two Coulomb matrices and frequency responses
-for one q point per group. Collection, redistribution and unequal q workloads
-can limit scaling. Groups without a q point in a batch are idle.
+Fourier, symmetry and auxiliary-basis unfolding consumers. Each group
+retains two Coulomb matrices and the frequency responses for one q point.
+Groups without a q point in the last batch still participate in the input
+and output exchanges.
+
+With one MPI rank per group, W can collect all active q points together.
+It exchanges the two Coulomb fields separately and streams the response
+one frequency at a time. The log reports `W q collection: batched atom
+blocks per frequency` when this path is active. Each rank allows up to
+256 MiB for each of the send and receive buffers. Larger layouts and
+multi-rank groups keep the per-q collection path. Collection, redistribution
+and unequal q workloads can limit scaling.
 
 GPU groups have separate DDLA handles and retain each process's GPU
 assignment. External LibDDLA installations need the same subcommunicator
