@@ -13,6 +13,6 @@ Each patch retains the upstream license. Upstream submission status for the exis
 | greenX/0001-librpa-build-integration.patch | Select LibRPA components, use relative install paths, and preserve compiler-specific flags. |
 | [LibDDLA/0001-macos-cpu-portability.patch](LibDDLA/0001-macos-cpu-portability.patch) | On macOS, resolve optional BLAS thread controls at runtime and label the fallback resource counters as process-wide. |
 
-LibRI and cereal use unmodified upstream headers. LibDDLA uses its release
+LibRI and cereal use unmodified upstream headers. LibDDLA uses a pinned commit
 archive with the portability patch above. Compatibility requirements are in
 [third-party maintenance](../../docs/develop/thirdparty.md#backend-dependency-compatibility).

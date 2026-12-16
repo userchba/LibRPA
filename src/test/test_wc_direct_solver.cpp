@@ -150,6 +150,21 @@ void run_lanczos_and_householder_case(BlacsCtxtHandler& grid, int n, int nb, boo
         find_largest_eigenpair_lanczos(dA.data(), desc, n, lam0, du.data(), desc_u);
         require(std::abs(lam0 - ref_lambda0) <= 1e-10 * std::max(1.0, ref_lambda0),
                 "Lanczos eigenvalue mismatch (DDLA)", grid.comm());
+        ddla::vector<T> scratch(h, mat_sz);
+        double residual = 0.0;
+        const int cycles = find_largest_eigenpair_krylov(
+            dA.data(), scratch.data(), desc, lam0, du.data(), desc_u, residual);
+        require(cycles > 0 && residual <= 1e-12, "Krylov residual mismatch", grid.comm());
+        require(gather_matrix(dA.data(), desc) == A_mat, "Krylov changed V", grid.comm());
+        require(std::abs(lam0 - ref_lambda0) <= 1e-10 * std::max(1.0, ref_lambda0),
+                "Krylov eigenvalue mismatch", grid.comm());
+        const auto mode = gather_matrix(du.data(), desc_u);
+        double projector_error = 0.0;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+                projector_error = std::max(projector_error, std::abs(mode[i] * conj_val(mode[j]) -
+                    A_ref[i + n * (n - 1)] * conj_val(A_ref[j + n * (n - 1)])));
+        require(projector_error < 1e-10, "Krylov head projector mismatch", grid.comm());
         T sigma{};
         build_householder_vector(du.data(), desc_u, n, dw.data(), sigma);
         apply_householder_similarity(n, dA.data(), desc, dw.data(), desc_u);
@@ -316,6 +331,11 @@ int main(int argc, char** argv)
 #endif
             }
         }
+#ifdef LIBRPA_USE_DDLA
+        // Exercise a partial subspace and nonuniform local blocks.
+        run_lanczos_and_householder_case<double>(grid, 47, 8, true, gpu);
+        run_lanczos_and_householder_case<std::complex<double>>(grid, 47, 8, true, gpu);
+#endif
         for (int nb : {1, 3})
         {
             run_linear_solver_case<double>(grid, 9, 9, nb, "lu", false, false);

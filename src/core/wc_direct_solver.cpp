@@ -497,6 +497,44 @@ void find_largest_eigenpair_lanczos(
     canonicalize_vector_phase(n, u0, desc_u0);
 }
 
+#ifdef LIBRPA_USE_DDLA
+template <typename T>
+int find_largest_eigenpair_krylov(const T* A, T* scratch, const ArrayDesc& desc_A,
+                                  double& lambda0, T* u0, const ArrayDesc& desc_u0,
+                                  double& relative_residual)
+{
+    const int n = desc_A.m();
+    // The LU product tile is idle until the frequency loop. DDLA scales A in place.
+    if (desc_A.m_loc() && desc_A.n_loc())
+        LaConnector::copy_local(scratch, A, storage_size(desc_A), desc_A);
+    const int cycles = LaConnector::largest_hermitian_krylov(
+        scratch, desc_A, lambda0, u0, desc_u0, 1e-13);
+    canonicalize_vector_phase(n, u0, desc_u0);
+
+    // Test the original, unscaled operator with the same criterion as Lanczos.
+    const auto scalar = make_matched_desc(desc_A, 1, 1);
+    BackendBuffer<T> s(scalar, storage_size(scalar));
+    BackendBuffer<T> r(desc_u0, storage_size(desc_u0));
+    LaConnector::pgemm('N', 'N', n, 1, n, T(1), A, 1, 1, desc_A,
+                       u0, 1, 1, desc_u0, T(0), r.data(), 1, 1, desc_u0);
+    if (desc_u0.m_loc() && desc_u0.n_loc())
+        local_axpy(desc_u0.m_loc(), T(-lambda0), u0, 1, r.data(), 1, desc_u0);
+    const double norm2 = std::real(dist_dot(n, u0, u0, desc_u0, s.data(), scalar));
+    const double res2 = std::real(dist_dot(n, r.data(), r.data(), desc_u0, s.data(), scalar));
+    relative_residual = std::sqrt(res2) / std::max(1.0, std::abs(lambda0));
+    if (!std::isfinite(norm2) || std::abs(norm2 - 1.0) > 1e-12 ||
+        !std::isfinite(lambda0) || !std::isfinite(relative_residual) || relative_residual > 1e-12)
+        throw LIBRPA_RUNTIME_ERROR("DDLA Krylov Gamma eigenpair failed the original Coulomb residual check");
+    return cycles;
+}
+
+template int find_largest_eigenpair_krylov<double>(
+    const double*, double*, const ArrayDesc&, double&, double*, const ArrayDesc&, double&);
+template int find_largest_eigenpair_krylov<std::complex<double>>(
+    const std::complex<double>*, std::complex<double>*, const ArrayDesc&, double&,
+    std::complex<double>*, const ArrayDesc&, double&);
+#endif
+
 template <typename T>
 void build_householder_vector(
     const T* u0, const ArrayDesc& desc_u0, int n,

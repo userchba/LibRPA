@@ -117,6 +117,26 @@ inline bool is_device_array(const void* ptr, const ArrayDesc& desc)
 #endif
 }
 
+#ifdef LIBRPA_USE_DDLA
+// A is destroyed. Z is distributed and the Ritz value is returned on each host.
+template <typename T>
+inline int largest_hermitian_krylov(T* A, const ArrayDesc& ad_A, double& value,
+                                    T* Z, const ArrayDesc& ad_Z, double tolerance)
+{
+    const auto handle = ad_A.ddla_handle();
+    if (!ad_A.use_ddla_linear() || !handle || ad_Z.ddla_handle() != handle)
+        throw std::invalid_argument("Krylov requires a shared DDLA handle");
+    const int n = ad_A.m();
+    int info = 0, cycles = 0, converged = 0;
+    ddla::pheevd_krylov(handle, 'U', n, 1, "LA", std::min(n, 32), A, ad_A.desc,
+                        &value, Z, ad_Z.desc, tolerance, 8, info, 0.0, &cycles, &converged);
+    if (info != 0 || converged != 1)
+        throw std::runtime_error("DDLA Krylov failed to converge, info=" + std::to_string(info)
+                                 + ", cycles=" + std::to_string(cycles));
+    return cycles;
+}
+#endif
+
 // A/Z are caller-owned pointers in the selected solver's memory space.
 // W is host memory for DDLA/ScaLAPACK; ELPA uses its native A/W/Z placement.
 // Handles and GPU buffers must be prepared by the caller. ScaLAPACK workspace

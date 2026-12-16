@@ -139,13 +139,14 @@ Use `rpa_lib` to link a C or C++ consumer. With `LIBRPA_ENABLE_FORTRAN_BIND=ON`,
 ### LibDDLA
 
 `LIBRPA_USE_DDLA=ON` requires LibDDLA, including CPU-only builds; CUDA/HIP
-enables it automatically. The manifest selects release 0.0.7 at
-`0a65e570d3d3bc70e4d53a7e992b2de60abc884c`. The
+enables it automatically. The manifest selects the Krylov-Schur revision at
+`3772203ef3d11f152bd6ace16aa41f8e3fd4c810`. The
 [macOS portability patch](../../thirdparty/patches/LibDDLA/0001-macos-cpu-portability.patch)
 records its purpose and upstream status. An external macOS installation must
 already contain those fixes; LibRPA only patches managed sources.
 
-External packages must supply the native mixed-GEMM APIs, eigensolvers with
+External packages must supply real and complex double-precision
+`pheevd_krylov`, the native mixed-GEMM APIs, eigensolvers with
 an explicit eigenvector count, and the standard Cholesky factor/solve
 interfaces, with headers, libraries, MPI and backend selected consistently.
 The configure-time compile/link probe checks interfaces, not numerical

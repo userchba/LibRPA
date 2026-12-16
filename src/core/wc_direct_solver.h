@@ -18,6 +18,14 @@ void find_largest_eigenpair_lanczos(
     Real& lambda0, T* u0, const ArrayDesc& desc_u0,
     Real tol = Real(1e-12));
 
+#ifdef LIBRPA_USE_DDLA
+// scratch has the same distribution as A and must not alias it.
+template <typename T>
+int find_largest_eigenpair_krylov(const T* A, T* scratch, const ArrayDesc& desc_A,
+                                  double& lambda0, T* u0, const ArrayDesc& desc_u0,
+                                  double& relative_residual);
+#endif
+
 /// Construct Householder vector w (||w||=1) and phase sigma (|sigma|=1) such that
 /// H = I - 2 w w^H satisfies H u0 = sigma e0 and H e0 = conj(sigma) u0.
 template <typename T>

@@ -1,11 +1,11 @@
 Upstream: https://github.com/userchba/LibDDLA
-Version: 0.0.7 (0a65e570d3d3bc70e4d53a7e992b2de60abc884c)
+Version: 0.0.7 (3772203ef3d11f152bd6ace16aa41f8e3fd4c810)
 Purpose: Keep optional BLAS controls optional on Mach-O and label the
          process-level resource-profile fallback when RUSAGE_THREAD is absent.
 License: LGPL-3.0, unchanged from upstream.
 Upstream status: Not submitted. Temporary focused portability fix; remove
                  once a compatible upstream release includes these changes.
-Why local: Preserve the selected release API while the platform changes are
+Why local: Preserve the selected API while the platform changes are
            validated independently of later upstream algorithm development.
 
 --- a/src/host_threads.h
