@@ -468,6 +468,44 @@ inline void pgetrs(char trans, int n, int nrhs, T* a, int ia, int ja,
 }
 
 template <typename T>
+inline void pgetrs_bpiv(char trans, int n, int nrhs, T* a, int ia, int ja,
+                        const ArrayDesc& ad, int* pivots, T* b, int ib, int jb,
+                        const ArrayDesc& bd, int& info)
+{
+#ifdef LIBRPA_USE_DDLA
+    const auto handle = ad.ddla_handle();
+    const bool device = handle != nullptr && ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU;
+    if (device || (use_ddla_cpu(ad) && ia == 1 && ja == 1 && ib == 1 && jb == 1))
+    {
+        if (ia != 1 || ja != 1 || ib != 1 || jb != 1 || handle == nullptr)
+            throw std::invalid_argument("DDLA pgetrs_bpiv requires an owning handle and unit offsets");
+        ddla::pgetrs_bpiv(handle, 'L', trans, n, nrhs, a, ad.desc, pivots, b, bd.desc);
+        info = 0;
+        return;
+    }
+#endif
+    pgetrs(trans, n, nrhs, a, ia, ja, ad, pivots, b, ib, jb, bd, info);
+}
+
+template <typename T>
+inline void pgetrs_nopiv(char trans, int n, int nrhs, T* a, int ia, int ja,
+                         const ArrayDesc& ad, T* b, int ib, int jb,
+                         const ArrayDesc& bd, int& info)
+{
+#ifdef LIBRPA_USE_DDLA
+    if (ad.ddla_handle() != nullptr)
+    {
+        if (ia != 1 || ja != 1 || ib != 1 || jb != 1)
+            throw std::invalid_argument("DDLA pgetrs_nopiv requires unit offsets");
+        ddla::pgetrs_nopiv(ad.ddla_handle(), 'L', trans, n, nrhs, a, ad.desc, b, bd.desc);
+        info = 0;
+        return;
+    }
+#endif
+    throw std::invalid_argument("pgetrs_nopiv requires a caller-provided DDLA handle");
+}
+
+template <typename T>
 inline void ppotrf(char uplo, int n, T* a, int ia, int ja,
                    const ArrayDesc& ad, int& info)
 {
