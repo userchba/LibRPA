@@ -1,4 +1,5 @@
 #include "chi0.h"
+#include "abf_projection.h"
 
 #include <omp.h>
 
@@ -66,8 +67,6 @@ namespace librpa_int {
 using std::map;
 using std::pair;
 using std::vector;
-
-constexpr int SHRINK_SCALAPACK_BLOCK_CAP = 2048;
 
 using Chi0CollectKey = std::pair<int, std::array<int, 3>>;
 using Chi0BlockKey = Chi0CollectKey;
@@ -2166,19 +2165,17 @@ static void shrink_abfs_chi0(
     int natom = abf_large.n_atoms;
 
     const complex<double> CONE{1.0, 0.0};
-    ArrayDesc desc_nabf_nabf_ll(blacs_ctxt_h);
-    ArrayDesc desc_nabf_nabf_sl(blacs_ctxt_h);
-    ArrayDesc desc_nabf_nabf_ss(blacs_ctxt_h);
-    desc_nabf_nabf_ll.init_square_blk_capped(all_mu, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
-    desc_nabf_nabf_sl.init_square_blk_capped(all_mu_s, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
-    desc_nabf_nabf_ss.init_square_blk_capped(all_mu_s, all_mu_s, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
+    DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
+                                        global::dev_opts.use_gpu_q_batch);
+    const auto &desc_nabf_nabf_ll = projection.large();
+    const auto &desc_nabf_nabf_ss = projection.small();
+    global::ofs_myid << "Distributed chi0 shrink: GPU=" << projection.on_device()
+                     << " large=" << all_mu << " small=" << all_mu_s << "\n";
     const auto set_IJ_nabf_nabf =
         get_necessary_IJ_from_block_2D_sy('U', abf_large, desc_nabf_nabf_ll);
     const auto s0_s1 = get_s0_s1_for_comm_map2_first(set_IJ_nabf_nabf);
     auto chi0_block = init_local_mat<complex<double>>(desc_nabf_nabf_ll, MAJOR::COL);
     auto chi0ss_block = init_local_mat<complex<double>>(desc_nabf_nabf_ss, MAJOR::COL);
-    auto u_block = init_local_mat<complex<double>>(desc_nabf_nabf_sl, MAJOR::COL);
-    auto u_chi0 = init_local_mat<complex<double>>(desc_nabf_nabf_sl, MAJOR::COL);
     // for 2D->IJ
     int I, iI;
     map<int, vector<int>> map_lor_v;
@@ -2213,8 +2210,6 @@ static void shrink_abfs_chi0(
         // profiler.start("shrink_prepare_chi0_2d", "Prepare Chi0 2D block for shrink");
         chi0_block.zero_out();
         chi0ss_block.zero_out();
-        u_block.zero_out();
-        u_chi0.zero_out();
         {
             std::map<int,
                      std::map<std::pair<int, std::array<double, 3>>, RI::Tensor<complex<double>>>>
@@ -2253,28 +2248,9 @@ static void shrink_abfs_chi0(
             // profiler.stop("shrink_prepare_chi0_2d_collect_block");
         }
         // profiler.stop("shrink_prepare_chi0_2d");
-        for (int ir = 0; ir < U.nr; ir++)
-        {
-            const int ilo = desc_nabf_nabf_sl.indx_g2l_r(ir);
-            if (ilo < 0) continue;
-            for (int ic = 0; ic < U.nc; ic++)
-            {
-                const int jlo = desc_nabf_nabf_sl.indx_g2l_c(ic);
-                if (jlo < 0) continue;
-                u_block(ilo, jlo) = U(ir, ic);
-            }
-        }
-        // Shape of u_block is N_small x N_large
-        ScalapackConnector::pgemm_f('N', 'N', all_mu_s, all_mu, all_mu, 1.0, u_block.ptr(), 1, 1,
-                                    desc_nabf_nabf_sl.desc, chi0_block.ptr(), 1, 1,
-                                    desc_nabf_nabf_ll.desc, 0.0, u_chi0.ptr(), 1, 1,
-                                    desc_nabf_nabf_sl.desc);
-        ScalapackConnector::pgemm_f('N', 'C', all_mu_s, all_mu_s, all_mu, 1.0, u_chi0.ptr(), 1, 1,
-                                    desc_nabf_nabf_sl.desc, u_block.ptr(), 1, 1,
-                                    desc_nabf_nabf_sl.desc, 0.0, chi0ss_block.ptr(), 1, 1,
-                                    desc_nabf_nabf_ss.desc);
-
-        // shrinked_chi0 = U * large_chi0 * transpose(U, true);
+        global::profiler.start("shrink_chi0_products", "Distributed chi0 shrink products");
+        projection.apply(U, chi0_block.ptr(), chi0ss_block.ptr(), false);
+        global::profiler.stop("shrink_chi0_products");
 
         map<int, map<int, matrix_m<complex<double>>>> chi0s_MNmap;
         map_block_to_IJ_storage_new(chi0s_MNmap, abf_small, map_lor_v, map_loc_v,
@@ -2996,7 +2972,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             period_array, global::dev_opts.use_gpu_q_batch);
                         profiler.stop("chi0_q_batch");
                         if (batched) chi0s_IJR.clear();
-                        else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
+                        else global::ofs_myid << "chi0 q batch unavailable, using distributed projection\n";
                     }
                 }
 #endif
@@ -4006,7 +3982,7 @@ void Chi0::unfold_abfs_Wc_q(
         if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
                                  limit, global::dev_opts.use_gpu_q_batch))
             return;
-        ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+        ofs_myid << "Wc q batch unavailable, using distributed projection\n";
     }
 #endif
 
@@ -4019,19 +3995,17 @@ void Chi0::unfold_abfs_Wc_q(
     assert(natom == as_int(atbasis_abf.n_atoms));
 
     const complex<double> CONE{1.0, 0.0};
-    ArrayDesc desc_nabf_nabf_ll(blacs_ctxt_h);
-    ArrayDesc desc_nabf_nabf_ss(blacs_ctxt_h);
-    ArrayDesc desc_nabf_nabf_sl(blacs_ctxt_h);
-    desc_nabf_nabf_ll.init_square_blk_capped(all_mu, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
-    desc_nabf_nabf_ss.init_square_blk_capped(all_mu_s, all_mu_s, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
-    desc_nabf_nabf_sl.init_square_blk_capped(all_mu_s, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
+    DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
+                                        global::dev_opts.use_gpu_q_batch);
+    const auto &desc_nabf_nabf_ll = projection.large();
+    const auto &desc_nabf_nabf_ss = projection.small();
+    global::ofs_myid << "Distributed Wc unfold: GPU=" << projection.on_device()
+                     << " large=" << all_mu << " small=" << all_mu_s << "\n";
     const auto set_IJ_nabf_nabf = get_necessary_IJ_from_block_2D_sy(
         'U', this->atbasis_abf, desc_nabf_nabf_ss);
     const auto s0_s1 = get_s0_s1_for_comm_map2_first(set_IJ_nabf_nabf);
     auto Wc_block = init_local_mat<complex<double>>(desc_nabf_nabf_ss, MAJOR::COL);
     auto Wcll_block = init_local_mat<complex<double>>(desc_nabf_nabf_ll, MAJOR::COL);
-    auto u_block = init_local_mat<complex<double>>(desc_nabf_nabf_sl, MAJOR::COL);
-    auto Wc_u = init_local_mat<complex<double>>(desc_nabf_nabf_sl, MAJOR::COL);
 
     int I, iI;
     map<int, vector<int>> map_lor_v;
@@ -4073,8 +4047,6 @@ void Chi0::unfold_abfs_Wc_q(
         profiler.start("unfold_prepare_Wc_2d", "Prepare Wc 2D block for unfold");
         Wc_block.zero_out();
         Wcll_block.zero_out();
-        u_block.zero_out();
-        Wc_u.zero_out();
         {
             std::map<int, std::map<std::pair<int, std::array<double, 3>>,
                                    RI::Tensor<complex<double>>>>
@@ -4135,26 +4107,9 @@ void Chi0::unfold_abfs_Wc_q(
         }
         profiler.stop("unfold_prepare_Wc_2d");
 
-        for (int ir = 0; ir < U.nr; ir++)
-        {
-            const int ilo = desc_nabf_nabf_sl.indx_g2l_r(ir);
-            if (ilo < 0) continue;
-            for (int ic = 0; ic < U.nc; ic++)
-            {
-                const int jlo = desc_nabf_nabf_sl.indx_g2l_c(ic);
-                if (jlo < 0) continue;
-                u_block(ilo, jlo) = U(ir, ic);
-            }
-        }
-
-        ScalapackConnector::pgemm_f('N', 'N', all_mu_s, all_mu, all_mu_s, 1.0,
-                                    Wc_block.ptr(), 1, 1, desc_nabf_nabf_ss.desc,
-                                    u_block.ptr(), 1, 1, desc_nabf_nabf_sl.desc,
-                                    0.0, Wc_u.ptr(), 1, 1, desc_nabf_nabf_sl.desc);
-        ScalapackConnector::pgemm_f('C', 'N', all_mu, all_mu, all_mu_s, 1.0,
-                                    u_block.ptr(), 1, 1, desc_nabf_nabf_sl.desc,
-                                    Wc_u.ptr(), 1, 1, desc_nabf_nabf_sl.desc,
-                                    0.0, Wcll_block.ptr(), 1, 1, desc_nabf_nabf_ll.desc);
+        global::profiler.start("unfold_wc_products", "Distributed Wc unfold products");
+        projection.apply(U, Wc_block.ptr(), Wcll_block.ptr(), true);
+        global::profiler.stop("unfold_wc_products");
 
         map<int, map<int, matrix_m<complex<double>>>> chi0s_MNmap;
         map_block_to_IJ_storage_new(chi0s_MNmap, abf_unfold, map_lor_v, map_loc_v,

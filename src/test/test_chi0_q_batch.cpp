@@ -3,6 +3,7 @@
 #include <valarray>
 
 #include "../core/chi0_q_batch.h"
+#include "../core/abf_projection.h"
 
 using namespace librpa_int;
 using namespace librpa_int::chi0_q_batch;
@@ -12,6 +13,40 @@ namespace
 double sample(int i, int j, int r, int a, int b)
 {
     return (3 * i - 7 * j + r + 0.1 * a - 0.17 * b + 1.2) / (4 + a + b);
+}
+
+// Compare both distributed products with direct complex sums, including
+// incomplete edge blocks and ranks that own no compressed columns.
+void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, int m = 5)
+{
+    DistributedAbfProjection projection(grid, n, m, true);
+    assert(projection.on_device() == device);
+    ComplexMatrix u(m, n);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < n; ++j)
+            u(i, j) = Z(0.07 * i - 0.09 * j, 0.2 + 0.02 * i * j);
+    auto x = [](int i, int j) { return Z(0.31 + 0.02 * i, 0.05 * j - 0.2); };
+    for (bool unfold : {false, true})
+    {
+        const auto &a = unfold ? projection.small() : projection.large();
+        const auto &b = unfold ? projection.large() : projection.small();
+        std::vector<Z> in(a.lld() * std::max(1, a.n_loc()));
+        std::vector<Z> out(b.lld() * std::max(1, b.n_loc()));
+        for (int j = 0; j < a.n_loc(); ++j)
+            for (int i = 0; i < a.m_loc(); ++i)
+                in[i + j * a.lld()] = x(a.indx_l2g_r(i), a.indx_l2g_c(j));
+        projection.apply(u, in.data(), out.data(), unfold);
+        auto left = [&](int i, int k) { return unfold ? std::conj(u(k, i)) : u(i, k); };
+        for (int j = 0; j < b.n_loc(); ++j)
+            for (int i = 0; i < b.m_loc(); ++i)
+            {
+                Z ref{};
+                for (int k = 0; k < a.m(); ++k)
+                    for (int l = 0; l < a.n(); ++l)
+                        ref += left(b.indx_l2g_r(i), k) * x(k, l) * std::conj(left(b.indx_l2g_c(j), l));
+                assert(std::abs(out[i + j * b.lld()] - ref) < 2.e-12);
+            }
+    }
 }
 
 void check_fft()
@@ -208,12 +243,15 @@ int main(int argc, char **argv)
         grid.set_square_grid();
         check(grid, 1);
         check(grid, 1, true);
+        check_distributed(grid, false);
         // Before initialization even GPU builds must collectively use the CPU.
         check(grid, 2, false, true);
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (argc == 2 && std::string(argv[1]) == "--gpu")
         {
             grid.init_ddla_handle(ddla::DdlaBackend::GPU);
+            check_distributed(grid, true);
+            check_distributed(grid, true, 7, 1);
             assert(DeviceProjection::create(grid, 5, 3, 2, true));
             check(grid, 1, false, true);
             check(grid, 2, true, true);
@@ -221,6 +259,7 @@ int main(int argc, char **argv)
         }
 #endif
         grid.set_horizontal_grid();
+        check_distributed(grid, false);
         check(grid, 2);
         check(grid, 2, true);
         if (grid.myid == 0) std::cout << "test_chi0_q_batch passed\n";

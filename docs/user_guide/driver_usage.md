@@ -330,9 +330,15 @@ host buffers are capped at 1 GiB per rank. A positive
 `libri_chi0_collect_max_bytes` further limits the response buffers.
 This excludes inputs, output matrices, metadata and BLAS/MPI working
 memory. Device storage per local q is approximately `16 * (n + m)^2`
-bytes for original and compressed basis sizes n and m. The existing
-ScaLAPACK path handles single q points, unsupported ownership or dimensions,
-and batches that cannot fit. Leave all three options off to force that path.
+bytes for original and compressed basis sizes n and m. For a single q point (including Γ), unsupported
+ownership or dimensions, or a batch that does not fit, the projection uses
+the distributed BLACS grid. With `use_gpu_q_batch = t` and a GPU handle,
+this uses two LibDDLA distributed GEMMs per q point. The intermediate stays
+on the device and the second product reuses the input buffer. Look for
+`Distributed chi0 shrink: GPU=1` and `Distributed Wc unfold: GPU=1` in the
+rank logs. If any rank cannot allocate the projection workspace, the grid
+uses host GEMMs. Leave all three batch options off for distributed host
+projection.
 
 ### k-point parallelism for W
 
