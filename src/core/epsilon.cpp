@@ -3722,6 +3722,14 @@ WcFreqQResult compute_Wc_freq_q_impl(
         for (const auto &freq : chi0.tfg.get_freq_nodes())
         {
             const auto ifreq = chi0.tfg.get_freq_index(freq);
+#ifdef LIBRPA_USE_LIBRI
+            if (const auto *tg = direct_2d::active_tau_group();
+                tg != nullptr && tg->n_groups > 1 &&
+                (as_int(ifreq) % tg->n_groups != tg->group_id))
+            {
+                continue;
+            }
+#endif
             global::profiler.start("epsilon_wc_work_q_omega");
             global::profiler.start("epsilon_prepare_chi0_2d", "Prepare Chi0 2D block");
             // Complex consumers (including symmetry restoration) need only the active frequency.
@@ -4313,6 +4321,21 @@ WcFreqQResult compute_Wc_freq_q(
     const std::string &linear_algorithm)
 {
     const auto &world = blacs_h.comm_h();
+    const std::vector<Vector3_Order<double>> qpoints(chi0.active_qpoints().begin(),
+                                                    chi0.active_qpoints().end());
+    const bool gamma_only = qpoints.size() == 1 && is_gamma_point(qpoints.front()) &&
+        chi0.pbc.get_n_cells_bvk() == 1 && chi0.pbc.kfrac_list.size() == 1 &&
+        is_gamma_point(chi0.pbc.kfrac_list.front());
+#ifdef LIBRPA_USE_LIBRI
+    if (const auto *tau_group = direct_2d::active_tau_group();
+        tau_group != nullptr && tau_group->n_groups > 1 && gamma_only)
+    {
+        return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
+            replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,
+            blacs_h, ad, debug, output_dir, use_gpu_replace_scalapack,
+            eigensolver_method, linear_algorithm, qpoints, nullptr);
+    }
+#endif
     const auto &scf = chi0.kblacs_ctxt;
     const int enabled = chi0.is_mf_eigvec_k_distributed();
     const int n_q_groups = enabled ? scf.process_shape().nprocs_kpoint : 1;
@@ -4331,11 +4354,6 @@ WcFreqQResult compute_Wc_freq_q(
         if (relation != MPI_IDENT && relation != MPI_CONGRUENT)
             throw LIBRPA_RUNTIME_ERROR("W SCF k context must match the dataset rank order");
     }
-    const std::vector<Vector3_Order<double>> qpoints(chi0.active_qpoints().begin(),
-                                                    chi0.active_qpoints().end());
-    const bool gamma_only = qpoints.size() == 1 && is_gamma_point(qpoints.front()) &&
-        chi0.pbc.get_n_cells_bvk() == 1 && chi0.pbc.kfrac_list.size() == 1 &&
-        is_gamma_point(chi0.pbc.kfrac_list.front());
     if (n_q_groups == 1 || qpoints.empty() || gamma_only)
         return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
             replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,

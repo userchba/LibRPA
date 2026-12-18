@@ -1645,6 +1645,13 @@ void G0W0::build_spacetime(
     std::map<double, Matz> Wc_tau_blacs_small;
     std::unique_ptr<DistributedAbfProjection> wc_unfold_proj;
     direct_2d::BlacsToGdlaWPlan wc_extract_plan;
+    const auto *tau_group = direct_2d::active_tau_group();
+    const bool use_tau_group_gw =
+        use_direct_2d_shrink_wc && tau_group != nullptr && tau_group->n_groups > 1;
+    const MPI_Comm active_comm = use_tau_group_gw ? tau_group->sub_comm : comm_h.comm;
+    const int active_nprocs = use_tau_group_gw ? tau_group->sub_size : comm_h.nprocs;
+    const BlacsCtxtHandler *active_blacs_ptr = use_tau_group_gw ? &tau_group->sub_blacs_h : blacs_ctxt_h;
+
     if (use_direct_2d_shrink_wc)
     {
         profiler.start("g0w0_build_spacetime_ct_ft_wc", "Direct 2D BLACS Wc CT(w->t)");
@@ -1653,22 +1660,26 @@ void G0W0::build_spacetime(
         const auto &weights = tfg.get_costrans_f2t();
         const auto &freq_nodes = tfg.get_freq_nodes();
         const auto &time_nodes = tfg.get_time_nodes();
-        std::vector<const cplxdb *> src_ptrs(ngrids, nullptr);
-        int nr_loc = 0, nc_loc = 0;
+        std::vector<int> owned_k;
+        std::vector<const cplxdb *> src_ptrs;
+        int nr_loc = ad_Wc.m_loc(), nc_loc = ad_Wc.n_loc();
         MAJOR maj = MAJOR::COL;
         for (int k = 0; k < ngrids; ++k)
         {
+            if (use_tau_group_gw && (k % tau_group->n_groups != tau_group->group_id)) continue;
             const auto &m = Wc_freq_q.at(freq_nodes[k]).at(q0);
-            src_ptrs[k] = m.ptr();
-            if (k == 0) { nr_loc = m.nr(); nc_loc = m.nc(); maj = m.major(); }
+            if (owned_k.empty()) { nr_loc = m.nr(); nc_loc = m.nc(); maj = m.major(); }
+            owned_k.push_back(k);
+            src_ptrs.push_back(m.ptr());
         }
         const std::size_t n_elem = std::size_t(nr_loc) * nc_loc;
+        const int n_owned = as_int(owned_k.size());
+        std::vector<Matz> partial_tau(ngrids);
         std::vector<cplxdb *> dst_ptrs(ngrids, nullptr);
         for (int it = 0; it < ngrids; ++it)
         {
-            auto &out_m = Wc_tau_blacs_small[time_nodes[it]];
-            out_m = Matz(nr_loc, nc_loc, maj);
-            dst_ptrs[it] = out_m.ptr();
+            partial_tau[it] = Matz(nr_loc, nc_loc, maj);
+            dst_ptrs[it] = partial_tau[it].ptr();
         }
 #pragma omp parallel for schedule(static) if(n_elem >= 4096)
         for (std::size_t idx = 0; idx < n_elem; ++idx)
@@ -1676,23 +1687,45 @@ void G0W0::build_spacetime(
             for (int it = 0; it < ngrids; ++it)
             {
                 cplxdb acc{0.0, 0.0};
-                for (int k = 0; k < ngrids; ++k)
-                    acc += weights(it, k) * src_ptrs[k][idx];
+                for (int ok = 0; ok < n_owned; ++ok)
+                    acc += weights(it, owned_k[ok]) * src_ptrs[ok][idx];
                 dst_ptrs[it][idx] = acc;
             }
         }
         Wc_freq_q.clear();
         release_free_mem();
 
+        if (use_tau_group_gw)
+        {
+            profiler.start("direct_wc_2d_inter_reduce", "Inter-group reduce Wc(t) to owner group");
+            for (int it = 0; it < ngrids; ++it)
+            {
+                const int owner = it % tau_group->n_groups;
+                direct_2d::mpi_reduce_sum_doubles(
+                    partial_tau[it].ptr(), partial_tau[it].size() * 2, owner, tau_group->inter_comm);
+                if (tau_group->group_id == owner)
+                    Wc_tau_blacs_small[time_nodes[it]] = std::move(partial_tau[it]);
+                else
+                    partial_tau[it].clear();
+            }
+            profiler.stop("direct_wc_2d_inter_reduce");
+        }
+        else
+        {
+            for (int it = 0; it < ngrids; ++it)
+                Wc_tau_blacs_small[time_nodes[it]] = std::move(partial_tau[it]);
+        }
+
         wc_unfold_proj = std::make_unique<DistributedAbfProjection>(
-            *blacs_ctxt_h, basis_aux_unfold->nb_total, basis_aux_compressed->nb_total,
+            *active_blacs_ptr, basis_aux_unfold->nb_total, basis_aux_compressed->nb_total,
             use_gpu || global::dev_opts.use_gpu_q_batch);
         wc_unfold_proj->set_U(sinvS->at(q0));
-        wc_extract_plan.init(*blacs_ctxt_h, wc_unfold_proj->large(), atbasis_abf);
+        wc_extract_plan.init(*active_blacs_ptr, wc_unfold_proj->large(), atbasis_abf);
         if (comm_h.is_root())
-            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d\n",
+            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d groups=%d\n",
                        int(wc_unfold_proj->on_device()), int(wc_unfold_proj->u_is_real()),
-                       as_int(basis_aux_unfold->nb_total), as_int(basis_aux_compressed->nb_total));
+                       as_int(basis_aux_unfold->nb_total), as_int(basis_aux_compressed->nb_total),
+                       use_tau_group_gw ? tau_group->n_groups : 1);
         profiler.stop("g0w0_build_spacetime_ct_ft_wc");
     }
     else if (use_atom_pair_Wc)
@@ -1957,14 +1990,15 @@ void G0W0::build_spacetime(
             const auto naux = atbasis_abf.get_atom_nb_map<int>();
             gw_gdla->use_gpu(use_gpu);
             gdla_gw_layout(*gw_gdla, atom_nw, naux, use_input_sigc_symmetry,
-                           periodic_gdla || (use_gpu && comm_h.nprocs > 1));
+                           periodic_gdla || (use_gpu && active_nprocs > 1));
             if (!periodic_gdla && !use_input_sigc_symmetry && !use_gpu)
                 configure_gdla_cpu_panels(*gw_gdla, 0);
-            gw_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-            gw_gdla->set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
-            printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks)\n",
+            gw_gdla->set_parallel(active_comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            gw_gdla->set_Cs(use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri, this->libri_threshold_C);
+            printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks, groups=%d)\n",
                              periodic_gdla ? "periodic" : "Gamma",
-                             gdla_contraction_device(use_gpu), comm_h.nprocs);
+                             gdla_contraction_device(use_gpu), active_nprocs,
+                             use_tau_group_gw ? tau_group->n_groups : 1);
         }
         else
             throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA CWCG requires a supported grid, symmetry layout and positive time nodes");
@@ -2105,11 +2139,11 @@ void G0W0::build_spacetime(
 
     for (auto itau = 0; itau != nfreq; itau++)
     {
-        // global::lib_printf("task %d itau %d start\n", mpi_comm_global_h.myid, itau);
+        if (use_tau_group_gw && (itau % tau_group->n_groups != tau_group->group_id))
+            continue;
         const auto tau = tfg.get_time_nodes()[itau];
-        // global::lib_printf("task %d Wc_tau_R.count(tau) %zu\n", mpi_comm_global_h.myid, Wc_tau_R.count(tau));
         profiler.start("g0w0_setup_wc_entry_wait", LIBRPA_VERBOSE_DEBUG);
-        comm_h.barrier();
+        MPI_Barrier(active_comm);
         profiler.stop("g0w0_setup_wc_entry_wait");
         profiler.start("g0w0_build_spacetime_3", request_gdla ? "Setup LibGDLA Wc" : "Setup LibRI Wc");
         profiler.start("g0w0_setup_wc_set_Ws", LIBRPA_VERBOSE_DEBUG);
@@ -2149,7 +2183,7 @@ void G0W0::build_spacetime(
             {
                 if (wc_in.is_row_major()) wc_in.swap_to_col_major();
                 ScalapackConnector::pgemr2d_f(m_small, m_small, wc_in.ptr(), 1, 1, ad_Wc.desc,
-                                              wc_small_proj.ptr(), 1, 1, sd.desc, blacs_ctxt_h->ictxt);
+                                              wc_small_proj.ptr(), 1, 1, sd.desc, active_blacs_ptr->ictxt);
                 wc_in.clear();
             }
 
@@ -2168,7 +2202,7 @@ void G0W0::build_spacetime(
             }
             double max_imag_glo = 1.0;
             if (wc_unfold_proj->u_is_real())
-                MPI_Allreduce(&max_imag_loc, &max_imag_glo, 1, MPI_DOUBLE, MPI_MAX, comm_h.comm);
+                MPI_Allreduce(&max_imag_loc, &max_imag_glo, 1, MPI_DOUBLE, MPI_MAX, active_comm);
 
             dtensor_map Wc_libri_tau;
             if (wc_unfold_proj->u_is_real() && max_imag_glo <= 1e-10)
@@ -2184,7 +2218,7 @@ void G0W0::build_spacetime(
                 profiler.stop("direct_wc_unfold_gpu");
                 small_r.clear(); small_r.shrink_to_fit();
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_r.data(), ld.m_loc(), comm_h.comm);
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_r.data(), ld.m_loc(), active_comm);
                 profiler.stop("direct_wc_extract_gdla");
             }
             else
@@ -2195,7 +2229,7 @@ void G0W0::build_spacetime(
                 profiler.stop("direct_wc_unfold_gpu");
                 wc_small_proj.clear();
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_c.data(), ld.m_loc(), comm_h.comm);
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_c.data(), ld.m_loc(), active_comm);
                 profiler.stop("direct_wc_extract_gdla");
             }
             profiler.stop("direct_wc_unfold_stream");
@@ -2391,7 +2425,7 @@ void G0W0::build_spacetime(
                     ztensor_map sigc_posi_tau_cplx, sigc_nega_tau_cplx;
 
                     profiler.start("g0w0_gf_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                    comm_h.barrier();
+                    MPI_Barrier(active_comm);
                     profiler.stop("g0w0_gf_entry_wait");
                     profiler.start("g0w0_build_spacetime_4", "Compute G(R,t) and G(R,-t)",
                                    LIBRPA_VERBOSE_DEBUG);
@@ -2421,7 +2455,15 @@ void G0W0::build_spacetime(
                     }
                     else
                     {
-                        if (this->is_eigvec_k_distributed_)
+                        if (use_tau_group_gw)
+                        {
+                            const std::vector<bool> empty_mask;
+                            tau_gf_libri[taus[0]] = tau_group->build_gamma_gf_local_real(
+                                mf, ispin, taus[0], empty_mask, atbasis_wfc);
+                            tau_gf_libri[taus[1]] = tau_group->build_gamma_gf_local_real(
+                                mf, ispin, taus[1], empty_mask, atbasis_wfc);
+                        }
+                        else if (this->is_eigvec_k_distributed_)
                             build_gf_libri_kblacs_para(
                                 mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
                                 ispin, ispinor_bra, ispinor_ket, this->pbc,
@@ -2765,6 +2807,15 @@ void G0W0::build_spacetime(
         global::profiler.stop("g0w0_build_spacetime_free_Ws");
         // Release freed memory to OS, to resolve memory fragments in LibRI
         release_free_mem();
+    }
+    if (use_tau_group_gw)
+    {
+        profiler.start("direct_sigc_inter_reduce", "Inter-group reduce Sigma_c(R,w) to group 0");
+        direct_2d::reduce_sigc_inter_to_group0(
+            tau_group->inter_comm, tau_group->group_id,
+            sigc_is_f_IJ_R, mf.get_n_spins(), tfg.get_freq_nodes());
+        comm_h.barrier();
+        profiler.stop("direct_sigc_inter_reduce");
     }
     is_rspace_built_ = true;
 #endif

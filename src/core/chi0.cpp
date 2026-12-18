@@ -2478,6 +2478,16 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const auto &period_array = this->pbc.period_array;
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
+    const auto *tau_group = direct_2d::active_tau_group();
+    const bool use_tau_group_chi0 =
+        std::is_same_v<Tdata, double> &&
+        tau_group != nullptr && tau_group->n_groups > 1 &&
+        use_shrink_chi && request_gdla && !use_chi0_rspace_symmetry &&
+        !use_delayed_ft_shrink && !use_q_uhap_split &&
+        qlist.size() == 1 && Rlist_gf.size() == 1 && mf.get_n_spinor() == 1;
+    const MPI_Comm active_comm = use_tau_group_chi0 ? tau_group->sub_comm : comm_h.comm;
+    const BlacsCtxtHandler &active_blacs_h = use_tau_group_chi0 ? tau_group->sub_blacs_h : blacs_ctxt_h;
+
     RI::RPA<int, int, 3, Tdata> rpa;
     global::profiler.start("chi0_libri_routing_set_parallel");
 #ifdef LIBRPA_USE_LIBGDLA
@@ -2511,7 +2521,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 gdla_rpa.emplace();
                 gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
                 gdla_rpa->use_gpu(use_gpu);
-                gdla_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                gdla_rpa->set_parallel(active_comm, atoms_pos, lat_array, period_array);
                 gdla_rpa->set_symmetry(false, {});
                 printf_comm_root(comm_h, "LibGDLA Gamma chi0 backend=%s\n",
                                  gdla_contraction_device(use_gpu));
@@ -2614,7 +2624,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         with_chi0_solver([&](auto &solver) { solver.set_Cs(data_libri, libri_threshold_C); });
     }
     else
-        with_chi0_solver([&](auto &solver) { solver.set_Cs(Cs.data_libri, libri_threshold_C); });
+        with_chi0_solver([&](auto &solver) {
+            solver.set_Cs(use_tau_group_chi0 ? tau_group->sub_Cs : Cs.data_libri, libri_threshold_C);
+        });
 
     // Cs_libri.clear();
     // librpa_int::utils::release_free_mem();
@@ -2708,10 +2720,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     if (use_direct_2d_shrink_chi0)
     {
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
-            blacs_ctxt_h, abf_Cs.nb_total, atbasis_abf.nb_total,
+            active_blacs_h, abf_Cs.nb_total, atbasis_abf.nb_total,
             use_gpu || global::dev_opts.use_gpu_q_batch);
         direct_chi0_proj->set_U(sinvS.at(qlist[0]));
-        direct_chi0_scatter.init(blacs_ctxt_h, direct_chi0_proj->large(), abf_Cs);
+        direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         const auto &sd = direct_chi0_proj->small();
         for (const auto &freq : tfg.get_freq_nodes())
         {
@@ -2739,6 +2751,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 
     for (size_t it = 0; it != tfg.size(); it++)
     {
+        if (use_tau_group_chi0 && (as_int(it) % tau_group->n_groups != tau_group->group_id))
+            continue;
         const double tau = tfg.get_time_nodes()[it];
         // cout << tau << " ";
         for (auto isp = 0; isp < this->mf.get_n_spins(); isp++)
@@ -2763,7 +2777,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         else
                             std::cout << "Green's Function sums over all states." << std::endl;
                     }
-                    if (this->is_mf_eigvec_k_distributed_)
+                    if constexpr (std::is_same_v<Tdata, double>)
+                    {
+                        if (use_tau_group_chi0)
+                        {
+                            gf_po_libri = tau_group->build_gamma_gf_local_real(
+                                this->mf, isp, tau, this->band_mask, this->atbasis_wfc);
+                            gf_ne_libri = tau_group->build_gamma_gf_local_real(
+                                this->mf, isp, -tau, this->band_mask, this->atbasis_wfc);
+                        }
+                    }
+                    if (use_tau_group_chi0)
+                    {
+                        // Green's functions already built locally inside sub-group
+                    }
+                    else if (this->is_mf_eigvec_k_distributed_)
                     {
                         global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
                         comm_h.barrier();
@@ -2812,7 +2840,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     });
                     global::profiler.stop("chi0_set_Gs");
                     global::profiler.start("chi0_cal_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                    comm_h.barrier();
+                    MPI_Barrier(active_comm);
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
@@ -2847,7 +2875,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_libri_routing_free_gf");
 
                     global::profiler.start("chi0_collect_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                    comm_h.barrier();
+                    MPI_Barrier(active_comm);
                     global::profiler.stop("chi0_collect_entry_wait");
                     // collect chi0 on selected atpairs and, for q/uhap split, selected R vectors
                     if (!use_direct_2d_shrink_chi0)
@@ -3018,7 +3046,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 if (std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real())
                 {
                     direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, double>(
-                        local_chi0s, spin_factor, direct_chi0_large_real.data(), ld_desc.m_loc(), comm_h.comm);
+                        local_chi0s, spin_factor, direct_chi0_large_real.data(), ld_desc.m_loc(), active_comm);
                     local_chi0s.clear();
                     global::profiler.stop("direct_chi0_2d_scatter");
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached real U)");
@@ -3041,7 +3069,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 else
                 {
                     direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, std::complex<double>>(
-                        local_chi0s, spin_factor, direct_chi0_large_cplx.data(), ld_desc.m_loc(), comm_h.comm);
+                        local_chi0s, spin_factor, direct_chi0_large_cplx.data(), ld_desc.m_loc(), active_comm);
                     local_chi0s.clear();
                     global::profiler.stop("direct_chi0_2d_scatter");
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached cplx U)");
@@ -3147,6 +3175,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 
     if (use_direct_2d_shrink_chi0)
     {
+        if (use_tau_group_chi0)
+        {
+            global::profiler.start("direct_chi0_2d_inter_reduce", "Inter-group reduce chi0(w) to owner group");
+            const auto &freq_nodes = tfg.get_freq_nodes();
+            for (std::size_t ifreq = 0; ifreq < freq_nodes.size(); ++ifreq)
+            {
+                const double freq = freq_nodes[ifreq];
+                const int owner = as_int(ifreq) % tau_group->n_groups;
+                auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
+                direct_2d::mpi_reduce_sum_doubles(mat.ptr(), mat.size() * 2, owner, tau_group->inter_comm);
+                if (tau_group->group_id != owner)
+                    direct_chi0_q_blacs.erase(freq);
+            }
+            global::profiler.stop("direct_chi0_2d_inter_reduce");
+        }
         direct_2d::store_blacs_chi0(this, direct_chi0_proj->small(), std::move(direct_chi0_q_blacs));
         direct_chi0_large_real.clear(); direct_chi0_large_real.shrink_to_fit();
         direct_chi0_small_real.clear(); direct_chi0_small_real.shrink_to_fit();

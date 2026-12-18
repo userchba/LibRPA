@@ -23,6 +23,7 @@
 #include "../core/analycont.h"
 #include "../core/coulmat.h"
 #include "../core/dielecmodel.h"
+#include "../core/direct_2d_bridge.h"
 #include "../core/epsilon.h"
 #include "../core/meanfield.h"
 #include "../core/qpe_solver.h"
@@ -829,7 +830,6 @@ void librpa_int::api::build_gw_sigma_for_task(
         return;
     }
 
-    profiler.start("chi0_build", "Build response function chi0");
     const bool use_shrink_abfs = opts.use_shrink_abfs == LIBRPA_SWITCH_ON;
     const bool shrink_chi_from_full_abfs =
         use_shrink_abfs && opts.use_shrink_chi == LIBRPA_SWITCH_ON;
@@ -839,6 +839,58 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->basis_aux_shrink : pds->basis_aux;
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
+
+#ifdef LIBRPA_USE_LIBRI
+    std::unique_ptr<direct_2d::TauFreqGroupContext> tau_group_ctx;
+    {
+        const std::size_t nat = pds->basis_aux.n_atoms;
+        const std::size_t n_full_blocks = nat * nat * pds->pbc.Rlist.size();
+        const bool sym_reduces =
+            (opts.use_symmetry_rpa == LIBRPA_SWITCH_ON || opts.use_symmetry_gw == LIBRPA_SWITCH_ON) &&
+            pds->symmetry_context.available &&
+            pds->symmetry_context.count_irreducible_blocks() < n_full_blocks;
+        const bool can_tau_group =
+            routing == LIBRPA_ROUTING_LIBGDLA &&
+            use_shrink_abfs && shrink_chi_from_full_abfs &&
+            !chi0_export_requested && !on_response && !debug && !opts.output_wc_rf &&
+            pds->pbc.klist_coul.size() == 1 && pds->pbc.Rlist.size() == 1 &&
+            pds->mf.get_n_kpoints() == 1 && pds->mf.get_n_spinor() == 1 &&
+            !sym_reduces;
+        const int n_groups = can_tau_group
+            ? direct_2d::resolve_tau_groups(pds->comm_h.nprocs, chi0.tfg.get_n_grids())
+            : 1;
+        if (n_groups > 1)
+        {
+            profiler.start("tau_group_setup", "Setup P1 tau/omega node-local sub-groups");
+            const auto &coul_eps_init = opts.use_fullcoul_eps ? pds->vq : pds->vq_cut;
+            const auto &coul_wc_init = opts.use_fullcoul_wc ? pds->vq : pds->vq_cut;
+            const bool eps_wc_same = (&coul_eps_init == &coul_wc_init);
+            const ArrayDesc *desc_wfc_ptr = pds->eigvecs_kpara_2d_ready()
+                ? &pds->desc_wfc_kb : &pds->desc_wfc_kb_full;
+            tau_group_ctx = std::make_unique<direct_2d::TauFreqGroupContext>();
+            tau_group_ctx->init(
+                pds->comm_h.comm, n_groups,
+                as_int(pds->basis_aux_shrink.nb_total),
+                opts.use_gpu == LIBRPA_SWITCH_ON,
+                pds->cs_data.data_libri,
+                coul_eps_init, coul_wc_init, eps_wc_same,
+                pds->pbc.klist_coul[0],
+                pds->mf,
+                pds->eigvecs_kpara_2d_ready(),
+                desc_wfc_ptr);
+            profiler.stop("tau_group_setup");
+            if (pds->comm_h.is_root())
+                lib_printf("P1 tau/omega sub-group parallelism enabled: groups=%d ranks_per_group=%d grid=%dx%d wfc_real=%d setup=%.3fs\n",
+                           tau_group_ctx->n_groups, tau_group_ctx->sub_size,
+                           tau_group_ctx->sub_blacs_h.nprows, tau_group_ctx->sub_blacs_h.npcols,
+                           int(tau_group_ctx->wfc_is_real),
+                           profiler.get_wall_time_last("tau_group_setup"));
+        }
+    }
+    direct_2d::ScopedTauFreqGroup tau_group_guard(tau_group_ctx.get());
+#endif
+
+    profiler.start("chi0_build", "Build response function chi0");
     chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
                basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON,
                !on_response);
@@ -932,10 +984,21 @@ void librpa_int::api::build_gw_sigma_for_task(
     const auto &coul_eps = opts.use_fullcoul_eps ? pds->vq : pds->vq_cut;
     auto &coul_wc = opts.use_fullcoul_wc ? pds->vq : pds->vq_cut;
     std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
+#ifdef LIBRPA_USE_LIBRI
+    const auto &wc_blacs_h = tau_group_ctx ? tau_group_ctx->sub_blacs_h : pds->blacs_h;
+    const auto &wc_desc_use = tau_group_ctx ? tau_group_ctx->sub_desc_abf_shrink : wc_desc_abf;
+    const auto &coul_eps_use = tau_group_ctx ? tau_group_ctx->sub_coul_eps : coul_eps;
+    const auto &coul_wc_use = tau_group_ctx ? tau_group_ctx->coul_wc_ref() : coul_wc;
+#else
+    const auto &wc_blacs_h = pds->blacs_h;
+    const auto &wc_desc_use = wc_desc_abf;
+    const auto &coul_eps_use = coul_eps;
+    const auto &coul_wc_use = coul_wc;
+#endif
     auto Wc = compute_Wc_freq_q(
-        chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold,
+        chi0, coul_eps_use, coul_wc_use, opts.sqrt_coulomb_threshold,
         opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
-        epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h, wc_desc_abf,
+        epsmac_LF_imagfreq, pds->p_headwing.get(), wc_blacs_h, wc_desc_use,
         debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
         opts.linear_algorithm);
     auto &Wc_freq_q = Wc.complex_q;
@@ -1020,12 +1083,12 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs && Wc_freq_q_atom_pair.empty() && !Wc_freq_q.empty();
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
-        pass_direct_2d_shrink_wc ? wc_desc_abf : pds->desc_abf,
+        pass_direct_2d_shrink_wc ? wc_desc_use : pds->desc_abf,
         (use_shrink_abfs && !pass_direct_2d_shrink_wc) ? &Wc_freq_q_atom_pair : nullptr,
         use_shrink_abfs ? &pds->sinvS : nullptr,
         use_shrink_abfs ? &pds->basis_aux_shrink : nullptr,
         use_shrink_abfs ? &pds->basis_aux : nullptr,
-        &pds->blacs_h,
+        pass_direct_2d_shrink_wc ? &wc_blacs_h : &pds->blacs_h,
         use_shrink_abfs
             ? &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb
                                               : pds->desc_wfc_kb_full)

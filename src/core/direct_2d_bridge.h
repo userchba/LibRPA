@@ -3,8 +3,11 @@
 #include <mpi.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -12,12 +15,16 @@
 #include <valarray>
 #include <vector>
 
+#include "../math/complexmatrix.h"
+#include "../math/lapack_connector.h"
 #include "../math/matrix_m.h"
 #include "../math/vector3_order.h"
 #include "../mpi/base_blacs.h"
 #include "../mpi/base_mpi.h"
+#include "atom.h"
 #include "atomic_basis.h"
 #include "abf_pack.h"
+#include "meanfield.h"
 
 #ifdef LIBRPA_USE_LIBRI
 #include <RI/global/Tensor.h>
@@ -556,6 +563,614 @@ struct BlacsToGdlaWPlan
         }
         return out;
     }
+};
+#endif
+
+
+#ifdef LIBRPA_USE_LIBRI
+inline int resolve_tau_groups(int nprocs, int ngrids)
+{
+    if (nprocs < 2 || ngrids < 2) return 1;
+    if (const char *env = std::getenv("LIBRPA_TAU_GROUPS"))
+    {
+        const int req = std::atoi(env);
+        if (req <= 1) return 1;
+        if (nprocs % req == 0) return req;
+        return 1;
+    }
+    // Default: node-local 4-DCU sub-groups when running across >= 2 nodes (nprocs >= 8).
+    if (nprocs >= 8 && (nprocs % 4 == 0)) return nprocs / 4;
+    return 1;
+}
+
+inline void mpi_reduce_sum_doubles(void *buf, std::size_t count_doubles, int root, MPI_Comm comm)
+{
+    if (count_doubles == 0) return;
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    double *ptr = reinterpret_cast<double *>(buf);
+    constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27; // ~1 GB per chunk
+    for (std::size_t off = 0; off < count_doubles; off += kChunk)
+    {
+        const int n = static_cast<int>(std::min(kChunk, count_doubles - off));
+        if (rank == root)
+            MPI_Reduce(MPI_IN_PLACE, ptr + off, n, MPI_DOUBLE, MPI_SUM, root, comm);
+        else
+            MPI_Reduce(ptr + off, nullptr, n, MPI_DOUBLE, MPI_SUM, root, comm);
+    }
+}
+
+inline void mpi_bcast_doubles(double *buf, std::size_t count, int root, MPI_Comm comm)
+{
+    constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27;
+    for (std::size_t off = 0; off < count; off += kChunk)
+    {
+        const int n = static_cast<int>(std::min(kChunk, count - off));
+        MPI_Bcast(buf + off, n, MPI_DOUBLE, root, comm);
+    }
+}
+
+inline void mpi_bcast_int64s(std::int64_t *buf, std::size_t count, int root, MPI_Comm comm)
+{
+    constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 26;
+    for (std::size_t off = 0; off < count; off += kChunk)
+    {
+        const int n = static_cast<int>(std::min(kChunk, count - off));
+        MPI_Bcast(buf + off, n, MPI_INT64_T, root, comm);
+    }
+}
+
+using RealRiTensorMap = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>>;
+
+inline RealRiTensorMap allgather_ri_tensor_map_inter(MPI_Comm inter_comm, const RealRiTensorMap &local_map)
+{
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank(inter_comm, &rank);
+    MPI_Comm_size(inter_comm, &nprocs);
+    if (nprocs <= 1) return local_map;
+
+    RealRiTensorMap merged = local_map;
+    for (int root = 0; root < nprocs; ++root)
+    {
+        std::vector<std::int64_t> headers;
+        std::vector<double> payload;
+        if (rank == root)
+        {
+            std::size_t total_elems = 0;
+            std::size_t n_blocks = 0;
+            for (const auto &[I, inner] : local_map)
+                for (const auto &[JR, t] : inner)
+                {
+                    ++n_blocks;
+                    total_elems += t.get_shape_all();
+                }
+            headers.reserve(n_blocks * 9);
+            payload.reserve(total_elems);
+            for (const auto &[I, inner] : local_map)
+            {
+                for (const auto &[JR, t] : inner)
+                {
+                    const auto &R = JR.second;
+                    const std::int64_t ndim = static_cast<std::int64_t>(t.shape.size());
+                    const std::int64_t s0 = ndim > 0 ? static_cast<std::int64_t>(t.shape[0]) : 0;
+                    const std::int64_t s1 = ndim > 1 ? static_cast<std::int64_t>(t.shape[1]) : 1;
+                    const std::int64_t s2 = ndim > 2 ? static_cast<std::int64_t>(t.shape[2]) : 1;
+                    headers.push_back(I);
+                    headers.push_back(JR.first);
+                    headers.push_back(R[0]);
+                    headers.push_back(R[1]);
+                    headers.push_back(R[2]);
+                    headers.push_back(ndim);
+                    headers.push_back(s0);
+                    headers.push_back(s1);
+                    headers.push_back(s2);
+                    const std::size_t sz = t.get_shape_all();
+                    const double *src = t.ptr();
+                    payload.insert(payload.end(), src, src + sz);
+                }
+            }
+        }
+        std::int64_t meta[2] = {static_cast<std::int64_t>(headers.size()),
+                                static_cast<std::int64_t>(payload.size())};
+        MPI_Bcast(meta, 2, MPI_INT64_T, root, inter_comm);
+        const std::size_t hsz = static_cast<std::size_t>(meta[0]);
+        const std::size_t psz = static_cast<std::size_t>(meta[1]);
+        if (hsz == 0) continue;
+        if (rank != root)
+        {
+            headers.resize(hsz);
+            payload.resize(psz);
+        }
+        mpi_bcast_int64s(headers.data(), hsz, root, inter_comm);
+        if (psz > 0) mpi_bcast_doubles(payload.data(), psz, root, inter_comm);
+        if (rank != root)
+        {
+            std::size_t off = 0;
+            for (std::size_t k = 0; k < hsz; k += 9)
+            {
+                const int I = static_cast<int>(headers[k]);
+                const int J = static_cast<int>(headers[k + 1]);
+                const std::array<int, 3> R{static_cast<int>(headers[k + 2]),
+                                           static_cast<int>(headers[k + 3]),
+                                           static_cast<int>(headers[k + 4])};
+                const int ndim = static_cast<int>(headers[k + 5]);
+                const std::size_t s0 = static_cast<std::size_t>(headers[k + 6]);
+                const std::size_t s1 = static_cast<std::size_t>(headers[k + 7]);
+                const std::size_t s2 = static_cast<std::size_t>(headers[k + 8]);
+                RI::Shape_Vector shape;
+                std::size_t sz = 1;
+                if (ndim == 1) { shape = {s0}; sz = s0; }
+                else if (ndim == 2) { shape = {s0, s1}; sz = s0 * s1; }
+                else { shape = {s0, s1, s2}; sz = s0 * s1 * s2; }
+                auto data = std::make_shared<std::valarray<double>>(sz);
+                if (sz > 0) std::memcpy(&((*data)[0]), payload.data() + off, sz * sizeof(double));
+                off += sz;
+                merged[I][{J, R}] = RI::Tensor<double>(std::move(shape), std::move(data));
+            }
+        }
+    }
+    return merged;
+}
+
+template <typename CoulMapT>
+inline CoulMapT allgather_coulomb_inter(MPI_Comm inter_comm, const CoulMapT &local_coul,
+                                        const Vector3_Order<double> &q0)
+{
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank(inter_comm, &rank);
+    MPI_Comm_size(inter_comm, &nprocs);
+    if (nprocs <= 1) return local_coul;
+
+    CoulMapT merged;
+    for (const auto &[I, inner] : local_coul)
+        for (const auto &[J, qmap] : inner)
+        {
+            auto qit = qmap.find(q0);
+            if (qit != qmap.end() && qit->second)
+                merged[I][J][q0] = qit->second;
+        }
+
+    for (int root = 0; root < nprocs; ++root)
+    {
+        std::vector<std::int64_t> headers;
+        std::vector<double> payload;
+        if (rank == root)
+        {
+            std::size_t n_blocks = 0, total_cplx = 0;
+            for (const auto &[I, inner] : local_coul)
+                for (const auto &[J, qmap] : inner)
+                {
+                    auto qit = qmap.find(q0);
+                    if (qit != qmap.end() && qit->second)
+                    {
+                        ++n_blocks;
+                        total_cplx += static_cast<std::size_t>(qit->second->nr) * qit->second->nc;
+                    }
+                }
+            headers.reserve(n_blocks * 4);
+            payload.reserve(total_cplx * 2);
+            for (const auto &[I, inner] : local_coul)
+                for (const auto &[J, qmap] : inner)
+                {
+                    auto qit = qmap.find(q0);
+                    if (qit != qmap.end() && qit->second)
+                    {
+                        const auto &mat = *qit->second;
+                        headers.push_back(static_cast<std::int64_t>(I));
+                        headers.push_back(static_cast<std::int64_t>(J));
+                        headers.push_back(static_cast<std::int64_t>(mat.nr));
+                        headers.push_back(static_cast<std::int64_t>(mat.nc));
+                        const std::size_t nd = static_cast<std::size_t>(mat.nr) * mat.nc * 2;
+                        const double *src = reinterpret_cast<const double *>(mat.c);
+                        payload.insert(payload.end(), src, src + nd);
+                    }
+                }
+        }
+        std::int64_t meta[2] = {static_cast<std::int64_t>(headers.size()),
+                                static_cast<std::int64_t>(payload.size())};
+        MPI_Bcast(meta, 2, MPI_INT64_T, root, inter_comm);
+        const std::size_t hsz = static_cast<std::size_t>(meta[0]);
+        const std::size_t psz = static_cast<std::size_t>(meta[1]);
+        if (hsz == 0) continue;
+        if (rank != root)
+        {
+            headers.resize(hsz);
+            payload.resize(psz);
+        }
+        mpi_bcast_int64s(headers.data(), hsz, root, inter_comm);
+        if (psz > 0) mpi_bcast_doubles(payload.data(), psz, root, inter_comm);
+        if (rank != root)
+        {
+            std::size_t off = 0;
+            for (std::size_t k = 0; k < hsz; k += 4)
+            {
+                const atom_t I = static_cast<atom_t>(headers[k]);
+                const atom_t J = static_cast<atom_t>(headers[k + 1]);
+                const int nr = static_cast<int>(headers[k + 2]);
+                const int nc = static_cast<int>(headers[k + 3]);
+                auto sp = std::make_shared<ComplexMatrix>(nr, nc);
+                const std::size_t nd = static_cast<std::size_t>(nr) * nc * 2;
+                if (nd > 0) std::memcpy(sp->c, payload.data() + off, nd * sizeof(double));
+                off += nd;
+                merged[I][J][q0] = std::move(sp);
+            }
+        }
+    }
+    return merged;
+}
+
+template <typename SigcMapT>
+inline void reduce_sigc_inter_to_group0(MPI_Comm inter_comm, int group_id,
+                                        SigcMapT &sigc_is_f_IJ_R,
+                                        int n_spins,
+                                        const std::vector<double> &freq_nodes)
+{
+    int n_groups = 1;
+    MPI_Comm_size(inter_comm, &n_groups);
+    if (n_groups <= 1) return;
+
+    const auto send_doubles = [&](const double *ptr, std::size_t count, int dst, int tag) {
+        constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27;
+        for (std::size_t off = 0; off < count; off += kChunk)
+        {
+            const int n = static_cast<int>(std::min(kChunk, count - off));
+            MPI_Send(ptr + off, n, MPI_DOUBLE, dst, tag, inter_comm);
+        }
+    };
+    const auto recv_doubles = [&](double *ptr, std::size_t count, int src, int tag) {
+        constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27;
+        for (std::size_t off = 0; off < count; off += kChunk)
+        {
+            const int n = static_cast<int>(std::min(kChunk, count - off));
+            MPI_Recv(ptr + off, n, MPI_DOUBLE, src, tag, inter_comm, MPI_STATUS_IGNORE);
+        }
+    };
+
+    for (int ispin = 0; ispin < n_spins; ++ispin)
+    {
+        for (std::size_t ifreq = 0; ifreq < freq_nodes.size(); ++ifreq)
+        {
+            const double omega = freq_nodes[ifreq];
+            if (group_id != 0)
+            {
+                std::vector<std::int64_t> headers;
+                std::vector<double> payload;
+                auto it_s = sigc_is_f_IJ_R.find(ispin);
+                if (it_s != sigc_is_f_IJ_R.end())
+                {
+                    auto it_b = it_s->second.find(0);
+                    if (it_b != it_s->second.end())
+                    {
+                        auto it_k = it_b->second.find(0);
+                        if (it_k != it_b->second.end())
+                        {
+                            auto it_w = it_k->second.find(omega);
+                            if (it_w != it_k->second.end())
+                            {
+                                for (const auto &[IJ, rmap] : it_w->second)
+                                    for (const auto &[R, mat] : rmap)
+                                    {
+                                        headers.push_back(static_cast<std::int64_t>(IJ.first));
+                                        headers.push_back(static_cast<std::int64_t>(IJ.second));
+                                        headers.push_back(R.x);
+                                        headers.push_back(R.y);
+                                        headers.push_back(R.z);
+                                        headers.push_back(mat.nr());
+                                        headers.push_back(mat.nc());
+                                        const std::size_t nd = std::size_t(mat.nr()) * mat.nc() * 2;
+                                        const double *src = reinterpret_cast<const double *>(mat.ptr());
+                                        payload.insert(payload.end(), src, src + nd);
+                                    }
+                            }
+                        }
+                    }
+                }
+                std::int64_t meta[2] = {static_cast<std::int64_t>(headers.size()),
+                                        static_cast<std::int64_t>(payload.size())};
+                MPI_Send(meta, 2, MPI_INT64_T, 0, 100, inter_comm);
+                if (!headers.empty())
+                {
+                    MPI_Send(headers.data(), static_cast<int>(headers.size()), MPI_INT64_T, 0, 101, inter_comm);
+                    send_doubles(payload.data(), payload.size(), 0, 102);
+                }
+            }
+            else
+            {
+                auto &dst_w = sigc_is_f_IJ_R[ispin][0][0][omega];
+                for (int g = 1; g < n_groups; ++g)
+                {
+                    std::int64_t meta[2] = {0, 0};
+                    MPI_Recv(meta, 2, MPI_INT64_T, g, 100, inter_comm, MPI_STATUS_IGNORE);
+                    const std::size_t hsz = static_cast<std::size_t>(meta[0]);
+                    const std::size_t psz = static_cast<std::size_t>(meta[1]);
+                    if (hsz == 0) continue;
+                    std::vector<std::int64_t> headers(hsz);
+                    std::vector<double> payload(psz);
+                    MPI_Recv(headers.data(), static_cast<int>(hsz), MPI_INT64_T, g, 101, inter_comm, MPI_STATUS_IGNORE);
+                    recv_doubles(payload.data(), psz, g, 102);
+                    std::size_t off = 0;
+                    for (std::size_t k = 0; k < hsz; k += 7)
+                    {
+                        const atpair_t IJ{static_cast<atom_t>(headers[k]),
+                                          static_cast<atom_t>(headers[k + 1])};
+                        const Vector3_Order<int> R{static_cast<int>(headers[k + 2]),
+                                                   static_cast<int>(headers[k + 3]),
+                                                   static_cast<int>(headers[k + 4])};
+                        const int nr = static_cast<int>(headers[k + 5]);
+                        const int nc = static_cast<int>(headers[k + 6]);
+                        const std::size_t ncplx = std::size_t(nr) * nc;
+                        const auto *src = reinterpret_cast<const std::complex<double> *>(payload.data() + off);
+                        off += ncplx * 2;
+                        auto &rmap = dst_w[IJ];
+                        auto rit = rmap.find(R);
+                        if (rit == rmap.end())
+                        {
+                            Matz m(nr, nc, MAJOR::ROW);
+                            std::memcpy(m.ptr(), src, ncplx * sizeof(std::complex<double>));
+                            rmap.emplace(R, std::move(m));
+                        }
+                        else
+                        {
+                            auto *dst = rit->second.ptr();
+                            for (std::size_t i = 0; i < ncplx; ++i) dst[i] += src[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (group_id != 0) sigc_is_f_IJ_R.clear();
+}
+
+struct TauFreqGroupContext
+{
+    int n_groups = 1;
+    int group_id = 0;
+    int sub_rank = 0;
+    int sub_size = 1;
+    MPI_Comm sub_comm = MPI_COMM_NULL;
+    MPI_Comm inter_comm = MPI_COMM_NULL;
+    MpiCommHandler sub_comm_h;
+    BlacsCtxtHandler sub_blacs_h;
+    ArrayDesc sub_desc_abf_shrink;
+
+    RealRiTensorMap sub_Cs;
+    atpair_k_cplx_mat_t sub_coul_eps;
+    atpair_k_cplx_mat_t sub_coul_wc;
+    bool same_coul_eps_wc = false;
+
+    int n_aos = 0;
+    int n_states = 0;
+    int n_spins = 0;
+    bool wfc_is_real = true;
+    // Column-major n_aos x n_states per spin (Gamma point)
+    std::vector<std::vector<double>> wfc_re;
+    std::vector<std::vector<double>> wfc_im;
+
+    ~TauFreqGroupContext()
+    {
+        // Destroy BLACS/DDLA handle BEFORE freeing underlying MPI_Comm.
+        if (sub_blacs_h.is_initialized()) sub_blacs_h.exit();
+        if (sub_comm != MPI_COMM_NULL)
+        {
+            MPI_Comm_free(&sub_comm);
+            sub_comm = MPI_COMM_NULL;
+        }
+        if (inter_comm != MPI_COMM_NULL)
+        {
+            MPI_Comm_free(&inter_comm);
+            inter_comm = MPI_COMM_NULL;
+        }
+    }
+
+    void init(MPI_Comm global_comm, int requested_groups,
+              int n_abf_shrink, bool use_gpu,
+              const RealRiTensorMap &local_Cs,
+              const atpair_k_cplx_mat_t &local_coul_eps,
+              const atpair_k_cplx_mat_t &local_coul_wc,
+              bool eps_wc_same,
+              const Vector3_Order<double> &q0,
+              const MeanField &mf,
+              bool eigvec_k_distributed,
+              const ArrayDesc *desc_wfc_kb)
+    {
+        int g_rank = 0, g_size = 1;
+        MPI_Comm_rank(global_comm, &g_rank);
+        MPI_Comm_size(global_comm, &g_size);
+        n_groups = requested_groups;
+        sub_size = g_size / n_groups;
+        group_id = g_rank / sub_size;
+        sub_rank = g_rank % sub_size;
+
+        MPI_Comm_split(global_comm, group_id, sub_rank, &sub_comm);
+        MPI_Comm_split(global_comm, sub_rank, group_id, &inter_comm);
+
+        sub_comm_h.reset_comm(sub_comm, true);
+        sub_blacs_h.reset_comm(sub_comm, true);
+        sub_blacs_h.set_square_grid();
+#ifdef LIBRPA_USE_DDLA
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+        if (use_gpu)
+            sub_blacs_h.init_ddla_handle(ddla::DdlaBackend::GPU);
+        else
+            sub_blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
+#else
+        (void)use_gpu;
+        sub_blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
+#endif
+#else
+        (void)use_gpu;
+#endif
+        sub_desc_abf_shrink.reset_handler(sub_blacs_h);
+        sub_desc_abf_shrink.init_1b1p(n_abf_shrink, n_abf_shrink, 0, 0);
+
+        sub_Cs = allgather_ri_tensor_map_inter(inter_comm, local_Cs);
+        same_coul_eps_wc = eps_wc_same;
+        sub_coul_eps = allgather_coulomb_inter(inter_comm, local_coul_eps, q0);
+        if (!same_coul_eps_wc)
+            sub_coul_wc = allgather_coulomb_inter(inter_comm, local_coul_wc, q0);
+
+        // Gather Gamma-point wavefunctions once on global_comm (column-major n_aos x n_states)
+        n_aos = mf.get_n_aos();
+        n_states = mf.get_n_bands();
+        n_spins = mf.get_n_spins();
+        const std::size_t nw = std::size_t(n_aos) * n_states;
+        wfc_re.assign(n_spins, std::vector<double>(nw, 0.0));
+        wfc_im.assign(n_spins, std::vector<double>(nw, 0.0));
+        double max_im = 0.0;
+
+        for (int ispin = 0; ispin < n_spins; ++ispin)
+        {
+            if (eigvec_k_distributed && desc_wfc_kb != nullptr)
+            {
+                const auto *w = mf.find_wfc(ispin, 0, 0);
+                if (w != nullptr && desc_wfc_kb->m_loc() > 0 && desc_wfc_kb->n_loc() > 0)
+                {
+                    const int ml = desc_wfc_kb->m_loc();
+                    const int nl = desc_wfc_kb->n_loc();
+                    for (int jloc = 0; jloc < nl; ++jloc)
+                    {
+                        const int jg = desc_wfc_kb->indx_l2g_c(jloc);
+                        if (jg < 0 || jg >= n_states) continue;
+                        for (int iloc = 0; iloc < ml; ++iloc)
+                        {
+                            const int ig = desc_wfc_kb->indx_l2g_r(iloc);
+                            if (ig < 0 || ig >= n_aos) continue;
+                            const auto &val = w->c[std::size_t(iloc) + std::size_t(jloc) * ml];
+                            wfc_re[ispin][std::size_t(ig) + std::size_t(jg) * n_aos] = val.real();
+                            wfc_im[ispin][std::size_t(ig) + std::size_t(jg) * n_aos] = val.imag();
+                        }
+                    }
+                }
+                if (nw > 0)
+                {
+                    MPI_Allreduce(MPI_IN_PLACE, wfc_re[ispin].data(), static_cast<int>(nw),
+                                  MPI_DOUBLE, MPI_SUM, global_comm);
+                    MPI_Allreduce(MPI_IN_PLACE, wfc_im[ispin].data(), static_cast<int>(nw),
+                                  MPI_DOUBLE, MPI_SUM, global_comm);
+                }
+            }
+            else
+            {
+                const auto &w = mf.get_eigenvectors().at(ispin).at(0).at(0);
+                // Serial ComplexMatrix is row-major n_states x n_aos == col-major n_aos x n_states.
+                for (std::size_t idx = 0; idx < nw; ++idx)
+                {
+                    wfc_re[ispin][idx] = w.c[idx].real();
+                    wfc_im[ispin][idx] = w.c[idx].imag();
+                }
+            }
+            for (std::size_t idx = 0; idx < nw; ++idx)
+                max_im = std::max(max_im, std::abs(wfc_im[ispin][idx]));
+        }
+        wfc_is_real = (max_im <= 1e-13);
+        if (wfc_is_real) wfc_im.clear();
+    }
+
+    const atpair_k_cplx_mat_t &coul_wc_ref() const
+    {
+        return same_coul_eps_wc ? sub_coul_eps : sub_coul_wc;
+    }
+
+    RealRiTensorMap build_gamma_gf_local_real(const MeanField &mf, int ispin, double tau,
+                                              const std::vector<bool> &band_mask,
+                                              const AtomicBasis &atbasis_wfc) const
+    {
+        const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
+        std::vector<double> scales(n_states, 0.0);
+        for (int ib = 0; ib < n_states; ++ib)
+        {
+            const double wg_occ = mf.get_weight()[ispin](0, ib) * scale_spin;
+            double wg_empty = 1.0 - wg_occ;
+            if (wg_empty < 0.0) wg_empty = 0.0;
+            const double prefac = (tau > 0.0) ? wg_empty : wg_occ;
+            double ex = -tau * (mf.get_eigenvals()[ispin](0, ib) - mf.get_efermi());
+            if (ex > 0.0) ex = 0.0;
+            scales[ib] = (!band_mask.empty() && !band_mask[ib]) ? 0.0 : std::exp(ex) * prefac;
+        }
+
+        const double sign = (tau > 0.0) ? 1.0 : -1.0;
+        const std::size_t nw = std::size_t(n_aos) * n_states;
+        std::vector<double> w_scaled(nw);
+        const double *wr = wfc_re[ispin].data();
+#pragma omp parallel for schedule(static) if(n_states >= 32)
+        for (int ib = 0; ib < n_states; ++ib)
+        {
+            const double sc = scales[ib];
+            const double *src = wr + std::size_t(ib) * n_aos;
+            double *dst = w_scaled.data() + std::size_t(ib) * n_aos;
+            for (int iao = 0; iao < n_aos; ++iao) dst[iao] = src[iao] * sc;
+        }
+
+        std::vector<double> gf_mat(std::size_t(n_aos) * n_aos, 0.0);
+        LapackConnector::gemm_f('N', 'T', n_aos, n_aos, n_states,
+                                sign, w_scaled.data(), n_aos,
+                                wr, n_aos, 0.0, gf_mat.data(), n_aos);
+        if (!wfc_is_real)
+        {
+            const double *wi = wfc_im[ispin].data();
+#pragma omp parallel for schedule(static) if(n_states >= 32)
+            for (int ib = 0; ib < n_states; ++ib)
+            {
+                const double sc = scales[ib];
+                const double *src = wi + std::size_t(ib) * n_aos;
+                double *dst = w_scaled.data() + std::size_t(ib) * n_aos;
+                for (int iao = 0; iao < n_aos; ++iao) dst[iao] = src[iao] * sc;
+            }
+            LapackConnector::gemm_f('N', 'T', n_aos, n_aos, n_states,
+                                    sign, w_scaled.data(), n_aos,
+                                    wi, n_aos, 1.0, gf_mat.data(), n_aos);
+        }
+
+        RealRiTensorMap out;
+        const int natom = as_int(atbasis_wfc.n_atoms);
+        const std::array<int, 3> R0{0, 0, 0};
+        for (int I = sub_rank; I < natom; I += sub_size)
+        {
+            const std::size_t nI = atbasis_wfc.get_atom_nb(I);
+            const std::size_t offI = atbasis_wfc.get_part_range()[I];
+            auto &row_map = out[I];
+            for (int J = 0; J < natom; ++J)
+            {
+                const std::size_t nJ = atbasis_wfc.get_atom_nb(J);
+                const std::size_t offJ = atbasis_wfc.get_part_range()[J];
+                auto data = std::make_shared<std::valarray<double>>(nI * nJ);
+                double *dst = &((*data)[0]);
+                for (std::size_t i = 0; i < nI; ++i)
+                    for (std::size_t j = 0; j < nJ; ++j)
+                        dst[i * nJ + j] = gf_mat[(offI + i) + (offJ + j) * n_aos];
+                row_map[{J, R0}] = RI::Tensor<double>({nI, nJ}, std::move(data));
+            }
+        }
+        return out;
+    }
+};
+
+inline TauFreqGroupContext *&active_tau_group_slot()
+{
+    static TauFreqGroupContext *ptr = nullptr;
+    return ptr;
+}
+
+inline const TauFreqGroupContext *active_tau_group()
+{
+    return active_tau_group_slot();
+}
+
+struct ScopedTauFreqGroup
+{
+    TauFreqGroupContext *prev = nullptr;
+    explicit ScopedTauFreqGroup(TauFreqGroupContext *ctx)
+    {
+        prev = active_tau_group_slot();
+        active_tau_group_slot() = ctx;
+    }
+    ~ScopedTauFreqGroup()
+    {
+        active_tau_group_slot() = prev;
+    }
+    ScopedTauFreqGroup(const ScopedTauFreqGroup &) = delete;
+    ScopedTauFreqGroup &operator=(const ScopedTauFreqGroup &) = delete;
 };
 #endif
 
