@@ -4,6 +4,9 @@
 
 #include "../core/chi0_q_batch.h"
 #include "../core/abf_projection.h"
+#ifdef LIBRPA_USE_LIBRI
+#include "../core/abf_pack.h"
+#endif
 
 using namespace librpa_int;
 using namespace librpa_int::chi0_q_batch;
@@ -14,6 +17,41 @@ double sample(int i, int j, int r, int a, int b)
 {
     return (3 * i - 7 * j + r + 0.1 * a - 0.17 * b + 1.2) / (4 + a + b);
 }
+
+#ifdef LIBRPA_USE_LIBRI
+// Non-Hermitian diagonal atom blocks expose accidental reflection of the
+// scalar triangle. Small BLACS blocks also split atoms across ranks.
+void check_abf_pack(const BlacsCtxtHandler &grid, int block)
+{
+    const std::vector<std::size_t> sizes{7, 3, 5};
+    const AtomicBasis basis(sizes);
+    ArrayDesc desc(grid);
+    desc.init(15, 15, block, block, 0, 0);
+    using Key = std::array<double, 3>;
+    const Key q{0, .25, -.125};
+    std::map<int, std::map<std::pair<int, Key>, RI::Tensor<Z>>> blocks;
+    for (int a = 0; a < 3; ++a)
+        for (int b = a; b < 3; ++b)
+        {
+            RI::Tensor<Z> tile({sizes[a], sizes[b]});
+            for (std::size_t k = 0; k < sizes[a] * sizes[b]; ++k)
+                tile.ptr()[k] = Z(1000 * a + 100 * b + k, 0.5 * k - a - b);
+            blocks[a][{b, q}] = std::move(tile);
+        }
+    auto out = init_local_mat<Z>(desc, MAJOR::COL);
+    pack_upper_abf(out, desc, basis, q, blocks);
+    for (int i = 0; i < desc.m_loc(); ++i)
+        for (int j = 0; j < desc.n_loc(); ++j)
+        {
+            int a, b, r, c;
+            basis.get_local_index(desc.indx_l2g_r(i), a, r);
+            basis.get_local_index(desc.indx_l2g_c(j), b, c);
+            const auto expected = a <= b ? blocks.at(a).at({b, q})(r, c)
+                                          : std::conj(blocks.at(b).at({a, q})(c, r));
+            assert(out(i, j) == expected);
+        }
+}
+#endif
 
 // Compare both distributed products with direct complex sums, including
 // incomplete edge blocks and ranks that own no compressed columns.
@@ -241,6 +279,10 @@ int main(int argc, char **argv)
         grid.init();
         check_fft();
         grid.set_square_grid();
+#ifdef LIBRPA_USE_LIBRI
+        check_abf_pack(grid, 2);
+        check_abf_pack(grid, 15);
+#endif
         check(grid, 1);
         check(grid, 1, true);
         check_distributed(grid, false);
@@ -259,6 +301,9 @@ int main(int argc, char **argv)
         }
 #endif
         grid.set_horizontal_grid();
+#ifdef LIBRPA_USE_LIBRI
+        check_abf_pack(grid, 3);
+#endif
         check_distributed(grid, false);
         check(grid, 2);
         check(grid, 2, true);

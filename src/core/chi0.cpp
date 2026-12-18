@@ -1,5 +1,6 @@
 #include "chi0.h"
 #include "abf_projection.h"
+#include "abf_pack.h"
 
 #include <omp.h>
 
@@ -2164,7 +2165,6 @@ static void shrink_abfs_chi0(
     assert (abf_small.n_atoms == abf_large.n_atoms);
     int natom = abf_large.n_atoms;
 
-    const complex<double> CONE{1.0, 0.0};
     DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
                                         global::dev_opts.use_gpu_q_batch);
     const auto &desc_nabf_nabf_ll = projection.large();
@@ -2208,8 +2208,6 @@ static void shrink_abfs_chi0(
         std::array<double, 3> qa = {q.x, q.y, q.z};
         const auto &U = sinvS.at(q);
         // profiler.start("shrink_prepare_chi0_2d", "Prepare Chi0 2D block for shrink");
-        chi0_block.zero_out();
-        chi0ss_block.zero_out();
         {
             std::map<int,
                      std::map<std::pair<int, std::array<double, 3>>, RI::Tensor<complex<double>>>>
@@ -2227,9 +2225,7 @@ static void shrink_abfs_chi0(
                         const auto &N = N_chi.first;
                         const auto n_nu = abf_large.get_atom_nb(N);
                         const auto &chi = N_chi.second;
-                        std::valarray<complex<double>> chi_va(chi.c, chi.size);
-                        auto pchi = std::make_shared<std::valarray<complex<double>>>();
-                        *pchi = chi_va;
+                        auto pchi = std::make_shared<std::valarray<complex<double>>>(chi.c, chi.size);
                         chi0_libri[M][{N, qa}] = RI::Tensor<complex<double>>({n_mu, n_nu}, pchi);
                     }
                 }
@@ -2242,9 +2238,7 @@ static void shrink_abfs_chi0(
                 comm_h.comm, chi0_libri, s0_s1.first, s0_s1.second);
             // profiler.stop("shrink_prepare_chi0_2d_comm_map2");
             // profiler.start("shrink_prepare_chi0_2d_collect_block");
-            collect_block_from_ALL_IJ_Tensor(chi0_block, desc_nabf_nabf_ll,
-                                             abf_large, qa, true, CONE, IJq_chi0,
-                                             MAJOR::ROW);
+            pack_upper_abf(chi0_block, desc_nabf_nabf_ll, abf_large, qa, IJq_chi0);
             // profiler.stop("shrink_prepare_chi0_2d_collect_block");
         }
         // profiler.stop("shrink_prepare_chi0_2d");
@@ -3994,7 +3988,6 @@ void Chi0::unfold_abfs_Wc_q(
 
     assert(natom == as_int(atbasis_abf.n_atoms));
 
-    const complex<double> CONE{1.0, 0.0};
     DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
                                         global::dev_opts.use_gpu_q_batch);
     const auto &desc_nabf_nabf_ll = projection.large();
@@ -4045,8 +4038,6 @@ void Chi0::unfold_abfs_Wc_q(
         const auto &U = sinv_iter->second;
 
         profiler.start("unfold_prepare_Wc_2d", "Prepare Wc 2D block for unfold");
-        Wc_block.zero_out();
-        Wcll_block.zero_out();
         {
             std::map<int, std::map<std::pair<int, std::array<double, 3>>,
                                    RI::Tensor<complex<double>>>>
@@ -4088,9 +4079,7 @@ void Chi0::unfold_abfs_Wc_q(
                     const auto &atom_j = N_chi.first;
                     const auto n_nu = atbasis_abf.get_atom_nb(atom_j);
                     const auto &chi = N_chi.second;
-                    std::valarray<complex<double>> chi_va(chi.c, chi.size);
-                    auto pchi = std::make_shared<std::valarray<complex<double>>>();
-                    *pchi = chi_va;
+                    auto pchi = std::make_shared<std::valarray<complex<double>>>(chi.c, chi.size);
                     wc_libri[atom_i][{atom_j, qa}] = RI::Tensor<complex<double>>({n_mu, n_nu}, pchi);
                 }
             }
@@ -4100,9 +4089,7 @@ void Chi0::unfold_abfs_Wc_q(
                 comm_h.comm, wc_libri, s0_s1.first, s0_s1.second);
             profiler.stop("unfold_prepare_Wc_2d_comm_map2");
             profiler.start("unfold_prepare_Wc_2d_collect_block");
-            collect_block_from_ALL_IJ_Tensor(Wc_block, desc_nabf_nabf_ss,
-                                             atbasis_abf, qa, true, CONE, IJq_wc,
-                                             MAJOR::ROW);
+            pack_upper_abf(Wc_block, desc_nabf_nabf_ss, atbasis_abf, qa, IJq_wc);
             profiler.stop("unfold_prepare_Wc_2d_collect_block");
         }
         profiler.stop("unfold_prepare_Wc_2d");
