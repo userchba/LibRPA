@@ -1,4 +1,5 @@
 #include "gw.h"
+#include "direct_2d_bridge.h"
 
 // Public API headers
 #include "librpa_enums.h"
@@ -1630,13 +1631,71 @@ void G0W0::build_spacetime(
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
     const bool use_atom_pair_Wc = Wc_freq_q_atom_pair != nullptr;
+    const bool use_direct_2d_shrink_wc =
+        !use_atom_pair_Wc && sinvS != nullptr && basis_aux_compressed != nullptr &&
+        basis_aux_unfold != nullptr && blacs_ctxt_h != nullptr &&
+        request_gdla && !use_complex_tensor && !output_wc_rf &&
+        pbc.klist_coul.size() == 1 && pbc.Rlist.size() == 1 && !Wc_freq_q.empty();
 
     typedef std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>> dtensor_map;
     typedef std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>> ztensor_map;
     std::map<double, dtensor_map> tau_Wc_libri;
     std::map<double, ztensor_map> tau_Wc_libri_cplx;
 
-    if (use_atom_pair_Wc)
+    std::map<double, Matz> Wc_tau_blacs_small;
+    std::unique_ptr<DistributedAbfProjection> wc_unfold_proj;
+    direct_2d::BlacsToGdlaWPlan wc_extract_plan;
+    if (use_direct_2d_shrink_wc)
+    {
+        profiler.start("g0w0_build_spacetime_ct_ft_wc", "Direct 2D BLACS Wc CT(w->t)");
+        const auto q0 = pbc.klist_coul[0];
+        const int ngrids = tfg.get_n_grids();
+        const auto &weights = tfg.get_costrans_f2t();
+        const auto &freq_nodes = tfg.get_freq_nodes();
+        const auto &time_nodes = tfg.get_time_nodes();
+        std::vector<const cplxdb *> src_ptrs(ngrids, nullptr);
+        int nr_loc = 0, nc_loc = 0;
+        MAJOR maj = MAJOR::COL;
+        for (int k = 0; k < ngrids; ++k)
+        {
+            const auto &m = Wc_freq_q.at(freq_nodes[k]).at(q0);
+            src_ptrs[k] = m.ptr();
+            if (k == 0) { nr_loc = m.nr(); nc_loc = m.nc(); maj = m.major(); }
+        }
+        const std::size_t n_elem = std::size_t(nr_loc) * nc_loc;
+        std::vector<cplxdb *> dst_ptrs(ngrids, nullptr);
+        for (int it = 0; it < ngrids; ++it)
+        {
+            auto &out_m = Wc_tau_blacs_small[time_nodes[it]];
+            out_m = Matz(nr_loc, nc_loc, maj);
+            dst_ptrs[it] = out_m.ptr();
+        }
+#pragma omp parallel for schedule(static) if(n_elem >= 4096)
+        for (std::size_t idx = 0; idx < n_elem; ++idx)
+        {
+            for (int it = 0; it < ngrids; ++it)
+            {
+                cplxdb acc{0.0, 0.0};
+                for (int k = 0; k < ngrids; ++k)
+                    acc += weights(it, k) * src_ptrs[k][idx];
+                dst_ptrs[it][idx] = acc;
+            }
+        }
+        Wc_freq_q.clear();
+        release_free_mem();
+
+        wc_unfold_proj = std::make_unique<DistributedAbfProjection>(
+            *blacs_ctxt_h, basis_aux_unfold->nb_total, basis_aux_compressed->nb_total,
+            use_gpu || global::dev_opts.use_gpu_q_batch);
+        wc_unfold_proj->set_U(sinvS->at(q0));
+        wc_extract_plan.init(*blacs_ctxt_h, wc_unfold_proj->large(), atbasis_abf);
+        if (comm_h.is_root())
+            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d\n",
+                       int(wc_unfold_proj->on_device()), int(wc_unfold_proj->u_is_real()),
+                       as_int(basis_aux_unfold->nb_total), as_int(basis_aux_compressed->nb_total));
+        profiler.stop("g0w0_build_spacetime_ct_ft_wc");
+    }
+    else if (use_atom_pair_Wc)
     {
         if (sinvS == nullptr || basis_aux_compressed == nullptr || basis_aux_unfold == nullptr ||
             blacs_ctxt_h == nullptr || desc_wfc_in == nullptr)
@@ -2070,6 +2129,80 @@ void G0W0::build_spacetime(
 #endif
                 gw_libri_cplx.set_Ws(Wc_libri, this->libri_threshold_Wc);
             if (it != tau_Wc_libri_cplx.end()) tau_Wc_libri_cplx.erase(it);
+        }
+        else if (use_direct_2d_shrink_wc)
+        {
+            profiler.start("direct_wc_unfold_stream", "Direct GPU Wc unfold + extract (1 tau)");
+            auto wc_in = std::move(Wc_tau_blacs_small.at(tau));
+            Wc_tau_blacs_small.erase(tau);
+            const auto &sd = wc_unfold_proj->small();
+            const auto &ld = wc_unfold_proj->large();
+            const int m_small = sd.m();
+            Matz wc_small_proj = init_local_mat<cplxdb>(sd, MAJOR::COL);
+            if (ad_Wc.mb() == sd.mb() && ad_Wc.nb() == sd.nb() &&
+                ad_Wc.irsrc() == sd.irsrc() && ad_Wc.icsrc() == sd.icsrc() &&
+                wc_in.is_col_major())
+            {
+                wc_small_proj = std::move(wc_in);
+            }
+            else
+            {
+                if (wc_in.is_row_major()) wc_in.swap_to_col_major();
+                ScalapackConnector::pgemr2d_f(m_small, m_small, wc_in.ptr(), 1, 1, ad_Wc.desc,
+                                              wc_small_proj.ptr(), 1, 1, sd.desc, blacs_ctxt_h->ictxt);
+                wc_in.clear();
+            }
+
+            const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
+            const std::size_t n_large = std::size_t(ld.m_loc()) * ld.n_loc();
+            double max_imag_loc = 0.0;
+            if (wc_unfold_proj->u_is_real())
+            {
+                const auto *p = wc_small_proj.ptr();
+#pragma omp parallel for schedule(static) reduction(max:max_imag_loc) if(n_small >= 65536)
+                for (std::size_t k = 0; k < n_small; ++k)
+                {
+                    const double ai = std::abs(p[k].imag());
+                    if (ai > max_imag_loc) max_imag_loc = ai;
+                }
+            }
+            double max_imag_glo = 1.0;
+            if (wc_unfold_proj->u_is_real())
+                MPI_Allreduce(&max_imag_loc, &max_imag_glo, 1, MPI_DOUBLE, MPI_MAX, comm_h.comm);
+
+            dtensor_map Wc_libri_tau;
+            if (wc_unfold_proj->u_is_real() && max_imag_glo <= 1e-10)
+            {
+                std::vector<double> small_r(std::max<std::size_t>(1, n_small));
+                const auto *p = wc_small_proj.ptr();
+#pragma omp parallel for schedule(static) if(n_small >= 65536)
+                for (std::size_t k = 0; k < n_small; ++k) small_r[k] = p[k].real();
+                wc_small_proj.clear();
+                std::vector<double> large_r(std::max<std::size_t>(1, n_large));
+                profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
+                wc_unfold_proj->apply_real_cached(small_r.data(), large_r.data(), true);
+                profiler.stop("direct_wc_unfold_gpu");
+                small_r.clear(); small_r.shrink_to_fit();
+                profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_r.data(), ld.m_loc(), comm_h.comm);
+                profiler.stop("direct_wc_extract_gdla");
+            }
+            else
+            {
+                std::vector<cplxdb> large_c(std::max<std::size_t>(1, n_large));
+                profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
+                wc_unfold_proj->apply_cached(wc_small_proj.ptr(), large_c.data(), true);
+                profiler.stop("direct_wc_unfold_gpu");
+                wc_small_proj.clear();
+                profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_c.data(), ld.m_loc(), comm_h.comm);
+                profiler.stop("direct_wc_extract_gdla");
+            }
+            profiler.stop("direct_wc_unfold_stream");
+            for (const auto &w : Wc_libri_tau) n_obj_wc_libri += w.second.size();
+#ifdef LIBRPA_USE_LIBGDLA
+            gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
+#endif
         }
         else
         {

@@ -1,4 +1,5 @@
 #include "epsilon.h"
+#include "direct_2d_bridge.h"
 #include <math.h>
 #include <omp.h>
 
@@ -3740,6 +3741,13 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 temp_block = std::move(prepared->chi0.at(freq));
                 ScalapackConnector::pgemr2d_f(n_abf, n_abf, temp_block.ptr(), 1, 1,
                     desc_nabf_nabf.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+            }
+            else if (direct_2d::has_blacs_chi0(&chi0, freq, q))
+            {
+                const auto src_desc = direct_2d::get_blacs_chi0_desc(&chi0);
+                auto direct_block = direct_2d::take_blacs_chi0(&chi0, freq, q);
+                ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_block.ptr(), 1, 1,
+                    src_desc.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
             }
             else if (distributed_symmetry_chi0)
             {

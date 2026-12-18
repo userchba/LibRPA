@@ -957,12 +957,23 @@ void librpa_int::api::build_gw_sigma_for_task(
             printf_comm_root(pds->comm_h,
                              "Restoring compressed Wc from %zu representatives to %zu full q points\n",
                              chi0.active_qpoints().size(), pds->pbc.klist.size());
-        profiler.start("collect_Wc_blacs_to_atom_pairs",
-                       "Collect compressed Wc from BLACS to atom pairs");
-        Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
-            Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
-            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
-        profiler.stop("collect_Wc_blacs_to_atom_pairs");
+        const bool use_direct_2d_shrink_wc =
+            routing == LIBRPA_ROUTING_LIBGDLA && !opts.output_wc_rf && !restore_full_grid &&
+            !Wc.complex_q.empty() && pds->pbc.klist_coul.size() == 1 &&
+            pds->pbc.Rlist.size() == 1 && pds->mf.get_n_spinor() == 1;
+        if (!use_direct_2d_shrink_wc)
+        {
+            profiler.start("collect_Wc_blacs_to_atom_pairs",
+                           "Collect compressed Wc from BLACS to atom pairs");
+            Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
+                Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
+                pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
+            profiler.stop("collect_Wc_blacs_to_atom_pairs");
+        }
+        else if (pds->comm_h.is_root())
+        {
+            lib_printf("Direct 2D BLACS Wc path active: skipping BLACS->atom-pair collection\n");
+        }
     }
     else if (Wc.complex_q.empty())
     {
@@ -1005,9 +1016,12 @@ void librpa_int::api::build_gw_sigma_for_task(
     initialize_ds_g0w0(*pds, opts);
     profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy");
     // HACK: choice of space-time is hard-coded. May need to change when more approaches are implemented
+    const bool pass_direct_2d_shrink_wc =
+        use_shrink_abfs && Wc_freq_q_atom_pair.empty() && !Wc_freq_q.empty();
     pds->p_g0w0->build_spacetime(
-        routing, pds->basis_aux, pds->cs_data, Wc_freq_q, pds->desc_abf,
-        use_shrink_abfs ? &Wc_freq_q_atom_pair : nullptr,
+        routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
+        pass_direct_2d_shrink_wc ? wc_desc_abf : pds->desc_abf,
+        (use_shrink_abfs && !pass_direct_2d_shrink_wc) ? &Wc_freq_q_atom_pair : nullptr,
         use_shrink_abfs ? &pds->sinvS : nullptr,
         use_shrink_abfs ? &pds->basis_aux_shrink : nullptr,
         use_shrink_abfs ? &pds->basis_aux : nullptr,
