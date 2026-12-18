@@ -1681,28 +1681,34 @@ void G0W0::build_spacetime(
             partial_tau[it] = Matz(nr_loc, nc_loc, maj);
             dst_ptrs[it] = partial_tau[it].ptr();
         }
-#pragma omp parallel for schedule(static) if(n_elem >= 4096)
-        for (std::size_t idx = 0; idx < n_elem; ++idx)
-        {
-            for (int it = 0; it < ngrids; ++it)
-            {
-                cplxdb acc{0.0, 0.0};
-                for (int ok = 0; ok < n_owned; ++ok)
-                    acc += weights(it, owned_k[ok]) * src_ptrs[ok][idx];
-                dst_ptrs[it][idx] = acc;
-            }
-        }
-        Wc_freq_q.clear();
-        release_free_mem();
-
         if (use_tau_group_gw)
         {
-            profiler.start("direct_wc_2d_inter_reduce", "Inter-group reduce Wc(t) to owner group");
+            // Overlap each tau CT with non-blocking inter-group MPI_Ireduce across all roots.
+            std::vector<MPI_Request> reqs;
+            reqs.reserve(ngrids * 2);
+            for (int it = 0; it < ngrids; ++it)
+            {
+                cplxdb *dst = dst_ptrs[it];
+#pragma omp parallel for schedule(static) if(n_elem >= 4096)
+                for (std::size_t idx = 0; idx < n_elem; ++idx)
+                {
+                    cplxdb acc{0.0, 0.0};
+                    for (int ok = 0; ok < n_owned; ++ok)
+                        acc += weights(it, owned_k[ok]) * src_ptrs[ok][idx];
+                    dst[idx] = acc;
+                }
+                const int owner = it % tau_group->n_groups;
+                direct_2d::mpi_ireduce_sum_doubles(
+                    dst, partial_tau[it].size() * 2, owner, tau_group->inter_comm, reqs);
+            }
+            Wc_freq_q.clear();
+            release_free_mem();
+            profiler.start("direct_wc_2d_inter_reduce", "Inter-group reduce Wc(t) wait");
+            if (!reqs.empty())
+                MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
             for (int it = 0; it < ngrids; ++it)
             {
                 const int owner = it % tau_group->n_groups;
-                direct_2d::mpi_reduce_sum_doubles(
-                    partial_tau[it].ptr(), partial_tau[it].size() * 2, owner, tau_group->inter_comm);
                 if (tau_group->group_id == owner)
                     Wc_tau_blacs_small[time_nodes[it]] = std::move(partial_tau[it]);
                 else
@@ -1712,6 +1718,19 @@ void G0W0::build_spacetime(
         }
         else
         {
+#pragma omp parallel for schedule(static) if(n_elem >= 4096)
+            for (std::size_t idx = 0; idx < n_elem; ++idx)
+            {
+                for (int it = 0; it < ngrids; ++it)
+                {
+                    cplxdb acc{0.0, 0.0};
+                    for (int ok = 0; ok < n_owned; ++ok)
+                        acc += weights(it, owned_k[ok]) * src_ptrs[ok][idx];
+                    dst_ptrs[it][idx] = acc;
+                }
+            }
+            Wc_freq_q.clear();
+            release_free_mem();
             for (int it = 0; it < ngrids; ++it)
                 Wc_tau_blacs_small[time_nodes[it]] = std::move(partial_tau[it]);
         }

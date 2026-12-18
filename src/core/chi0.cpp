@@ -3179,14 +3179,61 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         {
             global::profiler.start("direct_chi0_2d_inter_reduce", "Inter-group reduce chi0(w) to owner group");
             const auto &freq_nodes = tfg.get_freq_nodes();
-            for (std::size_t ifreq = 0; ifreq < freq_nodes.size(); ++ifreq)
+            const std::size_t n_freq = freq_nodes.size();
+            const bool real_only_chi0 = std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real();
+            std::vector<MPI_Request> reqs;
+            reqs.reserve(n_freq * 2);
+            if (real_only_chi0)
             {
-                const double freq = freq_nodes[ifreq];
-                const int owner = as_int(ifreq) % tau_group->n_groups;
-                auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                direct_2d::mpi_reduce_sum_doubles(mat.ptr(), mat.size() * 2, owner, tau_group->inter_comm);
-                if (tau_group->group_id != owner)
-                    direct_chi0_q_blacs.erase(freq);
+                // Real chi0(i*omega) at Gamma with real U: pack real part to halve inter-group bandwidth.
+                std::vector<std::vector<double>> re_bufs(n_freq);
+                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
+                {
+                    const double freq = freq_nodes[ifreq];
+                    const int owner = as_int(ifreq) % tau_group->n_groups;
+                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
+                    const std::size_t n_elem = mat.size();
+                    re_bufs[ifreq].resize(n_elem);
+                    const auto *src = mat.ptr();
+                    double *dst = re_bufs[ifreq].data();
+#pragma omp parallel for schedule(static) if(n_elem >= 65536)
+                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = src[k].real();
+                    if (tau_group->group_id != owner)
+                        direct_chi0_q_blacs.erase(freq);
+                    direct_2d::mpi_ireduce_sum_doubles(dst, n_elem, owner, tau_group->inter_comm, reqs);
+                }
+                if (!reqs.empty())
+                    MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
+                {
+                    const int owner = as_int(ifreq) % tau_group->n_groups;
+                    if (tau_group->group_id != owner) continue;
+                    const double freq = freq_nodes[ifreq];
+                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
+                    const std::size_t n_elem = mat.size();
+                    auto *dst = mat.ptr();
+                    const double *src = re_bufs[ifreq].data();
+#pragma omp parallel for schedule(static) if(n_elem >= 65536)
+                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = std::complex<double>(src[k], 0.0);
+                }
+            }
+            else
+            {
+                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
+                {
+                    const double freq = freq_nodes[ifreq];
+                    const int owner = as_int(ifreq) % tau_group->n_groups;
+                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
+                    direct_2d::mpi_ireduce_sum_doubles(mat.ptr(), mat.size() * 2, owner, tau_group->inter_comm, reqs);
+                }
+                if (!reqs.empty())
+                    MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
+                {
+                    const int owner = as_int(ifreq) % tau_group->n_groups;
+                    if (tau_group->group_id != owner)
+                        direct_chi0_q_blacs.erase(freq_nodes[ifreq]);
+                }
             }
             global::profiler.stop("direct_chi0_2d_inter_reduce");
         }

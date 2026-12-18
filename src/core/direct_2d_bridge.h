@@ -600,6 +600,26 @@ inline void mpi_reduce_sum_doubles(void *buf, std::size_t count_doubles, int roo
     }
 }
 
+inline void mpi_ireduce_sum_doubles(void *buf, std::size_t count_doubles, int root, MPI_Comm comm,
+                                    std::vector<MPI_Request> &reqs)
+{
+    if (count_doubles == 0) return;
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    double *ptr = reinterpret_cast<double *>(buf);
+    constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27; // ~1 GB per chunk
+    for (std::size_t off = 0; off < count_doubles; off += kChunk)
+    {
+        const int n = static_cast<int>(std::min(kChunk, count_doubles - off));
+        MPI_Request req = MPI_REQUEST_NULL;
+        if (rank == root)
+            MPI_Ireduce(MPI_IN_PLACE, ptr + off, n, MPI_DOUBLE, MPI_SUM, root, comm, &req);
+        else
+            MPI_Ireduce(ptr + off, nullptr, n, MPI_DOUBLE, MPI_SUM, root, comm, &req);
+        reqs.push_back(req);
+    }
+}
+
 inline void mpi_bcast_doubles(double *buf, std::size_t count, int root, MPI_Comm comm)
 {
     constexpr std::size_t kChunk = static_cast<std::size_t>(1) << 27;
