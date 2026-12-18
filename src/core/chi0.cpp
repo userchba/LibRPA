@@ -2152,7 +2152,7 @@ static void shrink_abfs_chi0(
     map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old> &chi0_q_in,
     map<Vector3_Order<double>, ComplexMatrix> &sinvS, const vector<Vector3_Order<double>> &qlist,
     const AtomicBasis &abf_large, const AtomicBasis &abf_small,
-    const BlacsCtxtHandler &blacs_ctxt_h)
+    const BlacsCtxtHandler &blacs_ctxt_h, std::unique_ptr<DistributedAbfProjection> &phase)
 {
     // before reset atom_mu: large abfs
     int all_mu = abf_large.nb_total;
@@ -2165,8 +2165,16 @@ static void shrink_abfs_chi0(
     assert (abf_small.n_atoms == abf_large.n_atoms);
     int natom = abf_large.n_atoms;
 
-    DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
-                                        global::dev_opts.use_gpu_q_batch);
+    // Keep a single immutable transformation on the owning grid for this phase.
+    // Multi-q and non-GPU workflows retain the original per-call lifetime.
+    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.size() == 1 && qlist.size() == 1;
+    std::unique_ptr<DistributedAbfProjection> transient;
+    auto &slot = reuse ? phase : transient;
+    if (!slot)
+        slot = std::make_unique<DistributedAbfProjection>(
+            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch,
+            reuse ? &sinvS.begin()->second : nullptr);
+    auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();
     global::ofs_myid << "Distributed chi0 shrink: GPU=" << projection.on_device()
@@ -2328,6 +2336,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
     const bool use_shrink_chi = sinvS.size() > 0;
+    std::unique_ptr<DistributedAbfProjection> shrink_phase;
     const bool use_delayed_ft_shrink = use_shrink_chi && global::dev_opts.use_delayed_ft_shrink;
 #ifndef LIBRPA_USE_LIBGDLA
     if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA chi0 requires LIBRPA_USE_LIBGDLA=ON");
@@ -2988,7 +2997,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     profiler.stop("chi0_libri_routing_ft_Rq");
                     chi0s_IJR.clear();
                     profiler.start("shrink_chi0_abfs", "Do shrink transformation");
-                    shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h);
+                    shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h, shrink_phase);
                     profiler.stop("shrink_chi0_abfs");
                 }
                 profiler.start("chi0_libri_routing_ft_tw");
@@ -3079,7 +3088,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     atpairs_chi0, chi0_q_large);
                 profiler.start("shrink_chi0_abfs", "Do shrink transformation");
                 shrink_abfs_chi0(
-                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h);
+                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h, shrink_phase);
                 profiler.stop("shrink_chi0_abfs");
                 chi0_q[freq] = std::move(chi0_q_large[freq]);
             }
@@ -3966,6 +3975,18 @@ void Chi0::unfold_abfs_Wc_q(
     const AtomicBasis &abf_unfold,
     const BlacsCtxtHandler &blacs_ctxt_h)
 {
+    std::unique_ptr<DistributedAbfProjection> phase;
+    unfold_abfs_Wc_q(sinvS, Wc_q, qlist, abf_unfold, blacs_ctxt_h, phase);
+}
+
+void Chi0::unfold_abfs_Wc_q(
+    map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+    atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
+    const vector<Vector3_Order<double>> &qlist,
+    const AtomicBasis &abf_unfold,
+    const BlacsCtxtHandler &blacs_ctxt_h,
+    std::unique_ptr<DistributedAbfProjection> &phase)
+{
     using global::profiler;
     using global::ofs_myid;
 
@@ -3988,8 +4009,16 @@ void Chi0::unfold_abfs_Wc_q(
 
     assert(natom == as_int(atbasis_abf.n_atoms));
 
-    DistributedAbfProjection projection(blacs_ctxt_h, all_mu, all_mu_s,
-                                        global::dev_opts.use_gpu_q_batch);
+    // Keep a single immutable transformation on the owning grid for this phase.
+    // Multi-q and non-GPU workflows retain the original per-call lifetime.
+    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.size() == 1 && qlist.size() == 1;
+    std::unique_ptr<DistributedAbfProjection> transient;
+    auto &slot = reuse ? phase : transient;
+    if (!slot)
+        slot = std::make_unique<DistributedAbfProjection>(
+            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch,
+            reuse ? &sinvS.begin()->second : nullptr);
+    auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();
     global::ofs_myid << "Distributed Wc unfold: GPU=" << projection.on_device()

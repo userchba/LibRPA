@@ -6,6 +6,7 @@
 #include <complex>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -25,6 +26,8 @@
 #include "timefreq.h"
 
 namespace librpa_int {
+
+class DistributedAbfProjection;
 
 bool rspace_symmetry_has_complete_band_space(const MeanField &mf, int n_bands);
 
@@ -195,6 +198,12 @@ public:
         atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
         const std::vector<Vector3_Order<double>> &qlist, const AtomicBasis &abf_unfold,
         const BlacsCtxtHandler &blacs_ctxt_h);
+    void unfold_abfs_Wc_q(
+        std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+        atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
+        const std::vector<Vector3_Order<double>> &qlist, const AtomicBasis &abf_unfold,
+        const BlacsCtxtHandler &blacs_ctxt_h,
+        std::unique_ptr<DistributedAbfProjection> &phase);
 };
 
 }

@@ -20,6 +20,9 @@ namespace librpa_int
 class DistributedAbfProjection
 {
     using Z = std::complex<double>;
+    // Only bind an immutable U whose lifetime encloses the projection phase.
+    const ComplexMatrix *fixed_u_;
+    bool prepared_ = false;
     ArrayDesc large_, small_, rect_;
     std::vector<Z> local_u_, host_tmp_;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
@@ -53,8 +56,9 @@ class DistributedAbfProjection
     }
 
 public:
-    DistributedAbfProjection(const BlacsCtxtHandler &grid, int n, int m, bool request_gpu)
-        : large_(grid), small_(grid), rect_(grid)
+    DistributedAbfProjection(const BlacsCtxtHandler &grid, int n, int m, bool request_gpu,
+                             const ComplexMatrix *fixed_u = nullptr)
+        : fixed_u_(fixed_u), large_(grid), small_(grid), rect_(grid)
     {
         // All three DDLA descriptors must agree along each contracted axis.
         small_.init_square_blk_capped(m, m, 2048, 0, 0);
@@ -106,26 +110,38 @@ public:
     {
         if (u.nr != rect_.m() || u.nc != rect_.n())
             throw std::invalid_argument("ABF projection requires a small-by-large transformation");
-        // Pack just the owned elements of the replicated row-major U.
-        for (int j = 0; j < rect_.n_loc(); ++j)
-            for (int i = 0; i < rect_.m_loc(); ++i)
-                local_u_[i + std::size_t(j) * rect_.lld()] =
-                    u(rect_.indx_l2g_r(i), rect_.indx_l2g_c(j));
+        if (fixed_u_ && fixed_u_ != &u)
+            throw std::invalid_argument("ABF projection bound to another transformation");
+        if (!prepared_)
+        {
+            // Precompute the block-cyclic indices before transposing the local tile.
+            std::vector<int> rows(rect_.m_loc()), cols(rect_.n_loc());
+            for (int i = 0; i < rect_.m_loc(); ++i) rows[i] = rect_.indx_l2g_r(i);
+            for (int j = 0; j < rect_.n_loc(); ++j) cols[j] = rect_.indx_l2g_c(j);
+            constexpr int tile = 32;
+#pragma omp parallel for schedule(static) if (count(rect_) >= 65536)
+            for (int j0 = 0; j0 < rect_.n_loc(); j0 += tile)
+                for (int i = 0; i < rect_.m_loc(); ++i)
+                    for (int j = j0; j < std::min(j0 + tile, rect_.n_loc()); ++j)
+                        local_u_[i + std::size_t(j) * rect_.lld()] = u(rows[i], cols[j]);
+        }
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (device_)
         {
             auto du = device_->data();
             auto tmp = du + local_u_.size();
             auto io = tmp + local_u_.size();
-            LaConnector::copy_local(du, local_u_.data(), count(rect_), rect_);
+            if (!prepared_) LaConnector::copy_local(du, local_u_.data(), count(rect_), rect_);
             LaConnector::copy_local(io, in, count(unfold ? small_ : large_), rect_);
             products(unfold, io, du, tmp, io);
             LaConnector::copy_local(out, io, count(unfold ? large_ : small_), rect_);
             LaConnector::synchronize(rect_);
+            prepared_ = fixed_u_ != nullptr;
             return;
         }
 #endif
         products(unfold, in, local_u_.data(), host_tmp_.data(), out);
+        prepared_ = fixed_u_ != nullptr;
     }
 };
 }  // namespace librpa_int

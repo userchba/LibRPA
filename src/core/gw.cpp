@@ -42,6 +42,7 @@
 #include "atom.h"
 #include "atomic_basis.h"
 #include "chi0.h"
+#include "abf_projection.h"
 #include "epsilon.h"
 #include "geometry.h"
 #include "meanfield_mpi.h"
@@ -1663,6 +1664,7 @@ void G0W0::build_spacetime(
         const auto &wc_qlist = full_q ? pbc.klist_full : pbc.klist_coul;
         const bool restore_wc_symmetry = this->use_symmetry_context && !full_q;
 
+        std::unique_ptr<DistributedAbfProjection> unfold_phase;
         Chi0 unfold_helper(mf, atbasis_wfc, *basis_aux_compressed, pbc, symmetry_context, tfg, kblacs_ctxt,
                            *desc_wfc_in, is_eigvec_k_distributed_, this->use_symmetry_context);
 
@@ -1682,7 +1684,7 @@ void G0W0::build_spacetime(
 
                 profiler.start("unfold_Wc_abfs", "Do shrink transformation");
                 unfold_helper.unfold_abfs_Wc_q(*sinvS, Wc_q, wc_qlist, *basis_aux_unfold,
-                                               *blacs_ctxt_h);
+                                               *blacs_ctxt_h, unfold_phase);
                 profiler.stop("unfold_Wc_abfs");
 
                 profiler.start("construct_Wc_freq_lower_half", "Construct Lower Half of Wc(q,w)");
@@ -1719,7 +1721,7 @@ void G0W0::build_spacetime(
 
             profiler.start("unfold_Wc_abfs", "Do shrink transformation");
             unfold_helper.unfold_abfs_Wc_q(*sinvS, Wc_q, wc_qlist, *basis_aux_unfold,
-                                           *blacs_ctxt_h);
+                                           *blacs_ctxt_h, unfold_phase);
             profiler.stop("unfold_Wc_abfs");
 
             profiler.start("construct_Wc_tau_lower_half", "Construct Lower Half of Wc(q,t)");

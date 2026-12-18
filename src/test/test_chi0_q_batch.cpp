@@ -57,14 +57,14 @@ void check_abf_pack(const BlacsCtxtHandler &grid, int block)
 // incomplete edge blocks and ranks that own no compressed columns.
 void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, int m = 5)
 {
-    DistributedAbfProjection projection(grid, n, m, true);
-    assert(projection.on_device() == device);
     ComplexMatrix u(m, n);
+    DistributedAbfProjection projection(grid, n, m, true, &u);
+    assert(projection.on_device() == device);
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < n; ++j)
             u(i, j) = Z(0.07 * i - 0.09 * j, 0.2 + 0.02 * i * j);
     auto x = [](int i, int j) { return Z(0.31 + 0.02 * i, 0.05 * j - 0.2); };
-    for (bool unfold : {false, true})
+    for (bool unfold : {false, true, false})
     {
         const auto &a = unfold ? projection.small() : projection.large();
         const auto &b = unfold ? projection.large() : projection.small();
