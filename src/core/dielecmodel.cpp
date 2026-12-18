@@ -1,4 +1,5 @@
 #include "dielecmodel.h"
+#include "gamma_wing.h"
 
 #include <algorithm>
 #include <array>
@@ -2319,8 +2320,32 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
         Cs_IJ = comm_map2_first(comm_h.comm, Cs_data.data_libri, s0_s1.first, s0_s1.second);
     }
 
-    // #pragma omp parallel for schedule(dynamic) collapse(2)
-    for (int mu = 0; mu < n_abf; ++mu)
+    bool contracted = false;
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+    // Only this case has real one-sided coefficients, a single k group,
+    // and no constrained-band weights. Keep other inputs on the general path.
+    if (use_kblacs && nk == 1 && n_spin == 1 && meanfield_df.get_n_spinor() == 1 &&
+        !debug && excluded_band_pairs_.empty() && kfrac_band[0].x == 0. &&
+        kfrac_band[0].y == 0. && kfrac_band[0].z == 0. && wing_blacs_h.nprocs == comm_h.nprocs)
+    {
+        auto h = blacs_h.ddla_handle;
+        if (h && ddla::ddlaGetBackend(h) != ddla::DdlaBackend::GPU) h = nullptr;
+        profiler.start("gamma_wing_ao", "Gamma wing AO contraction");
+        contracted = gamma_wing::contract(
+            h, wing_blacs_h, *desc_wfc_kblacs_, meanfield_df.find_wfc(0, 0, 0), desc_nao_nao,
+            atomic_basis_wfc_, atomic_basis_abf_, Cs_IJ_k, meanfield_df.get_eigenvals()[0],
+            meanfield_df.get_weight()[0], velocity_[0][0], omega, local_wing_mu);
+        profiler.stop("gamma_wing_ao");
+        if (contracted)
+        {
+            global::ofs_myid << "Gamma wing DDLA AO channels=" << 3 * omega.size() << "\n";
+            for (int mu = 0; mu < n_abf; ++mu)
+                std::copy_n(local_wing_mu.data() + std::size_t(mu)*omega.size()*3, 3,
+                            local_wing_mu_k_iomega0.data() + std::size_t(mu)*3);
+        }
+    }
+#endif
+    for (int mu = 0; !contracted && mu < n_abf; ++mu)
     {
         for (const int ik : kpoints_local)
         {

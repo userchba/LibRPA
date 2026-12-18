@@ -148,6 +148,24 @@ s-only Coulomb block are outside this contract, including arbitrary complex
 rephasings of s functions that produce such a block. Removing the old
 imaginary-part diagnostic does not extend the supported input representation.
 
+### Full-BZ Gamma wing contraction
+
+For one exact Gamma point with a closed shell (one spin, scalar orbitals
+and occupations 2 followed by 0), the GPU k-BLACS path can sum over
+band pairs before projecting onto the real auxiliary coefficients.
+For each frequency and Cartesian component it forms
+`D = conj(U_occ) F transpose(U_empty)`, where
+`F[m,n] = velocity[n,m] / (gap[m,n]^2 + omega^2)`.
+The one-sided coefficients multiply `D + transpose(D)`. The conjugation
+of the final contracted value is separate. Replacing the transpose with
+an adjoint changes the result for complex wavefunctions.
+
+Check for `Gamma wing DDLA AO channels=` in each rank log. Time the
+contraction with `Gamma wing AO contraction` and the enclosing preparation
+and contraction with `headwing_transform_Cs2mnk_kblacs_para`. The general
+path remains available for constrained bands, partial occupations, other
+grids and insufficient workspace. No new input flag is required.
+
 ## `use_mixed_type_ddla`
 
 - Default: `false`.
