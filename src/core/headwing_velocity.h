@@ -28,6 +28,29 @@ struct LocalizedVelocityResult
     double velocity_upper_diagonal_imaginary_ha_bohr = 0.0;
 };
 
+// Bloch-summed H, S, their k derivatives and the completed position operator at
+// one k point, in the AO basis. S and r follow the completion described below.
+struct LocalizedVelocityModel
+{
+    Matz hamiltonian;
+    Matz overlap;
+    std::array<Matz, 3> hamiltonian_derivative;
+    std::array<Matz, 3> overlap_derivative;
+    std::array<Matz, 3> position;
+};
+
+LocalizedVelocityModel build_localized_velocity_model(
+    const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,
+    const Vector3_Order<double>& kpoint_fractional, const Matrix3& lattice_bohr);
+
+// Band velocity <i|v_a|j> from the band-frame projections of dH_a, dS_a and r_a,
+// before the Hermitian completion (only i <= j is used).
+inline cplxdb localized_velocity_entry(const cplxdb& dh, const cplxdb& ds, const cplxdb& r,
+                                       double energy_i, double energy_j)
+{
+    return dh - energy_i * ds + cplxdb(0.0, energy_i - energy_j) * r;
+}
+
 // Native localized-orbital velocity. H is in Ha, S is dimensionless, r and the row
 // lattice vectors are in Bohr. k is fractional and the Fourier phase is
 // exp(+i 2*pi*k.R); derivatives are with respect to Cartesian k in Bohr^-1.

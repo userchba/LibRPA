@@ -3,14 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <vector>
 
 #include "../io/global_io.h"
+#include "../math/la_connector.h"
+#include "../math/scalapack_connector.h"
 #include "../mpi/collective_stage.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "headwing_velocity.h"
+
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+#include <ddla/ddla_vector.h>
+#endif
 
 namespace
 {
@@ -37,21 +44,26 @@ LocalizedMatrix decode_operator(const LibrpaLocalizedOperator &input, int dimens
     return result;
 }
 
-}  // namespace
+struct NativeInputs
+{
+    HeadwingAoOperators operators;
+    std::vector<LocalizedMatrix> hamiltonians;
+    std::array<double, 2> coulomb_normalization{};
+};
 
-librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
-    const MeanField &mf, const PeriodicBoundaryData &pbc, const MpiCommHandler &comm,
-    const LibrpaNativeVelocityInput *root_input, const SymmetryContext *symmetry)
+// Collective: validates the frame and k weights on every rank, sizes the packed
+// velocity everywhere and decodes the AO operators on the root only.
+void load_native_inputs(const MeanField &mf, const PeriodicBoundaryData &pbc,
+                        const MpiCommHandler &comm, const LibrpaNativeVelocityInput *root_input,
+                        const SymmetryContext *symmetry, NativeInputs &inputs,
+                        std::vector<cplxdb> &velocity)
 {
     const int n = mf.get_n_states(), nk = mf.get_n_kpoints(), ns = mf.get_n_spins();
     const int nao = mf.get_n_aos(), nspinor = mf.get_n_spinor();
     const std::size_t count = static_cast<std::size_t>(ns) * nk * 3 * n * n;
-    NativeVelocityResult result;
-    auto &velocity = result.velocity;
-    HeadwingAoOperators operators;
-    std::vector<LocalizedMatrix> hamiltonians;
-    std::array<double, 2> coulomb_normalization{};
-
+    auto &operators = inputs.operators;
+    auto &hamiltonians = inputs.hamiltonians;
+    auto &coulomb_normalization = inputs.coulomb_normalization;
     collective_all_stage(
         comm, "G0W0 native velocity input",
         [&]
@@ -105,6 +117,23 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
             coulomb_normalization = {root_input->inplane_area_bohr2,
                                      root_input->auxiliary_monopole_norm_squared};
         });
+}
+
+}  // namespace
+
+librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
+    const MeanField &mf, const PeriodicBoundaryData &pbc, const MpiCommHandler &comm,
+    const LibrpaNativeVelocityInput *root_input, const SymmetryContext *symmetry)
+{
+    const int n = mf.get_n_states(), nk = mf.get_n_kpoints(), ns = mf.get_n_spins();
+    const int nao = mf.get_n_aos(), nspinor = mf.get_n_spinor();
+    NativeVelocityResult result;
+    auto &velocity = result.velocity;
+    NativeInputs inputs;
+    load_native_inputs(mf, pbc, comm, root_input, symmetry, inputs, velocity);
+    const auto &operators = inputs.operators;
+    const auto &hamiltonians = inputs.hamiltonians;
+    const auto &coulomb_normalization = inputs.coulomb_normalization;
 
     auto &residuals = result.residuals;
     for (int spin = 0; spin < ns; ++spin)
@@ -195,5 +224,337 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
     // symmetry-reduced case, so split the transfer.
     comm.bcast_large(velocity.data(), velocity.size(), 0);
     result.coulomb_normalization = coulomb_normalization;
+    return result;
+}
+
+librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
+    const MeanField &mf, const PeriodicBoundaryData &pbc, const MpiCommHandler &comm,
+    KPointBlacsParallelContext &kblacs, const ArrayDesc &desc_wfc,
+    const LibrpaNativeVelocityInput *root_input, const NativeVelocityBackend &backend)
+{
+    const double t_start = MPI_Wtime();
+    const int n = mf.get_n_states(), nk = mf.get_n_kpoints(), ns = mf.get_n_spins();
+    NativeVelocityResult result;
+    auto &velocity = result.velocity;
+    NativeInputs inputs;
+    load_native_inputs(mf, pbc, comm, root_input, nullptr, inputs, velocity);
+    auto &grid = kblacs.blacs_h;
+    collective_all_stage(
+        comm, "G0W0 native distributed velocity frame",
+        [&]
+        {
+            if (mf.get_n_spinor() != 1 || !kblacs.is_initialized() || !desc_wfc.is_initialized() ||
+                desc_wfc.m() != n || desc_wfc.n() != n || desc_wfc.ictxt() != grid.ictxt)
+                throw LIBRPA_RUNTIME_ERROR(
+                    "Distributed native velocity requires one spinor channel and square AO x "
+                    "band blocks on the SCF k-point BLACS grids");
+            if (static_cast<long long>(n) * n > std::numeric_limits<int>::max())
+                throw LIBRPA_RUNTIME_ERROR(
+                    "Distributed native velocity sends one AO operator in a single message");
+            if (backend.use_gpu && backend.use_ddla_cpu)
+                throw LIBRPA_INVALID_ARGUMENT("Native velocity backend selects both CPU and GPU");
+#if !defined(LIBRPA_USE_DDLA)
+            if (backend.use_gpu || backend.use_ddla_cpu)
+                throw LIBRPA_RUNTIME_ERROR("Native velocity DDLA backend requires a DDLA build");
+#elif !defined(LIBRPA_USE_CUDA) && !defined(LIBRPA_USE_HIP)
+            if (backend.use_gpu)
+                throw LIBRPA_RUNTIME_ERROR("Native velocity GPU backend requires a GPU build");
+#endif
+        });
+
+    // Every rank of every k group selects the same backend for the projection
+    // descriptor; the eigenvector and AO blocks stay on the host descriptor.
+    ArrayDesc desc(grid);
+    desc.init(n, n, desc_wfc.mb(), desc_wfc.nb(), desc_wfc.irsrc(), desc_wfc.icsrc());
+    ArrayDesc desc_full(grid);
+    desc_full.init(n, n, n, n, 0, 0);
+    const std::size_t local = static_cast<std::size_t>(desc.lld()) * desc.n_loc();
+    const std::size_t local_used = static_cast<std::size_t>(desc.m_loc()) * desc.n_loc();
+#ifdef LIBRPA_USE_DDLA
+    bool created_handle = false;
+    ddla::DdlaHandle_t *handle_slot = nullptr;
+    if (backend.use_gpu || backend.use_ddla_cpu)
+    {
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+        handle_slot = backend.use_gpu ? &grid.ddla_handle : &grid.ddla_cpu_handle;
+#else
+        handle_slot = &grid.ddla_cpu_handle;
+#endif
+        created_handle = *handle_slot == nullptr;
+        grid.init_ddla_handle(backend.use_gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU);
+        desc.set_linear_algorithm("ddla");
+        desc.set_ddla_handle(*handle_slot);
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(*handle_slot));
+    }
+#endif
+    const bool device = backend.use_gpu;
+
+    // Host staging: one AO operator block and the three projections one axis needs.
+    std::vector<cplxdb> x_host(std::max<std::size_t>(1, local));
+    std::array<std::vector<cplxdb>, 3> y_host;
+    for (auto &y : y_host) y.assign(std::max<std::size_t>(1, local), cplxdb{});
+    std::vector<cplxdb> t_host, u_host;
+    if (!device)
+    {
+        t_host.assign(std::max<std::size_t>(1, local), cplxdb{});
+        u_host.assign(std::max<std::size_t>(1, local), cplxdb{});
+    }
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+    std::optional<ddla::vector<cplxdb>> u_dev, x_dev, t_dev, y_dev;
+    if (device)
+    {
+        const auto capacity = std::max<std::size_t>(1, local);
+        u_dev.emplace(desc.ddla_handle(), capacity);
+        x_dev.emplace(desc.ddla_handle(), capacity);
+        t_dev.emplace(desc.ddla_handle(), capacity);
+        y_dev.emplace(desc.ddla_handle(), capacity);
+    }
+#endif
+    cplxdb *u_ptr = u_host.data(), *x_ptr = x_host.data(), *t_ptr = t_host.data();
+    cplxdb *y_ptr = nullptr;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+    if (device)
+    {
+        u_ptr = u_dev->data();
+        x_ptr = x_dev->data();
+        t_ptr = t_dev->data();
+        y_ptr = y_dev->data();
+    }
+#endif
+
+    // Y = U^H X U on the k group; the result lands in the host block `out`.
+    const auto project = [&](std::vector<cplxdb> &out)
+    {
+        if (device) LaConnector::copy_local(x_ptr, x_host.data(), local, desc);
+        LaConnector::pgemm('N', 'N', n, n, n, cplxdb(1.0), x_ptr, 1, 1, desc, u_ptr, 1, 1, desc,
+                           cplxdb(0.0), t_ptr, 1, 1, desc);
+        cplxdb *y = device ? y_ptr : out.data();
+        LaConnector::pgemm('C', 'N', n, n, n, cplxdb(1.0), u_ptr, 1, 1, desc, t_ptr, 1, 1, desc,
+                           cplxdb(0.0), y, 1, 1, desc);
+        if (device)
+        {
+            LaConnector::copy_local(out.data(), y_ptr, local, desc);
+            LaConnector::synchronize(desc);
+        }
+    };
+
+    collective_all_stage(
+        comm, "G0W0 native distributed velocity layout",
+        [&]
+        {
+            const std::size_t local_used =
+                static_cast<std::size_t>(desc.m_loc()) * desc.n_loc();
+            if (kblacs.blacs_rank() == 0 &&
+                (desc_full.myprow() != 0 || desc_full.mypcol() != 0))
+                throw LIBRPA_RUNTIME_ERROR("k-group head is not the BLACS grid origin");
+            for (int ik = 0; ik < nk; ++ik)
+            {
+                if (kblacs.owns_kpoint(ik) && kblacs.blacs_rank() == 0 &&
+                    kblacs.kpoint_blacs_root_global_rank(ik) != comm.myid)
+                    throw LIBRPA_RUNTIME_ERROR("k-group head rank disagrees with its context");
+                if (!kblacs.owns_kpoint(ik) || local_used == 0) continue;
+                for (int spin = 0; spin < ns; ++spin)
+                {
+                    const auto *wfc = mf.find_wfc(spin, 0, ik);
+                    if (wfc == nullptr || static_cast<std::size_t>(wfc->size) != local_used ||
+                        desc_wfc.lld() != desc.lld())
+                        throw LIBRPA_RUNTIME_ERROR(
+                            "Distributed native velocity found an inconsistent SCF eigenvector "
+                            "block");
+                }
+            }
+            if (!comm.is_root()) return;
+            const auto check = [&](const LocalizedMatrix &blocks)
+            {
+                for (const auto &entry : blocks)
+                    if (entry.second.nr() != n || entry.second.nc() != n)
+                        throw LIBRPA_INVALID_ARGUMENT(
+                            "Localized operator basis dimensions differ");
+            };
+            check(inputs.operators.overlap);
+            for (const auto &position : inputs.operators.position) check(position);
+            for (const auto &hamiltonian : inputs.hamiltonians) check(hamiltonian);
+        });
+
+    constexpr int n_ops = 11;  // H, S, then (dH, dS, r) per axis
+    const int world_root = 0;
+    const auto residual_at = [&](int spin, int ik)
+    { return static_cast<std::size_t>(spin * nk + ik) * 4; };
+    std::vector<double> residuals(static_cast<std::size_t>(ns) * nk * 4, 0.0);
+    std::vector<Matz> model;
+    cplxdb dummy{};
+    for (int spin = 0; spin < ns; ++spin)
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            const int head = kblacs.kpoint_blacs_root_global_rank(ik);
+            const bool mine = kblacs.owns_kpoint(ik);
+            const bool is_head = mine && kblacs.blacs_rank() == 0;
+            // The root forms the Bloch sums and hands them to the k group's head.
+            // No world collective here, so k groups run their projections
+            // concurrently; the operator shapes were checked before the loop.
+            model.clear();
+            if (comm.myid == world_root || is_head) model.resize(n_ops);
+            if (comm.myid == world_root)
+            {
+                auto bloch = build_localized_velocity_model(inputs.hamiltonians.at(spin),
+                                                            inputs.operators,
+                                                            pbc.kfrac_list.at(ik), pbc.latvec);
+                double hermiticity = 0.0;
+                for (int i = 0; i < n; ++i)
+                    for (int j = 0; j <= i; ++j)
+                        hermiticity =
+                            std::max(hermiticity, std::abs(bloch.hamiltonian(i, j) -
+                                                           std::conj(bloch.hamiltonian(j, i))));
+                residuals[residual_at(spin, ik) + 2] = hermiticity;
+                model[0] = std::move(bloch.hamiltonian);
+                model[1] = std::move(bloch.overlap);
+                for (int a = 0; a < 3; ++a)
+                {
+                    model[2 + 3 * a] = std::move(bloch.hamiltonian_derivative[a]);
+                    model[3 + 3 * a] = std::move(bloch.overlap_derivative[a]);
+                    model[4 + 3 * a] = std::move(bloch.position[a]);
+                }
+                for (auto &matrix : model) matrix.swap_to_col_major();
+            }
+            else if (is_head)
+                for (auto &matrix : model) matrix = Matz(n, n, MAJOR::COL);
+            if (head != world_root && (comm.myid == world_root || comm.myid == head))
+            {
+                for (int op = 0; op < n_ops; ++op)
+                {
+                    if (comm.myid == world_root)
+                        MPI_Send(model[op].ptr(), n * n, mpi_datatype<cplxdb>::value, head, op,
+                                 comm.comm);
+                    else
+                        MPI_Recv(model[op].ptr(), n * n, mpi_datatype<cplxdb>::value, world_root,
+                                 op, comm.comm, MPI_STATUS_IGNORE);
+                }
+                if (comm.myid == world_root) model.clear();
+            }
+            if (!mine) continue;
+
+            const auto *wfc = mf.find_wfc(spin, 0, ik);
+            if (device)
+            {
+                if (local_used > 0) LaConnector::copy_local(u_ptr, wfc->c, local_used, desc);
+            }
+            else if (local_used > 0)
+                std::copy(wfc->c, wfc->c + local_used, u_host.begin());
+
+            const auto scatter = [&](int op)
+            {
+                const cplxdb *source = is_head ? model[op].ptr() : &dummy;
+                ScalapackConnector::pgemr2d_f(n, n, source, 1, 1, desc_full.desc, x_host.data(),
+                                              1, 1, desc.desc, grid.ictxt);
+                if (is_head) model[op] = Matz{};
+            };
+            std::vector<double> energy(n);
+            for (int band = 0; band < n; ++band)
+                energy[band] = mf.get_eigenvals().at(spin)(ik, band);
+            double *res = residuals.data() + residual_at(spin, ik);
+            const auto for_local = [&](auto &&visit)
+            {
+                for (int jl = 0; jl < desc.n_loc(); ++jl)
+                {
+                    const int j = desc.indx_l2g_c(jl);
+                    for (int il = 0; il < desc.m_loc(); ++il)
+                        visit(desc.indx_l2g_r(il), j,
+                              static_cast<std::size_t>(jl) * desc.lld() + il);
+                }
+            };
+            // Hamiltonian frame and overlap metric.
+            scatter(0);
+            project(y_host[0]);
+            scatter(1);
+            project(y_host[1]);
+            for_local(
+                [&](int i, int j, std::size_t at)
+                {
+                    const double delta = i == j ? 1.0 : 0.0;
+                    res[0] = std::max(res[0], std::abs(y_host[1][at] - delta));
+                    res[1] = std::max(res[1], std::abs(y_host[0][at] - delta * energy[i]));
+                });
+            for (int a = 0; a < 3; ++a)
+            {
+                for (int part = 0; part < 3; ++part)
+                {
+                    scatter(2 + 3 * a + part);
+                    project(y_host[part]);
+                }
+                const std::size_t base =
+                    ((static_cast<std::size_t>(spin) * nk + ik) * 3 + a) * n * n;
+                for_local(
+                    [&](int i, int j, std::size_t at)
+                    {
+                        if (i > j) return;
+                        const cplxdb value = localized_velocity_entry(
+                            y_host[0][at], y_host[1][at], y_host[2][at], energy[i], energy[j]);
+                        if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
+                        {
+                            res[3] = std::numeric_limits<double>::infinity();
+                            return;
+                        }
+                        if (i == j)
+                        {
+                            res[3] = std::max(res[3], std::abs(value.imag()));
+                            velocity[base + static_cast<std::size_t>(i) * n + i] = value.real();
+                            return;
+                        }
+                        velocity[base + static_cast<std::size_t>(i) * n + j] = value;
+                        velocity[base + static_cast<std::size_t>(j) * n + i] = std::conj(value);
+                    });
+            }
+        }
+    model.clear();
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+    u_dev.reset();
+    x_dev.reset();
+    t_dev.reset();
+    y_dev.reset();
+#endif
+#ifdef LIBRPA_USE_DDLA
+    // Release a handle this routine created, so its communicator and device
+    // workspace do not outlive the projection.
+    if (created_handle && handle_slot != nullptr && *handle_slot != nullptr)
+    {
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(*handle_slot));
+        ddla::DDLA_CHECK(ddla::ddlaDestroy(*handle_slot));
+        *handle_slot = nullptr;
+    }
+#endif
+
+    // Each entry has one writer, so the sum is exact.
+    constexpr std::size_t chunk = static_cast<std::size_t>(1) << 27;
+    for (std::size_t offset = 0; offset < velocity.size(); offset += chunk)
+    {
+        const int slice = static_cast<int>(std::min(chunk, velocity.size() - offset));
+        MPI_Allreduce(MPI_IN_PLACE, velocity.data() + offset, slice, mpi_datatype<cplxdb>::value,
+                      MPI_SUM, comm.comm);
+    }
+    MPI_Allreduce(MPI_IN_PLACE, residuals.data(), static_cast<int>(residuals.size()), MPI_DOUBLE,
+                  MPI_MAX, comm.comm);
+    for (int spin = 0; spin < ns; ++spin)
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            const double *res = residuals.data() + residual_at(spin, ik);
+            for (int c = 0; c < 4; ++c) result.residuals[c] = std::max(result.residuals[c], res[c]);
+            if (res[0] > 1e-6 || res[1] > 1e-4 / HA2EV || res[2] > 1e-4 / HA2EV ||
+                !(res[3] <= 1e-8))
+            {
+                std::ostringstream message;
+                message << std::scientific << "spin=" << spin << " k=" << ik
+                        << " metric=" << res[0] << " frame_Ha=" << res[1]
+                        << " hermiticity_Ha=" << res[2] << " diagonal_imag_HaBohr=" << res[3];
+                throw LIBRPA_RUNTIME_ERROR(message.str());
+            }
+        }
+    result.coulomb_normalization = inputs.coulomb_normalization;
+    if (comm.is_root())
+        global::lib_printf("G0W0 native velocity: distributed on %dx%d k-group grids, %s "
+                           "backend, %.2f s\n",
+                           kblacs.blacs_nprows(), kblacs.blacs_npcols(), device ? "DDLA GPU"
+                                                     : backend.use_ddla_cpu ? "DDLA CPU"
+                                                                            : "ScaLAPACK",
+                           MPI_Wtime() - t_start);
     return result;
 }

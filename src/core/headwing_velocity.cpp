@@ -18,14 +18,7 @@ using localized_operator::fourier;
 using localized_operator::maximum_entry;
 using localized_operator::zero_matrix;
 
-struct FourierVelocityModel
-{
-    Matz hamiltonian;
-    Matz overlap;
-    std::array<Matz, 3> hamiltonian_derivative;
-    std::array<Matz, 3> overlap_derivative;
-    std::array<Matz, 3> position;
-};
+using FourierVelocityModel = LocalizedVelocityModel;
 
 FourierVelocityModel fourier_velocity_model(const LocalizedMatrix& hamiltonian,
                                             const HeadwingAoOperators& operators,
@@ -95,8 +88,8 @@ LocalizedVelocityResult project_velocity(const FourierVelocityModel& model,
         for (int i = 0; i < n; ++i)
             for (int j = i; j < n; ++j)
             {
-                const cplxdb value = dh(i, j) - eigenvalues[i] * ds(i, j) +
-                                     cplxdb(0.0, eigenvalues[i] - eigenvalues[j]) * r(i, j);
+                const cplxdb value = localized_velocity_entry(dh(i, j), ds(i, j), r(i, j),
+                                                              eigenvalues[i], eigenvalues[j]);
                 if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
                     throw std::runtime_error("Localized velocity contains non-finite values");
                 if (i == j)
@@ -123,6 +116,13 @@ LocalizedVelocityResult project_velocity(const FourierVelocityModel& model,
 }
 
 }  // namespace
+
+LocalizedVelocityModel build_localized_velocity_model(
+    const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,
+    const Vector3_Order<double>& kpoint_fractional, const Matrix3& lattice_bohr)
+{
+    return fourier_velocity_model(hamiltonian, operators, kpoint_fractional, lattice_bohr);
+}
 
 LocalizedVelocityResult compute_localized_velocity_in_frame(
     const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,

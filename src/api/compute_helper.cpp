@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -21,6 +23,7 @@
 #include "instance_manager.h"
 #include "../io/stl_io_helper.h"
 #include "../utils/error.h"
+#include "../utils/profiler.h"
 
 namespace librpa_int::api
 {
@@ -235,9 +238,20 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *p_opt
         ds->desc_wfc_kb.is_initialized() && ds->desc_wfc_kb_full.is_initialized() &&
         (ds->desc_wfc_kb.mb() < ds->desc_wfc_kb.m() ||
          ds->desc_wfc_kb.nb() < ds->desc_wfc_kb.n());
+    // On the full mesh with one spinor channel the k groups project their own
+    // k-point BLACS blocks, split or not, so nothing is replicated.
+    // LIBRPA_NATIVE_VELOCITY=root keeps the replicated root route for comparison.
+    const char *route = std::getenv("LIBRPA_NATIVE_VELOCITY");
+    const bool distributed =
+        ds->eigvecs_kpara_2d_ready() && ds->scfk_blacs_ctxt.is_initialized() &&
+        ds->desc_wfc_kb.is_initialized() && ds->mf.get_n_spinor() == 1 &&
+        ds->mf.get_n_kpoints() == ds->pbc.get_n_cells_bvk() &&
+        ds->desc_wfc_kb.m() == ds->mf.get_n_states() &&
+        ds->desc_wfc_kb.n() == ds->mf.get_n_states() &&
+        !(route != nullptr && std::strcmp(route, "root") == 0);
     MeanField replicated_source;
     const MeanField *source = &ds->mf;
-    if (blocks_split)
+    if (blocks_split && !distributed)
     {
         replicated_source = ds->mf;
         int failed = 0;
@@ -336,7 +350,21 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *p_opt
                 "no eigenproblem solved\n",
                 ds->mf.get_n_kpoints(), headwing_meanfield.get_n_kpoints());
     }
-    auto result = build_native_velocity(*velocity_mf, *velocity_pbc, comm, root_input, nullptr);
+    NativeVelocityBackend backend;
+#ifdef LIBRPA_USE_DDLA
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+    backend.use_gpu = opts.use_gpu == LIBRPA_SWITCH_ON;
+#endif
+    backend.use_ddla_cpu =
+        !backend.use_gpu && std::strncmp(opts.linear_algorithm, "ddla", sizeof("ddla")) == 0;
+#endif
+    global::profiler.start("native_velocity", "Native velocity matrix");
+    auto result = distributed
+                      ? build_native_velocity_kblacs(ds->mf, ds->pbc, comm, ds->scfk_blacs_ctxt,
+                                                     ds->desc_wfc_kb, root_input, backend)
+                      : build_native_velocity(*velocity_mf, *velocity_pbc, comm, root_input,
+                                              nullptr);
+    global::profiler.stop("native_velocity");
     // The public velocity matrix is indexed on the caller's k list. When the
     // differentiation ran on the expanded mesh, hand the setter only the
     // representative k-points, in the caller's order. Build this small subset

@@ -50,8 +50,12 @@ Matz fourier(const LocalizedMatrix& blocks, const Vector3_Order<double>& k, cons
             weight *= cplxdb(0.0, distance.at(derivative));
         }
         maximum_entry(matrix);
+        // Plain references: OpenMP regions must not name structured bindings.
+        const Matz& block = matrix;
+        const cplxdb factor = weight;
+#pragma omp parallel for schedule(static)
         for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j) result(i, j) += weight * matrix(i, j);
+            for (int j = 0; j < n; ++j) result(i, j) += factor * block(i, j);
     }
     return result;
 }
