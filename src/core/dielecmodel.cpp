@@ -2336,6 +2336,8 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
             atomic_basis_wfc_, atomic_basis_abf_, Cs_IJ_k, meanfield_df.get_eigenvals()[0],
             meanfield_df.get_weight()[0], velocity_[0][0], omega, local_wing_mu);
         profiler.stop("gamma_wing_ao");
+        if (!contracted)
+            global::ofs_myid << "Gamma wing DDLA declined; using the per-auxiliary path\n";
         if (contracted)
         {
             global::ofs_myid << "Gamma wing DDLA AO channels=" << 3 * omega.size() << "\n";

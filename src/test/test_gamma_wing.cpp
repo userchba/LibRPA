@@ -67,6 +67,17 @@ static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle)
     if (!grid.myid) std::cout << "Gamma wing relative error " << std::sqrt(err/norm) << std::endl;
     if (!(std::sqrt(err/norm) < 1.e-12)) throw std::runtime_error("Gamma wing mismatch");
     const auto saved = got;
+    // Smearing round-off on closed-shell states must still dispatch.
+    weight(0,occ-1) = 2.-1.9e-13;
+    weight(0,occ) = 1.e-14;
+    if (!run()) throw std::runtime_error("Near-integer occupancy did not dispatch");
+    MPI_Allreduce(MPI_IN_PLACE, got.data(), int(got.size()), MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,grid.comm());
+    double near = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) near += std::norm(got[i]-ref[i]);
+    if (!(std::sqrt(near/norm) < 1.e-12))
+        throw std::runtime_error("Near-integer occupancy changed the wing");
+    got = saved;
+    weight(0,occ-1) = 2.;
     weight(0,occ) = 0.01;
     if (run() || got != saved) throw std::runtime_error("Fractional occupancy fallback");
     weight(0,occ) = 0.;

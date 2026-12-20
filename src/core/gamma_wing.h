@@ -5,6 +5,7 @@
 #include <ddla/ddla_vector.h>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <complex>
 #include <vector>
 
@@ -29,15 +30,18 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
         MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
         return ok != 0;
     };
+    // Same 1e-8 cut as the general path: SCF smearing can leave degenerate
+    // closed-shell states at 2 - O(1e-13) instead of exactly 2.
+    constexpr double occ_tol = 1.e-8;
     int occ = 0;
-    while (occ < bands && weight(0, occ) == 2.) ++occ;
+    while (occ < bands && std::abs(weight(0, occ) - 2.) <= occ_tol) ++occ;
     bool eligible = h && occ > 0 && occ < bands && !omega.empty() && omega.size() <= INT_MAX/3 &&
                     wf.ictxt() == grid.ictxt && ao.ictxt() == grid.ictxt &&
                     n == ao.m() && n == ao.n() && nr && nc && velocity.size() == 3 &&
                     basis.n_atoms == aux.n_atoms && basis.nb_total == std::size_t(n) &&
                     (wf.m_loc() == 0 || wf.n_loc() == 0 ||
                      (local_u && local_u->c && local_u->size == wf.m_loc()*wf.n_loc()));
-    for (int j = occ; j < bands; ++j) eligible &= weight(0,j) == 0.;
+    for (int j = occ; j < bands; ++j) eligible &= std::abs(weight(0,j)) <= occ_tol;
     // Bound the replicated wave functions and BLAS leading dimensions.
     constexpr std::size_t max_words = (256u << 20)/sizeof(Z);
     eligible &= std::size_t(n)*bands <= max_words && std::size_t(nr)*nc <= INT_MAX;
