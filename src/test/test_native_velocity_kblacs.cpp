@@ -14,6 +14,7 @@
 #include "../core/headwing_velocity.h"
 #include "../core/meanfield_mpi.h"
 #include "../core/native_velocity.h"
+#include "../math/localized_operator.h"
 #include "../math/lapack_connector.h"
 #include "../mpi/base_mpi.h"
 #include "../mpi/kpoint_blacs_parallel_context.h"
@@ -138,6 +139,38 @@ int main(int argc, char **argv)
             {
                 const auto model = build_localized_velocity_model(decode(h[spin]), operators,
                                                                   pbc.kfrac_list[ik], pbc.latvec);
+                // The one-pass model must equal the per-operator Fourier formula bit for bit.
+                {
+                    namespace lo = localized_operator;
+                    const auto &kf = pbc.kfrac_list[ik];
+                    const auto &lat = pbc.latvec;
+                    const auto same = [&](const Matz &a, const Matz &b, const char *what)
+                    {
+                        for (int i = 0; i < n; ++i)
+                            for (int j = 0; j < n; ++j)
+                                if (a(i, j) != b(i, j))
+                                    throw std::runtime_error(std::string("Bloch model differs: ") +
+                                                             what);
+                    };
+                    const auto hk = decode(h[spin]);
+                    same(model.hamiltonian, lo::fourier(hk, kf, n, lat), "H");
+                    same(model.overlap,
+                         lo::complete_hermitian_upper(lo::fourier(operators.overlap, kf, n, lat)),
+                         "S");
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        same(model.hamiltonian_derivative[a], lo::fourier(hk, kf, n, lat, a), "dH");
+                        const Matz ds = lo::complete_hermitian_upper(
+                            lo::fourier(operators.overlap, kf, n, lat, a));
+                        same(model.overlap_derivative[a], ds, "dS");
+                        Matz r = lo::fourier(operators.position[a], kf, n, lat);
+                        const Matz raw = r.copy();
+                        for (int i = 0; i < n; ++i)
+                            for (int j = 0; j <= i; ++j)
+                                r(i, j) = std::conj(raw(j, i) + Z(0.0, 1.0) * ds(j, i));
+                        same(model.position[a], r, "r");
+                    }
+                }
                 ComplexMatrix a(n, n), b(n, n);
                 for (int i = 0; i < n; ++i)
                     for (int j = 0; j < n; ++j)
@@ -175,11 +208,32 @@ int main(int argc, char **argv)
                         replicated.get_eigenvectors()[spin][0][ik];
         redistribute_meanfield_eigvecs_kblacs(split, kblacs, desc_full, desc, "test");
         NativeVelocityBackend backend;
-        backend.use_gpu = mode == "gpu";
+        backend.use_gpu = mode == "gpu" || mode == "gpu-shared";
         backend.use_ddla_cpu = mode == "ddla-cpu";
+        // gpu-shared offers a world grid with its own GPU handle: borrowed when it
+        // matches the single k group's grid, ignored when there are two groups.
+        BlacsCtxtHandler shared(MPI_COMM_WORLD);
+#ifdef LIBRPA_USE_DDLA
+        if (mode == "gpu-shared")
+        {
+            shared.init();
+            if (groups == 1)
+                shared.set_grid(kblacs.blacs_nprows(), kblacs.blacs_npcols());
+            else
+                shared.set_square_grid();
+            shared.init_ddla_handle(ddla::DdlaBackend::GPU);
+            backend.shared_grid = &shared;
+        }
+#endif
         const auto result =
             build_native_velocity_kblacs(split, pbc, comm, kblacs, desc, root_input, backend);
 
+#ifdef LIBRPA_USE_DDLA
+        if (kblacs.blacs_h.ddla_handle != nullptr || kblacs.blacs_h.ddla_cpu_handle != nullptr)
+            throw std::runtime_error("distributed native velocity kept a handle it created");
+        if (mode == "gpu-shared" && shared.ddla_handle == nullptr)
+            throw std::runtime_error("distributed native velocity released a borrowed handle");
+#endif
         double error = 0.0;
         if (result.velocity.size() != reference.velocity.size())
             throw std::runtime_error("velocity size differs");

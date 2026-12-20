@@ -33,6 +33,9 @@ struct NativeVelocityBackend
     bool use_gpu = false;
     //! DDLA on the k-group's CPU handle when the GPU is not used; ScaLAPACK otherwise.
     bool use_ddla_cpu = false;
+    //! A grid whose GPU handle is borrowed when it spans the same ranks with the same
+    //! shape and layout as the k-group grid, so no communicator is created.
+    const BlacsCtxtHandler *shared_grid = nullptr;
 };
 
 /*!

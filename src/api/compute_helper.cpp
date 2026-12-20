@@ -359,6 +359,15 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *p_opt
         !backend.use_gpu && std::strncmp(opts.linear_algorithm, "ddla", sizeof("ddla")) == 0;
 #endif
     global::profiler.start("native_velocity", "Native velocity matrix");
+    if (distributed && prepare_optical)
+    {
+        // The optical preparation below initializes the global DDLA handles anyway;
+        // doing it first lets the k-group projection borrow an identical GPU grid.
+        global::profiler.start("native_velocity_global_ddla", "Global DDLA handles");
+        initialize_ds_global_ddla(*ds, opts);
+        global::profiler.stop("native_velocity_global_ddla");
+        backend.shared_grid = &ds->blacs_h;
+    }
     auto result = distributed
                       ? build_native_velocity_kblacs(ds->mf, ds->pbc, comm, ds->scfk_blacs_ctxt,
                                                      ds->desc_wfc_kb, root_input, backend)

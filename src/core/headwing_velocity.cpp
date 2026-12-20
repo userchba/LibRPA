@@ -13,12 +13,117 @@ namespace librpa_int
 {
 namespace
 {
-using localized_operator::complete_hermitian_upper;
-using localized_operator::fourier;
 using localized_operator::maximum_entry;
 using localized_operator::zero_matrix;
 
 using FourierVelocityModel = LocalizedVelocityModel;
+
+constexpr int tile = 64;
+
+// One pass per output row over the blocks: the Bloch sum and, when requested, its
+// three Cartesian k derivatives. Each element adds the blocks in map order with
+// the weights fourier() uses, so the sums are the same.
+void bloch_sum(const LocalizedMatrix& blocks, const Vector3_Order<double>& k, const int n,
+               const Matrix3& lattice, Matz& value, std::array<Matz, 3>* derivatives)
+{
+    struct Term
+    {
+        const cplxdb* data;
+        std::size_t row_stride, column_stride;
+        cplxdb weight;
+        std::array<cplxdb, 3> derivative_weight;
+    };
+    std::vector<Term> terms;
+    for (const auto& [r, matrix] : blocks)
+    {
+        if (matrix.nr() != n || matrix.nc() != n)
+            throw std::invalid_argument("Localized operator basis dimensions differ");
+        Term term;
+        term.data = matrix.ptr();
+        term.row_stride = matrix.is_row_major() ? n : 1;
+        term.column_stride = matrix.is_row_major() ? 1 : n;
+        term.weight = localized_operator::phase(k, r);
+        const std::array<double, 3> distance{
+            r.x * lattice.e11 + r.y * lattice.e21 + r.z * lattice.e31,
+            r.x * lattice.e12 + r.y * lattice.e22 + r.z * lattice.e32,
+            r.x * lattice.e13 + r.y * lattice.e23 + r.z * lattice.e33};
+        for (int a = 0; a < 3; ++a)
+        {
+            term.derivative_weight[a] = term.weight;
+            term.derivative_weight[a] *= cplxdb(0.0, distance[a]);
+        }
+        terms.push_back(term);
+    }
+    value = zero_matrix(n);
+    std::array<cplxdb*, 3> d{};
+    if (derivatives)
+        for (int a = 0; a < 3; ++a)
+        {
+            (*derivatives)[a] = zero_matrix(n);
+            d[a] = (*derivatives)[a].ptr();
+        }
+    cplxdb* v = value.ptr();
+    int non_finite = 0;
+#pragma omp parallel for schedule(static) reduction(max : non_finite)
+    for (int i = 0; i < n; ++i)
+    {
+        const std::size_t row = static_cast<std::size_t>(i) * n;
+        for (const auto& term : terms)
+        {
+            const cplxdb* source = term.data + i * term.row_stride;
+            for (int j = 0; j < n; ++j)
+            {
+                const cplxdb m = source[j * term.column_stride];
+                if (!std::isfinite(m.real()) || !std::isfinite(m.imag())) non_finite = 1;
+                v[row + j] += term.weight * m;
+            }
+            if (derivatives)
+                for (int a = 0; a < 3; ++a)
+                    for (int j = 0; j < n; ++j)
+                        d[a][row + j] += term.derivative_weight[a] * source[j * term.column_stride];
+        }
+    }
+    if (non_finite) throw std::runtime_error("Localized operator contains non-finite matrix data");
+}
+
+// complete_hermitian_upper on a row-major matrix, in place, by cache tiles.
+void complete_upper_in_place(Matz& m)
+{
+    const int n = m.nr();
+    cplxdb* p = m.ptr();
+#pragma omp parallel for schedule(dynamic)
+    for (int jb = 0; jb < n; jb += tile)
+        for (int ib = 0; ib <= jb; ib += tile)
+            for (int i = ib; i < std::min(ib + tile, n); ++i)
+                for (int j = std::max(jb, i); j < std::min(jb + tile, n); ++j)
+                {
+                    const std::size_t upper = static_cast<std::size_t>(i) * n + j;
+                    if (i == j)
+                        p[upper] = p[upper].real();
+                    else
+                        p[static_cast<std::size_t>(j) * n + i] = std::conj(p[upper]);
+                }
+}
+
+// r(i, j) = conj(raw_r(j, i) + i dS(j, i)) for i >= j, with the completed dS; the
+// strict upper triangle of r keeps its raw value. Row-major, in place.
+void complete_position_in_place(Matz& r, const Matz& overlap_derivative)
+{
+    const int n = r.nr();
+    cplxdb* p = r.ptr();
+    const cplxdb* ds = overlap_derivative.ptr();
+#pragma omp parallel for schedule(dynamic)
+    for (int jb = 0; jb < n; jb += tile)
+        for (int ib = 0; ib <= jb; ib += tile)
+            for (int i = ib; i < std::min(ib + tile, n); ++i)
+                for (int j = std::max(jb, i); j < std::min(jb + tile, n); ++j)
+                {
+                    // (i, j) is on or above the diagonal; it feeds the transposed entry.
+                    const std::size_t upper = static_cast<std::size_t>(i) * n + j;
+                    p[static_cast<std::size_t>(j) * n + i] =
+                        std::conj(p[upper] + cplxdb(0.0, 1.0) * ds[upper]);
+                }
+}
 
 FourierVelocityModel fourier_velocity_model(const LocalizedMatrix& hamiltonian,
                                             const HeadwingAoOperators& operators,
@@ -34,20 +139,14 @@ FourierVelocityModel fourier_velocity_model(const LocalizedMatrix& hamiltonian,
         if (!std::isfinite(value))
             throw std::invalid_argument("Localized velocity requires finite k and lattice vectors");
     FourierVelocityModel result;
-    result.hamiltonian = fourier(hamiltonian, k, n, lattice);
-    result.overlap = complete_hermitian_upper(fourier(operators.overlap, k, n, lattice));
+    bloch_sum(hamiltonian, k, n, lattice, result.hamiltonian, &result.hamiltonian_derivative);
+    bloch_sum(operators.overlap, k, n, lattice, result.overlap, &result.overlap_derivative);
+    complete_upper_in_place(result.overlap);
     for (int a = 0; a < 3; ++a)
     {
-        result.hamiltonian_derivative[a] = fourier(hamiltonian, k, n, lattice, a);
-        result.overlap_derivative[a] =
-            complete_hermitian_upper(fourier(operators.overlap, k, n, lattice, a));
-        Matz r = fourier(operators.position[a], k, n, lattice);
-        const Matz raw_r = r.copy();
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j <= i; ++j)
-                r(i, j) =
-                    std::conj(raw_r(j, i) + cplxdb(0.0, 1.0) * result.overlap_derivative[a](j, i));
-        result.position[a] = std::move(r);
+        complete_upper_in_place(result.overlap_derivative[a]);
+        bloch_sum(operators.position[a], k, n, lattice, result.position[a], nullptr);
+        complete_position_in_place(result.position[a], result.overlap_derivative[a]);
     }
     return result;
 }

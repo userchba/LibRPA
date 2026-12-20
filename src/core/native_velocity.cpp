@@ -13,6 +13,7 @@
 #include "../mpi/collective_stage.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
+#include "../utils/profiler.h"
 #include "headwing_velocity.h"
 
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
@@ -34,14 +35,58 @@ LocalizedMatrix decode_operator(const LibrpaLocalizedOperator &input, int dimens
         if (!source.values_ri || (source.row_major != 0 && source.row_major != 1))
             throw LIBRPA_INVALID_ARGUMENT("Native operator storage is invalid");
         Matz matrix(dimension, dimension, source.row_major ? MAJOR::ROW : MAJOR::COL);
-        for (std::size_t i = 0; i < matrix.size(); ++i)
-            matrix.ptr()[i] = {source.values_ri[2 * i], source.values_ri[2 * i + 1]};
+        cplxdb *target = matrix.ptr();
+        const double *values = source.values_ri;
+        const std::size_t size = matrix.size();
+#pragma omp parallel for schedule(static)
+        for (std::size_t i = 0; i < size; ++i) target[i] = {values[2 * i], values[2 * i + 1]};
         const Vector3_Order<int> translation{source.translation[0], source.translation[1],
                                              source.translation[2]};
         if (!result.emplace(translation, std::move(matrix)).second)
             throw LIBRPA_INVALID_ARGUMENT("Native operator repeats a lattice translation");
     }
     return result;
+}
+
+// Largest |A(i, j) - conj(A(j, i))| of a square matrix.
+double hermiticity_residual(const Matz &a)
+{
+    const int n = a.nr();
+    double residual = 0.0;
+#pragma omp parallel for schedule(dynamic) reduction(max : residual)
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j <= i; ++j)
+            residual = std::max(residual, std::abs(a(i, j) - std::conj(a(j, i))));
+    return residual;
+}
+
+// Column-major copy of a row-major square matrix, by cache tiles.
+Matz column_major_copy(const Matz &a)
+{
+    constexpr int tile = 64;
+    const int n = a.nr();
+    Matz out(n, n, MAJOR::COL);
+    const cplxdb *source = a.ptr();
+    cplxdb *target = out.ptr();
+#pragma omp parallel for schedule(static)
+    for (int jb = 0; jb < n; jb += tile)
+        for (int ib = 0; ib < n; ib += tile)
+            for (int i = ib; i < std::min(ib + tile, n); ++i)
+                for (int j = jb; j < std::min(jb + tile, n); ++j)
+                    target[static_cast<std::size_t>(j) * n + i] =
+                        source[static_cast<std::size_t>(i) * n + j];
+    return out;
+}
+
+// Whether two grids place every rank of one communicator group identically.
+bool same_grid(const BlacsCtxtHandler &a, const BlacsCtxtHandler &b)
+{
+    if (a.nprows != b.nprows || a.npcols != b.npcols || a.layout != b.layout ||
+        a.myprow != b.myprow || a.mypcol != b.mypcol)
+        return false;
+    int relation = MPI_UNEQUAL;
+    MPI_Comm_compare(a.comm(), b.comm(), &relation);
+    return relation == MPI_IDENT || relation == MPI_CONGRUENT;
 }
 
 struct NativeInputs
@@ -236,8 +281,11 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     const int n = mf.get_n_states(), nk = mf.get_n_kpoints(), ns = mf.get_n_spins();
     NativeVelocityResult result;
     auto &velocity = result.velocity;
+    using global::profiler;
     NativeInputs inputs;
+    profiler.start("native_velocity_input", "Decode operators");
     load_native_inputs(mf, pbc, comm, root_input, nullptr, inputs, velocity);
+    profiler.stop("native_velocity_input");
     auto &grid = kblacs.blacs_h;
     collective_all_stage(
         comm, "G0W0 native distributed velocity frame",
@@ -270,21 +318,38 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     desc_full.init(n, n, n, n, 0, 0);
     const std::size_t local = static_cast<std::size_t>(desc.lld()) * desc.n_loc();
     const std::size_t local_used = static_cast<std::size_t>(desc.m_loc()) * desc.n_loc();
+    profiler.start("native_velocity_setup", "Backend handle and buffers");
+    // Every rank must agree before borrowing, since the handle is collective.
+    int borrow = 0;
+#ifdef LIBRPA_USE_DDLA
+    if (backend.use_gpu && backend.shared_grid != nullptr)
+        borrow = backend.shared_grid->ddla_handle != nullptr &&
+                 same_grid(grid, *backend.shared_grid);
+#endif
+    MPI_Allreduce(MPI_IN_PLACE, &borrow, 1, MPI_INT, MPI_MIN, comm.comm);
 #ifdef LIBRPA_USE_DDLA
     bool created_handle = false;
     ddla::DdlaHandle_t *handle_slot = nullptr;
     if (backend.use_gpu || backend.use_ddla_cpu)
     {
+        ddla::DdlaHandle_t handle = nullptr;
+        if (borrow)
+            handle = backend.shared_grid->ddla_handle;
+        else
+        {
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-        handle_slot = backend.use_gpu ? &grid.ddla_handle : &grid.ddla_cpu_handle;
+            handle_slot = backend.use_gpu ? &grid.ddla_handle : &grid.ddla_cpu_handle;
 #else
-        handle_slot = &grid.ddla_cpu_handle;
+            handle_slot = &grid.ddla_cpu_handle;
 #endif
-        created_handle = *handle_slot == nullptr;
-        grid.init_ddla_handle(backend.use_gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU);
+            created_handle = *handle_slot == nullptr;
+            grid.init_ddla_handle(backend.use_gpu ? ddla::DdlaBackend::GPU
+                                                  : ddla::DdlaBackend::CPU);
+            handle = *handle_slot;
+        }
         desc.set_linear_algorithm("ddla");
-        desc.set_ddla_handle(*handle_slot);
-        ddla::DDLA_CHECK(ddla::ddlaSetDevice(*handle_slot));
+        desc.set_ddla_handle(handle);
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(handle));
     }
 #endif
     const bool device = backend.use_gpu;
@@ -310,6 +375,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
         y_dev.emplace(desc.ddla_handle(), capacity);
     }
 #endif
+    profiler.stop("native_velocity_setup");
     cplxdb *u_ptr = u_host.data(), *x_ptr = x_host.data(), *t_ptr = t_host.data();
     cplxdb *y_ptr = nullptr;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
@@ -325,6 +391,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     // Y = U^H X U on the k group; the result lands in the host block `out`.
     const auto project = [&](std::vector<cplxdb> &out)
     {
+        profiler.start("native_velocity_gemm", "Band projections U^H X U");
         if (device) LaConnector::copy_local(x_ptr, x_host.data(), local, desc);
         LaConnector::pgemm('N', 'N', n, n, n, cplxdb(1.0), x_ptr, 1, 1, desc, u_ptr, 1, 1, desc,
                            cplxdb(0.0), t_ptr, 1, 1, desc);
@@ -336,6 +403,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
             LaConnector::copy_local(out.data(), y_ptr, local, desc);
             LaConnector::synchronize(desc);
         }
+        profiler.stop("native_velocity_gemm");
     };
 
     collective_all_stage(
@@ -396,16 +464,11 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
             if (comm.myid == world_root || is_head) model.resize(n_ops);
             if (comm.myid == world_root)
             {
+                profiler.start("native_velocity_bloch", "Bloch sums on the root");
                 auto bloch = build_localized_velocity_model(inputs.hamiltonians.at(spin),
                                                             inputs.operators,
                                                             pbc.kfrac_list.at(ik), pbc.latvec);
-                double hermiticity = 0.0;
-                for (int i = 0; i < n; ++i)
-                    for (int j = 0; j <= i; ++j)
-                        hermiticity =
-                            std::max(hermiticity, std::abs(bloch.hamiltonian(i, j) -
-                                                           std::conj(bloch.hamiltonian(j, i))));
-                residuals[residual_at(spin, ik) + 2] = hermiticity;
+                residuals[residual_at(spin, ik) + 2] = hermiticity_residual(bloch.hamiltonian);
                 model[0] = std::move(bloch.hamiltonian);
                 model[1] = std::move(bloch.overlap);
                 for (int a = 0; a < 3; ++a)
@@ -414,12 +477,15 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                     model[3 + 3 * a] = std::move(bloch.overlap_derivative[a]);
                     model[4 + 3 * a] = std::move(bloch.position[a]);
                 }
-                for (auto &matrix : model) matrix.swap_to_col_major();
+                for (auto &matrix : model)
+                    if (matrix.is_row_major()) matrix = column_major_copy(matrix);
+                profiler.stop("native_velocity_bloch");
             }
             else if (is_head)
                 for (auto &matrix : model) matrix = Matz(n, n, MAJOR::COL);
             if (head != world_root && (comm.myid == world_root || comm.myid == head))
             {
+                profiler.start("native_velocity_send", "Operators to the k-group head");
                 for (int op = 0; op < n_ops; ++op)
                 {
                     if (comm.myid == world_root)
@@ -430,6 +496,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                                  op, comm.comm, MPI_STATUS_IGNORE);
                 }
                 if (comm.myid == world_root) model.clear();
+                profiler.stop("native_velocity_send");
             }
             if (!mine) continue;
 
@@ -443,10 +510,12 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
 
             const auto scatter = [&](int op)
             {
+                profiler.start("native_velocity_scatter", "Operators onto the k-group grid");
                 const cplxdb *source = is_head ? model[op].ptr() : &dummy;
                 ScalapackConnector::pgemr2d_f(n, n, source, 1, 1, desc_full.desc, x_host.data(),
                                               1, 1, desc.desc, grid.ictxt);
                 if (is_head) model[op] = Matz{};
+                profiler.stop("native_velocity_scatter");
             };
             std::vector<double> energy(n);
             for (int band = 0; band < n; ++band)
@@ -467,6 +536,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
             project(y_host[0]);
             scatter(1);
             project(y_host[1]);
+            profiler.start("native_velocity_assemble", "Residuals and packed entries");
             for_local(
                 [&](int i, int j, std::size_t at)
                 {
@@ -474,6 +544,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                     res[0] = std::max(res[0], std::abs(y_host[1][at] - delta));
                     res[1] = std::max(res[1], std::abs(y_host[0][at] - delta * energy[i]));
                 });
+            profiler.stop("native_velocity_assemble");
             for (int a = 0; a < 3; ++a)
             {
                 for (int part = 0; part < 3; ++part)
@@ -483,6 +554,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                 }
                 const std::size_t base =
                     ((static_cast<std::size_t>(spin) * nk + ik) * 3 + a) * n * n;
+                profiler.start("native_velocity_assemble", "Residuals and packed entries");
                 for_local(
                     [&](int i, int j, std::size_t at)
                     {
@@ -503,6 +575,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                         velocity[base + static_cast<std::size_t>(i) * n + j] = value;
                         velocity[base + static_cast<std::size_t>(j) * n + i] = std::conj(value);
                     });
+                profiler.stop("native_velocity_assemble");
             }
         }
     model.clear();
@@ -512,6 +585,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     t_dev.reset();
     y_dev.reset();
 #endif
+    profiler.start("native_velocity_release", "Free backend handle and buffers");
 #ifdef LIBRPA_USE_DDLA
     // Release a handle this routine created, so its communicator and device
     // workspace do not outlive the projection.
@@ -522,7 +596,9 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
         *handle_slot = nullptr;
     }
 #endif
+    profiler.stop("native_velocity_release");
 
+    profiler.start("native_velocity_reduce", "Sum the packed velocity");
     // Each entry has one writer, so the sum is exact.
     constexpr std::size_t chunk = static_cast<std::size_t>(1) << 27;
     for (std::size_t offset = 0; offset < velocity.size(); offset += chunk)
@@ -533,6 +609,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     }
     MPI_Allreduce(MPI_IN_PLACE, residuals.data(), static_cast<int>(residuals.size()), MPI_DOUBLE,
                   MPI_MAX, comm.comm);
+    profiler.stop("native_velocity_reduce");
     for (int spin = 0; spin < ns; ++spin)
         for (int ik = 0; ik < nk; ++ik)
         {
@@ -551,10 +628,10 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     result.coulomb_normalization = inputs.coulomb_normalization;
     if (comm.is_root())
         global::lib_printf("G0W0 native velocity: distributed on %dx%d k-group grids, %s "
-                           "backend, %.2f s\n",
+                           "backend%s, %.2f s\n",
                            kblacs.blacs_nprows(), kblacs.blacs_npcols(), device ? "DDLA GPU"
                                                      : backend.use_ddla_cpu ? "DDLA CPU"
                                                                             : "ScaLAPACK",
-                           MPI_Wtime() - t_start);
+                           borrow ? " (shared handle)" : "", MPI_Wtime() - t_start);
     return result;
 }
