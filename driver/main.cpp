@@ -7,7 +7,11 @@
 
 #include <mpi.h>
 #include <omp.h>
+#include <cstdlib>
 #include <exception>
+#ifdef LIBRPA_USE_HIP
+#include <unistd.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -46,6 +50,28 @@ static const char *mpi_thread_level_name(const int level)
     }
 }
 
+#ifdef LIBRPA_USE_HIP
+// Marks a process the driver restarted with HSA_FORCE_FINE_GRAIN_PCIE=1.
+static constexpr const char *hsa_default_marker = "LIBRPA_HSA_FINE_GRAIN_PCIE_DEFAULT";
+
+// RCCL, which LibGDLA and LibDDLA use for device panels, moves data over PCIe
+// much faster from fine-grained host memory: 144-atom hBN G0W0 on 32 DCUs took
+// 453 s instead of 500 s. The HSA runtime reads the variable while the shared
+// libraries load, before main(), so setting it here is too late: without a
+// value in the environment, the driver restarts itself once with it set, before
+// MPI starts. A value the user set, including 0, is kept.
+static void default_hsa_fine_grain_pcie(char **argv)
+{
+    if (std::getenv(hsa_default_marker) || std::getenv("HSA_FORCE_FINE_GRAIN_PCIE")) return;
+    setenv("HSA_FORCE_FINE_GRAIN_PCIE", "1", 1);
+    setenv(hsa_default_marker, "1", 1);
+    execv("/proc/self/exe", argv);
+    // The restart failed: carry on with the runtime as it started.
+    unsetenv("HSA_FORCE_FINE_GRAIN_PCIE");
+    unsetenv(hsa_default_marker);
+}
+#endif
+
 static void initialize_mpi_env(int argc, char **argv)
 {
     // MPI Initialization
@@ -74,6 +100,11 @@ static void initialize_librpa(bool &initialized)
     lib_printf_root(level, "Maximal number of threads: %3d\n", omp_get_max_threads());
     lib_printf_root(level, "MPI thread support level : %s\n",
                     mpi_thread_level_name(LIBRPA_MPI_THREAD_LEVEL));
+#ifdef LIBRPA_USE_HIP
+    const char *fine_grain = std::getenv("HSA_FORCE_FINE_GRAIN_PCIE");
+    lib_printf_root(level, "HSA_FORCE_FINE_GRAIN_PCIE: %s%s\n", fine_grain ? fine_grain : "(unset)",
+                    std::getenv(hsa_default_marker) ? " (driver default)" : "");
+#endif
     mpi_comm_global_h.barrier();
     lib_printf_root(level, "MPI tasks information:\n");
     mpi_comm_global_h.barrier();
@@ -185,6 +216,9 @@ static void finalize_librpa(bool success)
 int main(int argc, char **argv)
 {
     bool librpa_initialized = false;
+#ifdef LIBRPA_USE_HIP
+    default_hsa_fine_grain_pcie(argv);
+#endif
     try
     {
         // Initialize MPI environment
