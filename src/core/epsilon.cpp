@@ -1,4 +1,5 @@
 #include "epsilon.h"
+#include "gamma_transform.h"
 #include "direct_2d_bridge.h"
 #include <math.h>
 #include <omp.h>
@@ -2939,6 +2940,9 @@ WcFreqQResult compute_Wc_freq_q_impl(
                                      [](const auto &q) { return is_gamma_point(q); });
     const bool gamma_only = qpts.size() == 1 && gamma_q != qpts.end() &&
         chi0.pbc.get_n_cells_bvk() == 1 && kfrac_list.size() == 1 && is_gamma_point(kfrac_list.front());
+    const bool project_real = GammaTransform::active() != nullptr;
+    if (project_real && (!gamma_only || restore_chi0 || debug || chi0.mf.get_n_spinor() != 1))
+        throw std::runtime_error("Distributed real Wc requires direct scalar Gamma without debug export");
     bool use_real_gamma = false;
     bool shared_coulomb = &coulmat_eps == &coulmat_wc;
 #ifdef LIBRPA_USE_LIBRI
@@ -3754,8 +3758,37 @@ WcFreqQResult compute_Wc_freq_q_impl(
             {
                 const auto src_desc = direct_2d::get_blacs_chi0_desc(&chi0);
                 auto direct_block = direct_2d::take_blacs_chi0(&chi0, freq, q);
-                ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_block.ptr(), 1, 1,
-                    src_desc.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                const auto redistribute = [&](auto &src, auto &dst) {
+                    ScalapackConnector::pgemr2d_f(n_abf, n_abf, src.ptr(), 1, 1,
+                        src_desc.desc, dst.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                };
+                if (auto *real = std::get_if<Matd>(&direct_block))
+                {
+                    // Move only real data between grids, then widen locally for head/wing.
+                    if (!use_real_gamma && real_chi.size() == 0)
+                        real_chi = init_local_mat<double>(work_desc, MAJOR::COL);
+                    redistribute(*real, real_chi);
+                    if (!use_real_gamma)
+                    {
+                        const auto n = real_chi.size();
+                        const double *src = real_chi.ptr();
+                        auto *dst = chi0_block.ptr();
+#pragma omp parallel for schedule(static) if(n >= 65536)
+                        for (std::size_t i = 0; i < n; ++i)
+                            dst[i] = {src[i], 0.0};
+                    }
+                }
+                else
+                {
+                    auto &block = std::get<Matz>(direct_block);
+                    if (use_real_gamma)
+                    {
+                        auto real_part = block.get_real();
+                        redistribute(real_part, real_chi);
+                    }
+                    else
+                        redistribute(block, chi0_block);
+                }
             }
             else if (distributed_symmetry_chi0)
             {
@@ -4269,6 +4302,30 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 auto &output = Wc_freq_q.real_q[freq][q];
                 output = init_local_mat<double>(ad, MAJOR::COL);
                 save_tile(real_chi, real_chi_ptr, output);
+            }
+            else if (project_real)
+            {
+                // Only after the full complex head/wing solve. U is exactly real,
+                // CT weights are real and the final extractor consumes Re(U^H W U).
+                // Reuse one temporary on the work grid, then communicate FP64.
+#if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
+                if (use_gpu_replace_scalapack)
+                {
+                    LaConnector::copy_local(chi0_block.ptr(), chi0_block_ptr, chi0_block.size(), work_desc);
+                    ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
+                }
+#endif
+                if (real_chi.size() == 0)
+                    real_chi = init_local_mat<double>(work_desc, MAJOR::COL);
+                auto *dst = real_chi.ptr();
+                const auto *src = chi0_block.ptr();
+                const auto size = chi0_block.size();
+#pragma omp parallel for schedule(static) if(size >= 65536)
+                for (std::size_t i = 0; i < size; ++i) dst[i] = src[i].real();
+                auto &output = Wc_freq_q.real_q[freq][q];
+                output = init_local_mat<double>(ad, MAJOR::COL);
+                ScalapackConnector::pgemr2d_f(n_abf, n_abf, dst, 1, 1, work_desc.desc,
+                                             output.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
             }
             else
             {

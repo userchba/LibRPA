@@ -1,4 +1,5 @@
 #include "native_velocity.h"
+#include "gamma_optics.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,20 @@
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
 #include <ddla/ddla_vector.h>
 #endif
+
+namespace librpa_int
+{
+namespace { thread_local GammaOptics *current_optics = nullptr; }
+
+GammaOptics *GammaOptics::active() { return current_optics; }
+
+GammaOptics::Scope::Scope(GammaOptics &data)
+{
+    if (current_optics) throw std::logic_error("Nested Gamma optical preparation");
+    current_optics = &data;
+}
+GammaOptics::Scope::~Scope() { current_optics = nullptr; }
+}
 
 namespace
 {
@@ -147,6 +162,16 @@ void load_native_inputs(const MeanField &mf, const PeriodicBoundaryData &pbc,
             }
             // The broadcast is chunked, so the packed buffer is not limited to
             // the MPI int count.
+            if (auto *opt = GammaOptics::active())
+            {
+                if (ns != 1 || nk != 1 || nspinor != 1 || opt->layout.m() != n ||
+                    opt->layout.n() != n || (comm.is_root() && !root_input))
+                    throw LIBRPA_INVALID_ARGUMENT("Unexpected distributed Gamma optical frame");
+                if (comm.is_root())
+                    coulomb_normalization = {root_input->inplane_area_bohr2,
+                                              root_input->auxiliary_monopole_norm_squared};
+                return;
+            }
             velocity.resize(count);
             if (!comm.is_root()) return;
             if (!root_input || root_input->n_spins != ns || !root_input->hamiltonian ||
@@ -445,6 +470,16 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
         });
 
     constexpr int n_ops = 11;  // H, S, then (dH, dS, r) per axis
+    auto *opt = GammaOptics::active();
+    if (opt)
+        collective_all_stage(comm, "Gamma optical projection layout", [&] {
+            if (&desc_wfc != &opt->layout || !kblacs.owns_kpoint(0) ||
+                local != opt->size() || grid.nprocs != comm.nprocs)
+                throw LIBRPA_RUNTIME_ERROR("Gamma projection grid mismatch");
+            for (auto &tile : opt->model)
+                if (tile.size() != local) throw LIBRPA_RUNTIME_ERROR("Gamma AO block mismatch");
+            for (auto &tile : opt->upper) tile.resize(local);
+        });
     const int world_root = 0;
     const auto residual_at = [&](int spin, int ik)
     { return static_cast<std::size_t>(spin * nk + ik) * 4; };
@@ -461,8 +496,10 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
             // No world collective here, so k groups run their projections
             // concurrently; the operator shapes were checked before the loop.
             model.clear();
-            if (comm.myid == world_root || is_head) model.resize(n_ops);
-            if (comm.myid == world_root)
+            if (!opt && (comm.myid == world_root || is_head)) model.resize(n_ops);
+            if (opt)
+                residuals[2] = opt->hermiticity;
+            else if (comm.myid == world_root)
             {
                 profiler.start("native_velocity_bloch", "Bloch sums on the root");
                 auto bloch = build_localized_velocity_model(inputs.hamiltonians.at(spin),
@@ -483,7 +520,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
             }
             else if (is_head)
                 for (auto &matrix : model) matrix = Matz(n, n, MAJOR::COL);
-            if (head != world_root && (comm.myid == world_root || comm.myid == head))
+            if (!opt && head != world_root && (comm.myid == world_root || comm.myid == head))
             {
                 profiler.start("native_velocity_send", "Operators to the k-group head");
                 for (int op = 0; op < n_ops; ++op)
@@ -510,6 +547,12 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
 
             const auto scatter = [&](int op)
             {
+                if (opt)
+                {
+                    x_host.swap(opt->model[op]);
+                    std::vector<cplxdb>().swap(opt->model[op]);
+                    return;
+                }
                 profiler.start("native_velocity_scatter", "Operators onto the k-group grid");
                 const cplxdb *source = is_head ? model[op].ptr() : &dummy;
                 ScalapackConnector::pgemr2d_f(n, n, source, 1, 1, desc_full.desc, x_host.data(),
@@ -569,7 +612,13 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
                         if (i == j)
                         {
                             res[3] = std::max(res[3], std::abs(value.imag()));
-                            velocity[base + static_cast<std::size_t>(i) * n + i] = value.real();
+                            if (opt) opt->upper[a][at] = value.real();
+                            else velocity[base + static_cast<std::size_t>(i) * n + i] = value.real();
+                            return;
+                        }
+                        if (opt)
+                        {
+                            opt->upper[a][at] = value;
                             return;
                         }
                         velocity[base + static_cast<std::size_t>(i) * n + j] = value;
@@ -599,6 +648,8 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity_kblacs(
     profiler.stop("native_velocity_release");
 
     profiler.start("native_velocity_reduce", "Sum the packed velocity");
+    // In distributed Gamma mode the packed array is empty. Only the four
+    // residuals are reduced. The upper triangle stays on its original owners.
     // Each entry has one writer, so the sum is exact.
     constexpr std::size_t chunk = static_cast<std::size_t>(1) << 27;
     for (std::size_t offset = 0; offset < velocity.size(); offset += chunk)

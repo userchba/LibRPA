@@ -1,4 +1,5 @@
 #include "dielecmodel.h"
+#include "gamma_optics.h"
 #include "gamma_wing.h"
 
 #include <algorithm>
@@ -1620,25 +1621,36 @@ void diele_func::init(double coulomb_eigen_threshold, const librpa_int::atpair_k
                 "IBZ-only SOC head/wing requires undistributed AO/band wave-function blocks; "
                 "disable use_kpara_scf_eigvec or supply paired full-BZ inputs");
     }
-    if (static_cast<int>(velocity_.size()) != n_spin)
-        throw LIBRPA_RUNTIME_ERROR(
-            "head/wing velocity spin dimension is inconsistent with meanfield");
-    for (int ispin = 0; ispin != n_spin; ++ispin)
+    if (auto *opt = GammaOptics::active())
     {
-        if (static_cast<int>(velocity_[ispin].size()) != nk)
+        if (!use_kpara_eigvec_ || desc_wfc_kblacs_ != &opt->layout || nk != 1 ||
+            n_spin != 1 || use_soc || use_symmetry || debug || !velocity_.empty())
+            throw LIBRPA_RUNTIME_ERROR("Incompatible distributed Gamma velocity layout");
+        for (const auto &tile : opt->upper)
+            if (tile.size() != opt->size()) throw LIBRPA_RUNTIME_ERROR("Gamma velocity size mismatch");
+    }
+    else
+    {
+        if (static_cast<int>(velocity_.size()) != n_spin)
             throw LIBRPA_RUNTIME_ERROR(
-                "head/wing velocity k-point dimension is inconsistent with k path");
-        for (int ik = 0; ik != nk; ++ik)
+                "head/wing velocity spin dimension is inconsistent with meanfield");
+        for (int ispin = 0; ispin != n_spin; ++ispin)
         {
-            if (velocity_[ispin][ik].size() != 3)
+            if (static_cast<int>(velocity_[ispin].size()) != nk)
                 throw LIBRPA_RUNTIME_ERROR(
-                    "head/wing velocity must contain three Cartesian components");
-            for (int alpha = 0; alpha != 3; ++alpha)
+                    "head/wing velocity k-point dimension is inconsistent with k path");
+            for (int ik = 0; ik != nk; ++ik)
             {
-                const auto &vmat = velocity_[ispin][ik][alpha];
-                if (vmat.nr != n_states || vmat.nc != n_states)
+                if (velocity_[ispin][ik].size() != 3)
                     throw LIBRPA_RUNTIME_ERROR(
-                        "head/wing velocity matrix size is inconsistent with bands");
+                        "head/wing velocity must contain three Cartesian components");
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    const auto &vmat = velocity_[ispin][ik][alpha];
+                    if (vmat.nr != n_states || vmat.nc != n_states)
+                        throw LIBRPA_RUNTIME_ERROR(
+                            "head/wing velocity matrix size is inconsistent with bands");
+                }
             }
         }
     }
@@ -1849,7 +1861,8 @@ void diele_func::cal_head_full_bz()
     // wg is indexed as wg(ik, ib) so that k-dependent occupations are honored.
     std::complex<double> tmp;
     const bool use_kblacs = use_matching_kpoint_blacs(nk, kblacs_ctxt_);
-    const auto kpoints = headwing_local_kpoint_roots(nk, kblacs_ctxt_);
+    const auto *opt = GammaOptics::active();
+    const auto kpoints = opt ? std::vector<int>{0} : headwing_local_kpoint_roots(nk, kblacs_ctxt_);
     std::vector<std::array<std::complex<double>, 9>> head_k_iomega0(as_size(nk));
     for (auto &head_k : head_k_iomega0) head_k.fill({0.0, 0.0});
 
@@ -1857,14 +1870,22 @@ void diele_func::cal_head_full_bz()
     {
         auto &wg = this->meanfield_df.get_weight()[ispin];
         auto &eigenvalues = this->meanfield_df.get_eigenvals()[ispin];
-        const auto &velocity = this->velocity_[ispin];
+        const auto value = [&](int ik, int axis, int i, int j) {
+            if (!opt) return this->velocity_[ispin][ik][axis](i,j);
+            const auto &d = opt->layout;
+            const auto at = std::size_t(d.indx_g2l_c(std::max(i,j)))*d.lld() +
+                            d.indx_g2l_r(std::min(i,j));
+            const auto z = opt->upper[axis][at];
+            return i < j ? z : std::conj(z);
+        };
         for (const int ik : kpoints)
         {
             for (int iocc = 0; iocc != n_states; iocc++)
             {
+                if (opt && opt->layout.indx_g2l_r(iocc) < 0) continue;
                 for (int iunocc = 0; iunocc != n_states; iunocc++)
                 {
-                    if (iocc < iunocc)
+                    if (iocc < iunocc && (!opt || opt->layout.indx_g2l_c(iunocc) >= 0))
                     {
                         const double retained = retained_band_pair_weight(ispin, ik, iocc, iunocc);
                         if (retained == 0.0) continue;
@@ -1886,8 +1907,8 @@ void diele_func::cal_head_full_bz()
                                     {
                                         double omega_ev = this->omega[iomega];  // * HA2EV;
                                         tmp = 2.0 * factor * retained *
-                                              velocity[ik][alpha](iunocc, iocc) *
-                                              velocity[ik][beta](iocc, iunocc) /
+                                              value(ik,alpha,iunocc,iocc) *
+                                              value(ik,beta,iocc,iunocc) /
                                               (egap * egap + omega_ev * omega_ev) / egap;
                                         this->head.at(iomega)(alpha, beta) -= tmp;
                                         if (iomega == 0)
@@ -1902,7 +1923,9 @@ void diele_func::cal_head_full_bz()
             }
         }
     }
-    if (use_kblacs) allreduce_head_matrices(this->head, comm_h.comm);
+    if (opt)
+        MPI_Allreduce(MPI_IN_PLACE,head_k_iomega0[0].data(),9,MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,comm_h.comm);
+    if (use_kblacs || opt) allreduce_head_matrices(this->head, comm_h.comm);
     if (comm_h.is_root())
     {
         for (int ik = 0; ik != nk; ++ik)
@@ -2331,10 +2354,12 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
         auto h = blacs_h.ddla_handle;
         if (h && ddla::ddlaGetBackend(h) != ddla::DdlaBackend::GPU) h = nullptr;
         profiler.start("gamma_wing_ao", "Gamma wing AO contraction");
+        const std::vector<ComplexMatrix> unused;
         contracted = gamma_wing::contract(
             h, wing_blacs_h, *desc_wfc_kblacs_, meanfield_df.find_wfc(0, 0, 0), desc_nao_nao,
             atomic_basis_wfc_, atomic_basis_abf_, Cs_IJ_k, meanfield_df.get_eigenvals()[0],
-            meanfield_df.get_weight()[0], velocity_[0][0], omega, local_wing_mu);
+            meanfield_df.get_weight()[0], GammaOptics::active() ? unused : velocity_[0][0],
+            omega, local_wing_mu);
         profiler.stop("gamma_wing_ao");
         if (!contracted)
             global::ofs_myid << "Gamma wing DDLA declined; using the per-auxiliary path\n";
@@ -2347,6 +2372,8 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
         }
     }
 #endif
+    if (!contracted && GammaOptics::active())
+        throw LIBRPA_RUNTIME_ERROR("Distributed Gamma wing contract declined; replication disabled");
     for (int mu = 0; !contracted && mu < n_abf; ++mu)
     {
         for (const int ik : kpoints_local)

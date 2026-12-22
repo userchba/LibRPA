@@ -105,6 +105,7 @@ void read_velocity_aims(const MeanField &mf, const std::string &file_path,
 void read_headwing_input(const string &dir_path, bool need_wing,
                          const std::vector<double> *frequencies_override = nullptr);
 
+bool distributed_gamma_requested();
 void read_ri_shrink(const string &dir_path);
 
 size_t read_shrink_sinvS(const string &dir_path, const string &vq_fprefix,

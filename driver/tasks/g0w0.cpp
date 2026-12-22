@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -20,6 +22,9 @@
 #include "../../src/math/complexmatrix.h"
 #include "../../src/mpi/collective_stage.h"
 #include "../../src/mpi/global_mpi.h"
+#include "../reader/distributed_sinvs.h"
+#include "../reader/gamma_ao.h"
+#include "../../src/mpi/mpi_shm.h"
 #include "../../src/utils/constants.h"
 #include "../../src/utils/profiler.h"
 #include "../driver.h"
@@ -35,6 +40,49 @@ using librpa_int::collective_all_stage;
 
 namespace
 {
+#ifdef LIBRPA_USE_MPI
+// The one-shot driver owns this input until sigma has been built. Only
+// share the read-only Gamma transform, never a reusable library dataset.
+class SharedDriverTransform
+{
+    librpa_int::ShmMpiHandler<librpa_int::cplxdb> storage_;
+    librpa_int::ComplexMatrix *view_ = nullptr;
+
+public:
+    void share(librpa_int::ComplexMatrix &matrix)
+    {
+        using namespace librpa_int::global;
+        const auto count = static_cast<std::size_t>(matrix.size);
+        storage_.allocate(mpi_comm_intra, myid_intra == 0 ? count : 0);
+        auto *data = storage_.data(0);
+        const auto bytes = count * sizeof(*data);
+        if (myid_intra == 0) std::memcpy(data, matrix.c, bytes);
+        storage_.sync();
+        MPI_Win_sync(storage_.win());
+        int same = storage_.count(0) == count && std::memcmp(data, matrix.c, bytes) == 0;
+        MPI_Allreduce(MPI_IN_PLACE, &same, 1, MPI_INT, MPI_MIN, mpi_comm_intra);
+        if (!same)
+        {
+            storage_.reset();
+            return;
+        }
+        delete[] matrix.c;
+        matrix.c = data;
+        view_ = &matrix;
+    }
+
+    ~SharedDriverTransform()
+    {
+        // Detach before the window is freed. No subsequent driver step reads U.
+        if (view_)
+        {
+            view_->c = nullptr;
+            *view_ = librpa_int::ComplexMatrix{};
+        }
+    }
+};
+#endif
+
 struct LocalizedOperatorView
 {
     std::vector<LibrpaLocalizedBlock> blocks;
@@ -69,6 +117,47 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
     LibrpaNativeVelocityInput input{};
     auto input_path = [&](const std::string &filename)
     { return is_absolute_path(filename) ? filename : join_path(params.input_dir, filename); };
+    const auto *mode = std::getenv("LIBRPA_GAMMA_OPTICS");
+    int enabled = mode && std::strcmp(mode,"1") == 0, requested = 0;
+    comm.allreduce(&enabled,&requested,1,MPI_SUM);
+    if (requested)
+    {
+        auto ds = api::get_dataset_instance(driver::h);
+        const auto &opts = driver::opts;
+        collective_all_stage(comm, "Gamma optics eligibility", [&] {
+            const auto *groups = std::getenv("LIBRPA_TAU_GROUPS");
+            const auto &k = ds->pbc.kfrac_list;
+            if (requested != comm.nprocs || !prepare_optical || !distributed_gamma_requested() ||
+                !groups || std::strcmp(groups,"1") || !ds->eigvecs_kpara_2d_ready() ||
+                !ds->desc_wfc_kb.is_initialized() || ds->mf.get_n_spins() != 1 ||
+                ds->mf.get_n_spinor() != 1 || !params.g0w0_fn_hr_spin1.empty() ||
+                k.size() != 1 || k[0].x != 0 || k[0].y != 0 || k[0].z != 0 ||
+                ds->pbc.get_n_cells_bvk() != 1 || global::should_output(LIBRPA_VERBOSE_DEBUG) ||
+                driver::get_bool(opts.use_symmetry_gw) || driver::get_bool(opts.use_symmetry_rpa) ||
+                !driver::get_bool(opts.use_kpara_scf_eigvec) ||
+                (opts.option_dielect_func != 3 && opts.option_dielect_func != 53))
+                throw std::runtime_error("Distributed optics requires single-group native scalar Gamma head/wing");
+            if (comm.is_root() && driver::get_bool(opts.use_2d_dielectric))
+            {
+                const auto meta = read_strict_2d_coulomb_head_metadata(
+                    join_path(params.input_dir, "librpa_2d_coulomb_head.txt"));
+                input.inplane_area_bohr2 = meta.inplane_area_bohr2;
+                input.auxiliary_monopole_norm_squared = meta.auxiliary_monopole_norm_squared;
+            }
+        });
+        GammaOptics optics(ds->desc_wfc_kb);
+        global::profiler.start("g0w0_native_operator_input", "Read native AO operators");
+        librpa::reader::gamma_ao::read(
+            {input_path(params.g0w0_fn_hr),input_path(params.g0w0_fn_sr),input_path(params.g0w0_fn_rr)},
+            params.g0w0_hr_unit == "Ry" ? 0.5 : params.g0w0_hr_unit == "eV" ? 1./HA2EV : 1.,
+            params.g0w0_rr_unit == "Angstrom" ? ANG2BOHR : 1.,ds->pbc.latvec,optics,comm);
+        global::profiler.stop("g0w0_native_operator_input");
+        global::ofs_myid << "Gamma optics local AO bytes=" << 11*optics.size()*sizeof(GammaOptics::Z)
+                         << " velocity_bytes=" << 3*optics.size()*sizeof(GammaOptics::Z) << std::endl;
+        GammaOptics::Scope binding(optics);
+        driver::h.prepare_native_velocity(opts,comm.is_root() ? &input : nullptr,true);
+        return;
+    }
     // The root reads the AO operator CSR files; the other ranks wait here.
     global::profiler.start("g0w0_native_operator_input", "Read native AO operators");
     collective_all_stage(
@@ -813,8 +902,54 @@ void driver::task_g0w0()
         write_crpa_state_outputs(result.get(), config,
                                  join_path(opts.output_dir, "crpa/state_0000"), 0, 0, true);
     }
+    else if (distributed_gamma_requested())
+    {
+        auto ds = librpa_int::api::get_dataset_instance(h);
+        const auto *groups = std::getenv("LIBRPA_TAU_GROUPS");
+        collective_all_stage(mpi_comm_global_h, "Distributed Gamma eligibility", [&] {
+            if (routing != LIBRPA_ROUTING_LIBGDLA || n_kpoints != 1 || n_spinor != 1 ||
+                !driver::get_bool(opts.use_shrink_abfs) || !driver::get_bool(opts.use_shrink_chi) ||
+                driver::get_bool(opts.use_symmetry_gw) || driver::get_bool(opts.use_symmetry_exx) ||
+                driver::get_bool(opts.use_symmetry_rpa) || driver::get_bool(opts.output_wc_rf) ||
+                driver::get_bool(opts.output_chi0_rf) || driver::get_bool(opts.output_chi0_static) ||
+                driver::get_bool(opts.read_sigc_mat_rf) || !ds->sinvS.empty() ||
+                ds->pbc.klist_coul.size() != 1 || !is_gamma_point(ds->pbc.klist_coul.front()) ||
+                ds->pbc.kfrac_list.size() != 1 || !is_gamma_point(ds->pbc.kfrac_list.front()) ||
+                !groups || std::strcmp(groups, "1") != 0)
+                throw std::runtime_error("Distributed Gamma requires scalar LibGDLA shrink, "
+                    "no symmetry, restart or response export, and LIBRPA_TAU_GROUPS=1");
+        });
+        profiler.start("distributed_gamma_read", "Distributed Gamma transform input");
+        GammaTransform u(ds->sinvS, ds->blacs_h, ds->basis_aux_shrink.nb_total, ds->basis_aux.nb_total);
+        std::uint64_t bytes = 0;
+        collective_all_stage(mpi_comm_global_h, "Read distributed Gamma transform", [&] {
+            const auto files = discover_files_with_prefix(driver_params.input_dir, driver_params.prefix_shrink_sinvS);
+            bytes = librpa::reader::read_real_sinvs(files, u);
+        });
+        profiler.stop("distributed_gamma_read");
+        ofs_myid << "Distributed Gamma U rank=" << myid_global
+                 << " local_rows=" << u.rect.m_loc() << " local_cols=" << u.rect.n_loc()
+                 << " bytes=" << u.values.size() * sizeof(double) << " read_bytes=" << bytes << std::endl;
+        lib_printf_root("Distributed Gamma U: %d x %d, grid %d x %d, block %d, real FP64\n",
+                        u.rect.m(), u.rect.n(), ds->blacs_h.nprows, ds->blacs_h.npcols, u.rect.mb());
+        GammaTransform::Scope bind(u);
+        h.build_g0w0_sigma(opts);
+    }
     else
     {
+#ifdef LIBRPA_USE_MPI
+        SharedDriverTransform shared;
+        auto ds = librpa_int::api::get_dataset_instance(h);
+        const char *setting = std::getenv("LIBRPA_SHARE_GAMMA_SINVS");
+        int enable = setting && std::strcmp(setting, "1") == 0 &&
+                     routing == LIBRPA_ROUTING_LIBGDLA && n_kpoints == 1 &&
+                     driver::get_bool(opts.use_shrink_chi) && driver::get_bool(opts.use_shrink_abfs) &&
+                     !driver::get_bool(opts.use_symmetry_gw) && !driver::get_bool(opts.use_symmetry_rpa) &&
+                     !driver::get_bool(opts.use_symmetry_exx) && ds->sinvS.size() == 1 &&
+                     ds->sinvS.begin()->second.size > 0 && size_intra > 1;
+        MPI_Allreduce(MPI_IN_PLACE, &enable, 1, MPI_INT, MPI_MIN, mpi_comm_intra);
+        if (enable) shared.share(ds->sinvS.begin()->second);
+#endif
         h.build_g0w0_sigma(opts);
     }
 

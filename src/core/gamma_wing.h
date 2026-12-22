@@ -2,12 +2,14 @@
 
 #if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_DDLA)
 #include "dielecmodel.h"
+#include "gamma_panels.h"
 #include <ddla/ddla_vector.h>
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <complex>
 #include <vector>
+#include <optional>
 
 namespace librpa_int::gamma_wing
 {
@@ -23,6 +25,7 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
                      const std::vector<ComplexMatrix> &velocity, const std::vector<double> &omega,
                      std::vector<Z> &result)
 {
+    const auto *opt = GammaOptics::active();
     const int n = wf.m(), bands = wf.n(), nr = ao.m_loc(), nc = ao.n_loc();
     const int na = static_cast<int>(aux.nb_total);
     const auto comm = grid.comm();
@@ -37,14 +40,14 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
     while (occ < bands && std::abs(weight(0, occ) - 2.) <= occ_tol) ++occ;
     bool eligible = h && occ > 0 && occ < bands && !omega.empty() && omega.size() <= INT_MAX/3 &&
                     wf.ictxt() == grid.ictxt && ao.ictxt() == grid.ictxt &&
-                    n == ao.m() && n == ao.n() && nr && nc && velocity.size() == 3 &&
+                    n == ao.m() && n == ao.n() && nr && nc && (opt ? &wf == &opt->layout : velocity.size() == 3) &&
                     basis.n_atoms == aux.n_atoms && basis.nb_total == std::size_t(n) &&
                     (wf.m_loc() == 0 || wf.n_loc() == 0 ||
                      (local_u && local_u->c && local_u->size == wf.m_loc()*wf.n_loc()));
     for (int j = occ; j < bands; ++j) eligible &= std::abs(weight(0,j)) <= occ_tol;
     // Bound the replicated wave functions and BLAS leading dimensions.
     constexpr std::size_t max_words = (256u << 20)/sizeof(Z);
-    eligible &= std::size_t(n)*bands <= max_words && std::size_t(nr)*nc <= INT_MAX;
+    eligible &= (opt || std::size_t(n)*bands <= max_words) && std::size_t(nr)*nc <= INT_MAX;
     if (!all(eligible)) return false;
 
     const int empty = bands - occ, channels = 3 * int(omega.size());
@@ -57,62 +60,90 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
     for (std::size_t a = 0; a < basis.n_atoms; ++a)
         largest = std::max(largest, std::min<std::size_t>(nr,basis[a])*nc*aux[a]);
     // Do not replicate a full AO response for every auxiliary function.
-    const std::size_t workspace = std::size_t(pitch)*channels + largest +
-        std::size_t(n)*bands + std::size_t(occ)*(empty+std::max(nr,nc)) + std::size_t(na)*channels;
-    if (!all(eligible && workspace <= (std::size_t(2)<<30)/sizeof(Z))) return false;
+    const Panels panels(n,occ,nr,nc,channels,empty);
+    const auto scratch = opt ? panels.scratch() :
+        std::size_t(n)*bands + std::size_t(occ)*(empty+std::max(nr,nc));
+    const auto workspace = std::size_t(pitch)*channels + largest + scratch + std::size_t(na)*channels;
+    if (!all(eligible && (opt || workspace <= (std::size_t(2)<<30)/sizeof(Z)))) return false;
 
     std::vector<Z> u;
-    try { u.resize(std::size_t(n)*bands); }
-    catch (const std::bad_alloc &) { eligible = false; }
-    if (!all(eligible)) return false;
-    for (int j = 0; j < wf.n_loc(); ++j)
-        for (int i = 0; i < wf.m_loc(); ++i)
-        {
-            const int b = wf.indx_l2g_c(j);
-            const Z z = local_u->c[i + std::size_t(j)*wf.lld()];
-            u[wf.indx_l2g_r(i) + std::size_t(b)*n] = b < occ ? std::conj(z) : z;
-        }
-    MPI_Allreduce(MPI_IN_PLACE, u.data(), int(u.size()), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm);
+    if (!opt)
+    {
+        try { u.resize(std::size_t(n)*bands); }
+        catch (const std::bad_alloc &) { eligible = false; }
+        if (!all(eligible)) return false;
+        for (int j = 0; j < wf.n_loc(); ++j)
+            for (int i = 0; i < wf.m_loc(); ++i)
+            {
+                const int b = wf.indx_l2g_c(j);
+                const Z z = local_u->c[i + std::size_t(j)*wf.lld()];
+                u[wf.indx_l2g_r(i) + std::size_t(b)*n] = b < occ ? std::conj(z) : z;
+            }
+        MPI_Allreduce(MPI_IN_PLACE, u.data(), int(u.size()), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm);
+    }
 
     // Private outputs until all ranks succeed. A failed reservation cannot
     // leave another rank inside a different sequence of MPI collectives.
     std::vector<Z> values;
+    std::optional<ddla::vector<Z>> buffer;
+    std::vector<Z> blocks;
     try
     {
         ddla::DDLA_CHECK(ddla::ddlaSetDevice(h));
-        ddla::vector<Z> storage(h, workspace);
+        buffer.emplace(h, workspace);
+        blocks.resize(largest);
+        values.resize(std::size_t(na)*channels);
+    }
+    catch (const std::exception &) { eligible = false; }
+    if (!all(eligible)) return false;
+    try
+    {
+        auto &storage = *buffer;
         auto copy = [&](Z *dst, const Z *src, std::size_t len) {
             ddla::DDLA_CHECK(ddla::ddlaMemcpy(h,dst,src,len*sizeof(Z)));
         };
         auto sync = [&] { ddla::DDLA_CHECK(ddla::ddlaSynchronize(h)); };
-        Z *du = storage.data(), *f = du + u.size(), *tmp = f + occ*empty;
-        Z *d = tmp + occ*std::max(nr,nc), *c = d + std::size_t(channels)*pitch;
+        Z *du = storage.data(), *d = du + scratch, *c = d + std::size_t(channels)*pitch;
         Z *out = c + largest;
-        std::vector<Z> weights(std::size_t(occ)*empty), blocks(largest);
-        values.resize(std::size_t(na)*channels);
-        copy(du,u.data(),u.size());
-        copy(out,values.data(),values.size());
-        const auto *unocc = du + std::size_t(n)*occ;
-        for (int l = 0; l < channels; ++l)
+        if (opt)
         {
-            // D = conj(U_occ) F U_empty^T.  C is one-sided and real,
-            // so each local tile needs D_ij + D_ji, not a Hermitian sum.
-            const double w = omega[l/3];
-#pragma omp parallel for schedule(static)
-            for (int j = 0; j < empty; ++j)
-                for (int i = 0; i < occ; ++i)
-                {
-                    const double gap = energy(0,occ+j)-energy(0,i);
-                    weights[i+j*occ] = velocity[l%3](occ+j,i)/(gap*gap+w*w);
-                }
-            copy(f,weights.data(),weights.size());
-            auto *tile = d + std::size_t(l)*pitch; // column-major [nc, nr]
-            ddla::gemm<Z>(h,'N','T',occ,nc,empty,1.,f,occ,unocc+col0,n,0.,tmp,occ);
-            ddla::gemm<Z>(h,'T','T',nc,nr,occ,1.,tmp,occ,du+row0,n,0.,tile,nc);
-            ddla::gemm<Z>(h,'N','T',occ,nr,empty,1.,f,occ,unocc+row0,n,0.,tmp,occ);
-            ddla::gemm<Z>(h,'N','N',nc,nr,occ,1.,du+col0,n,tmp,occ,1.,tile,nc);
-            sync(); // host weights are reused on the next channel
+            global::ofs_myid << "Gamma wing panels occ=" << panels.bo << " empty=" << panels.be
+                             << " device_bytes=" << workspace*sizeof(Z) << " scratch_bytes="
+                             << scratch*sizeof(Z) << std::endl;
+            auto gemm = [&](char a,char b,int m,int n,int k,const Z *x,int ldx,
+                            const Z *y,int ldy,double beta,Z *z,int ldz) {
+                ddla::gemm<Z>(h,a,b,m,n,k,1.,x,ldx,y,ldy,beta,z,ldz);
+            };
+            panels.form(grid.comm_h(),*opt,local_u->c,energy,omega,row0,col0,du,d,copy,gemm,sync);
         }
+        else
+        {
+            Z *f = du+u.size(), *tmp = f + occ*empty;
+            std::vector<Z> weights(std::size_t(occ)*empty);
+            copy(du,u.data(),u.size());
+            const auto *unocc = du + std::size_t(n)*occ;
+            for (int l = 0; l < channels; ++l)
+            {
+                // D = conj(U_occ) F U_empty^T.  C is one-sided and real,
+                // so each local tile needs D_ij + D_ji, not a Hermitian sum.
+                const double w = omega[l/3];
+    #pragma omp parallel for schedule(static)
+                for (int j = 0; j < empty; ++j)
+                    for (int i = 0; i < occ; ++i)
+                    {
+                        const double gap = energy(0,occ+j)-energy(0,i);
+                        weights[i+j*occ] = velocity[l%3](occ+j,i)/(gap*gap+w*w);
+                    }
+                copy(f,weights.data(),weights.size());
+                auto *tile = d + std::size_t(l)*pitch; // column-major [nc, nr]
+                ddla::gemm<Z>(h,'N','T',occ,nc,empty,1.,f,occ,unocc+col0,n,0.,tmp,occ);
+                ddla::gemm<Z>(h,'T','T',nc,nr,occ,1.,tmp,occ,du+row0,n,0.,tile,nc);
+                ddla::gemm<Z>(h,'N','T',occ,nr,empty,1.,f,occ,unocc+row0,n,0.,tmp,occ);
+                ddla::gemm<Z>(h,'N','N',nc,nr,occ,1.,du+col0,n,tmp,occ,1.,tile,nc);
+                sync(); // host weights are reused on the next channel
+            }
+        }
+        copy(out,values.data(),values.size());
         for (std::size_t a = 0; a < basis.n_atoms; ++a)
         {
             const int begin = std::max(row0,int(first[a]));

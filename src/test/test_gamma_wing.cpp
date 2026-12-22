@@ -66,6 +66,23 @@ static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle)
     }
     if (!grid.myid) std::cout << "Gamma wing relative error " << std::sqrt(err/norm) << std::endl;
     if (!(std::sqrt(err/norm) < 1.e-12)) throw std::runtime_error("Gamma wing mismatch");
+    {
+        GammaOptics opt(wf);
+        for (auto &m : opt.upper) m.resize(opt.size());
+        for (int j = 0; j < wf.n_loc(); ++j)
+            for (int i = 0; i < wf.m_loc(); ++i)
+                if (wf.indx_l2g_r(i) < occ && wf.indx_l2g_c(j) >= occ)
+                    for (int a = 0; a < 3; ++a)
+                        opt.upper[a][std::size_t(j)*wf.lld()+i] = v[a](wf.indx_l2g_r(i),wf.indx_l2g_c(j));
+        GammaOptics::Scope bind(opt);
+        if (!gamma_wing::contract(handle,grid,wf,&local,ao,basis,aux,cs,energy,weight,{},omega,got))
+            throw std::runtime_error("Distributed Gamma wing did not dispatch");
+        MPI_Allreduce(MPI_IN_PLACE,got.data(),int(got.size()),MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,grid.comm());
+        double residual = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) residual += std::norm(got[i]-ref[i]);
+        if (!grid.myid) std::cout << "Distributed wing relative error " << std::sqrt(residual/norm) << std::endl;
+        if (!(std::sqrt(residual/norm) < 1.e-12)) throw std::runtime_error("Distributed Gamma wing mismatch");
+    }
     const auto saved = got;
     // Smearing round-off on closed-shell states must still dispatch.
     weight(0,occ-1) = 2.-1.9e-13;

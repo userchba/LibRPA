@@ -89,7 +89,9 @@ struct WcFreqQResult
 };
 
 //! Only eligible scalar single-Gamma real-basis calculations populate real_q.
-//! Spinor, multi-k, full head/wing and symmetry-restored calculations populate complex_q.
+//! Full head/wing uses complex_q unless the standalone direct Gamma real
+//! projection consumes just Re(Wc) after the complete complex solve.
+//! Spinor, multi-k and symmetry-restored calculations populate complex_q.
 //! Imaginary-frequency scalar head targets are real, matching the public dielectric input.
 WcFreqQResult compute_Wc_freq_q(
     Chi0 &chi0, const atpair_k_cplx_mat_t &coulmat_eps, const atpair_k_cplx_mat_t &coulmat_wc,

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -1428,6 +1429,12 @@ static int handle_sinvS_v1_file(const std::string &file_path,
     return 0;
 }
 
+bool distributed_gamma_requested()
+{
+    const auto *setting = std::getenv("LIBRPA_DISTRIBUTED_GAMMA");
+    return setting && std::strcmp(setting, "1") == 0;
+}
+
 void read_ri_shrink(const string &dir_path)
 {
     using librpa_int::global::mpi_comm_global_h;
@@ -1475,7 +1482,23 @@ void read_ri_shrink(const string &dir_path)
 
     profiler.start("read_shrink_sinvS_fold", "Load shrink transformation");
     pds->sinvS.clear();
-    read_shrink_sinvS(driver_params.input_dir, driver_params.prefix_shrink_sinvS, pds->sinvS);
+    // Do not materialize U during input. The one-shot driver reads its local
+    // rectangular tile after head/wing, with all ranks using the same mode.
+    int distributed = distributed_gamma_requested();
+    int requested = 0;
+    mpi_comm_global_h.allreduce(&distributed, &requested, 1, MPI_SUM);
+    if (requested && requested != mpi_comm_global_h.nprocs)
+        throw std::runtime_error("LIBRPA_DISTRIBUTED_GAMMA must agree on all ranks");
+    if (distributed)
+    {
+        auto task = driver_params.task;
+        std::transform(task.begin(), task.end(), task.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        if (task != "g0w0" || driver_params.crpa_enabled)
+            throw std::runtime_error("Distributed Gamma requires standalone G0W0 without cRPA");
+    }
+    else
+        read_shrink_sinvS(driver_params.input_dir, driver_params.prefix_shrink_sinvS, pds->sinvS);
 
     if (!pds->sinvS.empty())
     {

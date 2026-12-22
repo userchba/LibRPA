@@ -429,6 +429,8 @@ if(LIBRPA_LIBRI_HAS_HARTREE OR LIBRPA_USE_LIBGDLA)
     PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
 endif()
 
+config_test(test_gamma_optics 4)
+add_test(NAME test_gamma_optics_serial COMMAND $<TARGET_FILE:test_gamma_optics>)
 config_test(test_native_velocity_kblacs 4)
 add_test(NAME test_native_velocity_kblacs_groups2
   COMMAND mpirun -np 4 $<TARGET_FILE:test_native_velocity_kblacs> scalapack 2)

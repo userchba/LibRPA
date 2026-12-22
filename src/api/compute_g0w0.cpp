@@ -25,6 +25,7 @@
 #include "../core/dielecmodel.h"
 #include "../core/direct_2d_bridge.h"
 #include "../core/epsilon.h"
+#include "../core/gamma_transform.h"
 #include "../core/meanfield.h"
 #include "../core/qpe_solver.h"
 #include "../core/timefreq.h"
@@ -995,6 +996,10 @@ void librpa_int::api::build_gw_sigma_for_task(
     const auto &coul_eps_use = coul_eps;
     const auto &coul_wc_use = coul_wc;
 #endif
+    const bool direct_real = GammaTransform::active(&pds->sinvS) != nullptr;
+    if (direct_real && (!shrink_chi_from_full_abfs || routing != LIBRPA_ROUTING_LIBGDLA ||
+                        debug || opts.output_wc_rf || chi0_export_requested || on_response))
+        throw std::runtime_error("Distributed Gamma input requires the direct one-shot Wc path");
     auto Wc = compute_Wc_freq_q(
         chi0, coul_eps_use, coul_wc_use, opts.sqrt_coulomb_threshold,
         opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
@@ -1005,7 +1010,17 @@ void librpa_int::api::build_gw_sigma_for_task(
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         Wc_freq_q_atom_pair;
-    if (use_shrink_abfs)
+    if (direct_real)
+    {
+        if (Wc.real_q.empty() || !Wc.complex_q.empty())
+            throw std::runtime_error("Expected real distributed Wc tiles");
+        const Vector3_Order<int> origin{0, 0, 0};
+        for (auto &[frequency, tiles] : Wc.real_q)
+            Wc_gamma_freq_R[frequency].emplace(origin, std::move(tiles.begin()->second));
+        Wc.real_q.clear();
+        global::lib_printf_root("Direct Gamma Wc: real FP64 distributed output, no atom-pair copy\n");
+    }
+    else if (use_shrink_abfs)
     {
         // A full-BZ mean-field input may still use representative q points for
         // screening. The atom-pair CT/unfold/FT path uses pbc.klist_coul and
@@ -1080,7 +1095,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy");
     // HACK: choice of space-time is hard-coded. May need to change when more approaches are implemented
     const bool pass_direct_2d_shrink_wc =
-        use_shrink_abfs && Wc_freq_q_atom_pair.empty() && !Wc_freq_q.empty();
+        direct_real || (use_shrink_abfs && Wc_freq_q_atom_pair.empty() && !Wc_freq_q.empty());
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
         pass_direct_2d_shrink_wc ? wc_desc_use : pds->desc_abf,

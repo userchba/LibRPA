@@ -175,3 +175,94 @@ grids and insufficient workspace. No new input flag is required.
 The option selects mixed real/complex FP64 products in eligible cRPA
 pair-density contractions. The CPU-handle path keeps the real coefficients
 in native storage. Wc selects its scalar type independently.
+
+## Direct 2D G0W0 memory controls
+
+The direct single-point shrink path stores real response tiles as FP64 when
+both the tensor and the transform are real. It widens one frequency at a time
+for complex screening. With one time group, the inverse cosine transform
+reuses the frequency tiles for the time-domain screened interaction.
+
+Set the following optional environment variables consistently on all MPI
+ranks before launch. Each defaults to off.
+
+- `LIBRPA_DISTRIBUTED_GAMMA=1` reads the local block-cyclic part of the
+  transform directly from v1 files after optical preparation. Each rank
+  checks the header of each record and reads intersecting payloads in
+  stripes of at most 4 MiB. Records that cross a block boundary can be
+  read by more than one rank. Entries must be finite and exactly real,
+  with complete coverage and no overlap. The transform is borrowed by both
+  projections until the one-shot sigma build returns. This mode takes
+  precedence over `LIBRPA_SHARE_GAMMA_SINVS`.
+  Use the standalone LibGDLA G0W0 driver with scalar Gamma input, both
+  shrink flags, `LIBRPA_TAU_GROUPS=1`, no symmetry reduction, no cRPA,
+  no restart and no response export or debug output. The full complex
+  head/wing calculation is completed before retaining real Wc tiles for
+  the cosine transform. Its weights are real and the final real output
+  obeys `Re(U^H Wc U) = U^T Re(Wc) U` for exactly real U. This does not
+  change the distribution of localized AO input or optical velocities.
+  Check for `Distributed Gamma U` in each rank log and `Direct Gamma Wc`
+  in the driver output. Use `LIBRPA_STREAM_ABF=1` to limit device
+  residency between projections.
+
+- `LIBRPA_SHARE_GAMMA_SINVS=1` lets the one-shot MPI G0W0 driver share a
+  read-only transform on each node during the sigma build. This requires
+  LibGDLA routing, one k point, one transform, both shrink flags and no
+  EXX, RPA or GW symmetry reduction. The driver checks byte equality on
+  the node before releasing private copies. Allow enough MPI shared-memory
+  storage for one complete transform in addition to the initial private
+  copies. This does not reduce the input-reading peak or change reusable
+  library datasets.
+- `LIBRPA_STREAM_ABF=1` releases the direct projection GPU cache between
+  calls. Each shrink or unfold stages the distributed transform again and
+  uses scratch of the product scalar type. This trades additional transfers
+  and allocations for more free device memory during contractions. A
+  projection still needs its full local workspace while it runs.
+
+Compare both host and device peaks through the entire calculation. Passing
+the first response contraction alone does not establish that screening and
+the self-energy fit.
+
+### Distributed native optical preparation
+
+Set `LIBRPA_GAMMA_OPTICS=1` on every rank of the standalone driver to
+distribute the AO operators, upper-triangular velocities and wavefunction
+panels as well. This is an opt-in extension to `LIBRPA_DISTRIBUTED_GAMMA=1`.
+Use the native velocity source and distributed route, one time group,
+k-parallel SCF eigenvectors, one closed-shell scalar spin channel, exact
+Gamma, and a full head/wing correction (3 or 53). The driver dispatch
+uses the DDLA GPU wing path, with nonempty SCF and AO tiles. Use a build
+with LibRI, LibGDLA and DDLA GPU support. A declined contraction stops the
+calculation to prevent a replicated fallback. This path does not produce
+a full velocity matrix for restart, debugging or later API consumers.
+
+The input reader accepts real ABACUS modern and legacy text CSR records
+with sorted, unique columns and zero-based row pointers. It reads the
+file twice. The root scans metadata and sparse byte offsets with bounded
+buffers. The grid then decodes disjoint row ranges and routes nonzeros
+to the SCF block-cyclic layout. Each owner forms H, S, their derivatives
+and the three position operators in translation order. Distributed
+conjugate transposes complete the Hermitian and position terms. H is
+checked for Hermiticity before projection. The native frame, metric and
+diagonal-imaginary tests retain the existing thresholds.
+
+Each upper-triangular band pair has one owner. The head reduction combines
+nine scalars per frequency, and the wing contraction exchanges only the
+current band panels. With A orbitals, O occupied bands and E empty bands,
+the maximum collective panel holds max(A bo, (A + 3 bo) be) complex
+numbers, with bo = min(O,128), be = min(E,384). Empty wavefunction
+panels are read from the distributed frame once per occupied panel.
+The nominal collective payload per rank is A O + A E ceil(O / bo) +
+3 O E complex values, excluding MPI protocol and reductions for status.
+Budget this extra communication as the occupied space grows. Local AO
+outputs and two intermediate products also scale with the number of
+frequency channels. The panel sizes bound band scratch, not the entire
+device workspace.
+
+Check every rank for `Gamma optics local AO bytes=`, `velocity_bytes=`
+and `Gamma wing panels occ=`. Sum the first two across ranks and compare
+against 11 and 3 complex A-by-A matrices respectively. Confirm
+`Gamma wing DDLA AO channels=` and compare velocity diagnostics, the
+head tensor, wing, gap and every QP row. Measure the optical preparation
+window separately and then the full driver. A smaller optical peak may
+leave the later response or self-energy peak unchanged.

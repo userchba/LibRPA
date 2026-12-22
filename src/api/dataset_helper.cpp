@@ -8,6 +8,7 @@
 #include "../math/rsh.h"
 #include "../math/symmetry.h"
 #include "dataset_helper.h"
+#include "../core/gamma_optics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -402,7 +403,7 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
                                                    bool need_wing,
                                                    const HeadwingBandSelection *excluded)
 {
-    if (ds.velocity_matrix.empty())
+    if (ds.velocity_matrix.empty() && !GammaOptics::active())
     {
         throw LIBRPA_RUNTIME_ERROR("analytic head/wing requested but velocity matrix is not set");
     }

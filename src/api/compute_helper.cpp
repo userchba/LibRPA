@@ -1,4 +1,5 @@
 #include "compute_helper.h"
+#include "../core/gamma_optics.h"
 
 #include <librpa_enums.h>
 #include "librpa_compute.h"
@@ -249,6 +250,9 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *p_opt
         ds->desc_wfc_kb.m() == ds->mf.get_n_states() &&
         ds->desc_wfc_kb.n() == ds->mf.get_n_states() &&
         !(route != nullptr && std::strcmp(route, "root") == 0);
+    auto *optics = GammaOptics::active();
+    if (optics && (!distributed || !prepare_optical || &optics->layout != &ds->desc_wfc_kb))
+        throw LIBRPA_INVALID_ARGUMENT("Cannot replicate a distributed Gamma frame");
     MeanField replicated_source;
     const MeanField *source = &ds->mf;
     if (blocks_split && !distributed)
@@ -407,7 +411,12 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *p_opt
             }
         setter_velocity = &ibz_velocity;
     }
-    collective_all_stage(comm, "G0W0 native velocity setter",
+    if (optics)
+    {
+        ds->invalidate_native_headwing_frame();
+        ds->velocity_matrix.clear();
+    }
+    else collective_all_stage(comm, "G0W0 native velocity setter",
                          [&]
                          {
                              librpa_set_velocity_matrix_packed(

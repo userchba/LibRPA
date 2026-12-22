@@ -66,6 +66,27 @@
 
 namespace librpa_int {
 
+namespace
+{
+thread_local const GammaTransform *bound_gamma_transform = nullptr;
+}
+
+const GammaTransform *GammaTransform::active(const Map *key)
+{
+    const auto *u = bound_gamma_transform;
+    return u && (!key || key == u->key) ? u : nullptr;
+}
+
+GammaTransform::Scope::Scope(const GammaTransform &u)
+{
+    if (bound_gamma_transform || !u.key->empty())
+        throw std::logic_error("Invalid nested or replicated Gamma transform");
+    bound_gamma_transform = &u;
+}
+
+GammaTransform::Scope::~Scope() { bound_gamma_transform = nullptr; }
+
+
 using std::map;
 using std::pair;
 using std::vector;
@@ -1101,7 +1122,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
     Rlist_gf.clear();
 
     // If not using shrinking (sinvS is empty), abf_Cs must be the same as the initial atbasis_abf
-    if (sinvS.size() == 0)
+    if (sinvS.empty() && !GammaTransform::active(&sinvS))
     {
         if (abf_Cs != atbasis_abf)
             throw LIBRPA_RUNTIME_ERROR("abf_Cs != atbasis_abf for non-shrinking chi0");
@@ -2336,7 +2357,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::mpi_comm_global_h.barrier();
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
-    const bool use_shrink_chi = sinvS.size() > 0;
+    const auto *distributed_u = GammaTransform::active(&sinvS);
+    const bool use_shrink_chi = distributed_u || !sinvS.empty();
     std::unique_ptr<DistributedAbfProjection> shrink_phase;
     const bool use_delayed_ft_shrink = use_shrink_chi && global::dev_opts.use_delayed_ft_shrink;
 #ifndef LIBRPA_USE_LIBGDLA
@@ -2468,11 +2490,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                          << std::endl;
     }
 
-    if (use_shrink_chi && !use_delayed_ft_shrink)
-    {
-        // Prepare relevant ComplexMatrix objects for the FT work layout.
-        create_chi0_q_blocks(chi0_q_work, freq_nodes, qlist_chi0, atpairs_chi0, atbasis_abf);
-    }
     const auto &lat_array = this->pbc.latvec_array;
 
     const auto &period_array = this->pbc.period_array;
@@ -2712,9 +2729,15 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         && (gdla_rpa || gdla_periodic_rpa)
 #endif
         ;
+    if (distributed_u && (!use_direct_2d_shrink_chi0 || !std::is_same_v<Tdata, double> || use_tau_group_chi0))
+        throw std::runtime_error("Distributed Gamma U requires direct real single-group chi0");
+    // The direct consumer reads the BLACS registry, never the atom-pair FT layout.
+    if (use_shrink_chi && !use_delayed_ft_shrink && !use_direct_2d_shrink_chi0)
+        create_chi0_q_blocks(chi0_q_work, freq_nodes, qlist_chi0, atpairs_chi0, atbasis_abf);
+
     std::unique_ptr<DistributedAbfProjection> direct_chi0_proj;
     direct_2d::BlacsAtomScatterPlan direct_chi0_scatter;
-    std::map<double, std::map<Vector3_Order<double>, Matz>> direct_chi0_q_blacs;
+    direct_2d::Chi0Blocks direct_chi0_q_blacs;
     std::vector<double> direct_chi0_large_real, direct_chi0_small_real;
     std::vector<std::complex<double>> direct_chi0_large_cplx, direct_chi0_small_cplx;
     if (use_direct_2d_shrink_chi0)
@@ -2722,14 +2745,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
             active_blacs_h, abf_Cs.nb_total, atbasis_abf.nb_total,
             use_gpu || global::dev_opts.use_gpu_q_batch);
-        direct_chi0_proj->set_U(sinvS.at(qlist[0]));
+        direct_chi0_proj->configure_direct_workspace();
+        if (distributed_u)
+            direct_chi0_proj->bind_real(*distributed_u);
+        else
+            direct_chi0_proj->set_U(sinvS.at(qlist[0]), std::is_same_v<Tdata, double>);
         direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         const auto &sd = direct_chi0_proj->small();
         for (const auto &freq : tfg.get_freq_nodes())
         {
             auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-            mat = init_local_mat<std::complex<double>>(sd, MAJOR::COL);
-            mat.zero_out();
+            if (std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real())
+                mat.emplace<Matd>(sd.m_loc(), sd.n_loc(), MAJOR::COL).zero_out();
+            else
+                mat.emplace<Matz>(sd.m_loc(), sd.n_loc(), MAJOR::COL).zero_out();
         }
         const std::size_t n_large = std::size_t(direct_chi0_proj->large().m_loc()) * direct_chi0_proj->large().n_loc();
         const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
@@ -3058,11 +3087,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     {
                         const double freq = tfg.get_freq_nodes()[ifreq];
                         const double trans = tfg.get_costrans_t2f()(ifreq, it);
-                        auto *dst = direct_chi0_q_blacs[freq][qlist[0]].ptr();
+                        auto *dst = std::get<Matd>(direct_chi0_q_blacs.at(freq).at(qlist[0])).ptr();
                         const double *src = direct_chi0_small_real.data();
 #pragma omp parallel for schedule(static) if(n_small >= 65536)
                         for (std::size_t k = 0; k < n_small; ++k)
-                            dst[k] += std::complex<double>(trans * src[k], 0.0);
+                            dst[k] += trans * src[k];
                     }
                     global::profiler.stop("direct_chi0_2d_ft_tw");
                 }
@@ -3081,7 +3110,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     {
                         const double freq = tfg.get_freq_nodes()[ifreq];
                         const double trans = tfg.get_costrans_t2f()(ifreq, it);
-                        auto *dst = direct_chi0_q_blacs[freq][qlist[0]].ptr();
+                        auto *dst = std::get<Matz>(direct_chi0_q_blacs.at(freq).at(qlist[0])).ptr();
                         const auto *src = direct_chi0_small_cplx.data();
 #pragma omp parallel for schedule(static) if(n_small >= 65536)
                         for (std::size_t k = 0; k < n_small; ++k)
@@ -3180,61 +3209,23 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             global::profiler.start("direct_chi0_2d_inter_reduce", "Inter-group reduce chi0(w) to owner group");
             const auto &freq_nodes = tfg.get_freq_nodes();
             const std::size_t n_freq = freq_nodes.size();
-            const bool real_only_chi0 = std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real();
             std::vector<MPI_Request> reqs;
             reqs.reserve(n_freq * 2);
-            if (real_only_chi0)
+            // Keep all send buffers alive until every nonblocking reduction completes.
+            for (std::size_t i = 0; i < n_freq; ++i)
             {
-                // Real chi0(i*omega) at Gamma with real U: pack real part to halve inter-group bandwidth.
-                std::vector<std::vector<double>> re_bufs(n_freq);
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const double freq = freq_nodes[ifreq];
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    const std::size_t n_elem = mat.size();
-                    re_bufs[ifreq].resize(n_elem);
-                    const auto *src = mat.ptr();
-                    double *dst = re_bufs[ifreq].data();
-#pragma omp parallel for schedule(static) if(n_elem >= 65536)
-                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = src[k].real();
-                    if (tau_group->group_id != owner)
-                        direct_chi0_q_blacs.erase(freq);
-                    direct_2d::mpi_ireduce_sum_doubles(dst, n_elem, owner, tau_group->inter_comm, reqs);
-                }
-                if (!reqs.empty())
-                    MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    if (tau_group->group_id != owner) continue;
-                    const double freq = freq_nodes[ifreq];
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    const std::size_t n_elem = mat.size();
-                    auto *dst = mat.ptr();
-                    const double *src = re_bufs[ifreq].data();
-#pragma omp parallel for schedule(static) if(n_elem >= 65536)
-                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = std::complex<double>(src[k], 0.0);
-                }
+                const int owner = as_int(i) % tau_group->n_groups;
+                auto &tile = direct_chi0_q_blacs.at(freq_nodes[i]).at(qlist[0]);
+                std::visit([&](auto &mat) {
+                    const auto doubles = mat.size() * (sizeof(*mat.ptr()) / sizeof(double));
+                    direct_2d::mpi_ireduce_sum_doubles(mat.ptr(), doubles, owner, tau_group->inter_comm, reqs);
+                }, tile);
             }
-            else
-            {
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const double freq = freq_nodes[ifreq];
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    direct_2d::mpi_ireduce_sum_doubles(mat.ptr(), mat.size() * 2, owner, tau_group->inter_comm, reqs);
-                }
-                if (!reqs.empty())
-                    MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    if (tau_group->group_id != owner)
-                        direct_chi0_q_blacs.erase(freq_nodes[ifreq]);
-                }
-            }
+            if (!reqs.empty())
+                MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+            for (std::size_t i = 0; i < n_freq; ++i)
+                if (as_int(i) % tau_group->n_groups != tau_group->group_id)
+                    direct_chi0_q_blacs.erase(freq_nodes[i]);
             global::profiler.stop("direct_chi0_2d_inter_reduce");
         }
         direct_2d::store_blacs_chi0(this, direct_chi0_proj->small(), std::move(direct_chi0_q_blacs));

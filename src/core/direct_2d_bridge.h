@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <valarray>
+#include <variant>
 #include <vector>
 
 #include "../math/complexmatrix.h"
@@ -36,10 +37,14 @@ class Chi0;
 
 namespace direct_2d
 {
+// Keep real Gamma tiles in FP64 until a complex consumer requests one frequency.
+using Chi0Tile = std::variant<Matd, Matz>;
+using Chi0Blocks = std::map<double, std::map<Vector3_Order<double>, Chi0Tile>>;
+
 struct BlacsChi0Entry
 {
     ArrayDesc desc;
-    std::map<double, std::map<Vector3_Order<double>, Matz>> blocks;
+    Chi0Blocks blocks;
 };
 
 inline std::map<const Chi0 *, BlacsChi0Entry> &blacs_chi0_registry()
@@ -49,7 +54,7 @@ inline std::map<const Chi0 *, BlacsChi0Entry> &blacs_chi0_registry()
 }
 
 inline void store_blacs_chi0(const Chi0 *key, const ArrayDesc &desc,
-                             std::map<double, std::map<Vector3_Order<double>, Matz>> &&blocks)
+                             Chi0Blocks &&blocks)
 {
     auto &entry = blacs_chi0_registry()[key];
     entry.desc = desc;
@@ -71,13 +76,13 @@ inline const ArrayDesc &get_blacs_chi0_desc(const Chi0 *key)
     return blacs_chi0_registry().at(key).desc;
 }
 
-inline Matz take_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<double> &q)
+inline Chi0Tile take_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<double> &q)
 {
     auto &reg = blacs_chi0_registry();
     auto &entry = reg.at(key);
     auto fit = entry.blocks.find(freq);
     auto qit = fit->second.find(q);
-    Matz out = std::move(qit->second);
+    Chi0Tile out = std::move(qit->second);
     fit->second.erase(qit);
     if (fit->second.empty()) entry.blocks.erase(fit);
     if (entry.blocks.empty()) reg.erase(key);
