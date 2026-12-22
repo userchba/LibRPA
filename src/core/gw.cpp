@@ -66,6 +66,29 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+
+// Older LibGDLA versions retain the ordinary atom-pair distribution.
+template <class Solver, class Plan, class Blocks>
+static auto configure_gdla_w(Solver &solver, Plan &plan, const Blocks &blocks, int)
+    -> decltype(solver.set_local_superatom_Ws(blocks, 0.0), plan.w_axes = solver.superatom_w_axes(), void())
+{
+    plan.w_axes = solver.superatom_w_axes();
+}
+template <class Solver, class Plan, class Blocks>
+static void configure_gdla_w(Solver &, Plan &, const Blocks &, long) {}
+
+template <class Solver, class Blocks>
+static auto set_gdla_w(Solver &solver, const Blocks &blocks, double threshold, bool local, int)
+    -> decltype(solver.set_local_superatom_Ws(blocks, threshold))
+{
+    if (local) solver.set_local_superatom_Ws(blocks, threshold);
+    else solver.set_Ws(blocks, threshold);
+}
+template <class Solver, class Blocks>
+static void set_gdla_w(Solver &solver, const Blocks &blocks, double threshold, bool, long)
+{
+    solver.set_Ws(blocks, threshold);
+}
 #include "gdla_signed_blocks.h"
 #endif
 
@@ -2045,6 +2068,12 @@ void G0W0::build_spacetime(
                 configure_gdla_cpu_panels(*gw_gdla, 0);
             gw_gdla->set_parallel(active_comm, atoms_pos, pbc.latvec_array, pbc.period_array);
             gw_gdla->set_Cs(use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri, this->libri_threshold_C);
+            if (distributed_u && use_direct_2d_shrink_wc)
+            {
+                configure_gdla_w(*gw_gdla, wc_extract_plan, dtensor_map{}, 0);
+                if (!wc_extract_plan.w_axes.empty())
+                    printf_comm_root(comm_h, "LibGDLA Wc routed directly to superatom owners\n");
+            }
             printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks, groups=%d)\n",
                              periodic_gdla ? "periodic" : "Gamma",
                              gdla_contraction_device(use_gpu), active_nprocs,
@@ -2292,7 +2321,8 @@ void G0W0::build_spacetime(
             profiler.stop("direct_wc_unfold_stream");
             for (const auto &w : Wc_libri_tau) n_obj_wc_libri += w.second.size();
 #ifdef LIBRPA_USE_LIBGDLA
-            gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
+            set_gdla_w(*gw_gdla, Wc_libri_tau, this->libri_threshold_Wc,
+                       !wc_extract_plan.w_axes.empty(), 0);
 #endif
         }
         else

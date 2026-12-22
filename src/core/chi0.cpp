@@ -62,6 +62,14 @@
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+
+template <class Solver>
+static auto try_gdla_local_upper(Solver &solver, int) -> decltype(solver.try_cal_chi0s_local_upper())
+{
+    return solver.try_cal_chi0s_local_upper();
+}
+template <class Solver>
+static bool try_gdla_local_upper(Solver &, long) { return false; }
 #endif
 
 namespace librpa_int {
@@ -2873,7 +2881,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
+                    // The scatter consumes unique upper atom blocks from arbitrary ranks.
+                    bool local_upper = false;
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (distributed_u && gdla_rpa)
+                        local_upper = try_gdla_local_upper(*gdla_rpa, 0);
+#endif
+                    if (!local_upper) with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
 #ifdef LIBRPA_USE_LIBGDLA
 #if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
