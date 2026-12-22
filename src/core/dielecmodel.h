@@ -500,7 +500,7 @@ public:
         const std::complex<double> *v_perp_ptr,
         std::complex<double> *chi0_wc_ptr, std::complex<double> *m_lu_ptr,
         const ArrayDesc &desc, const std::string &direct_solver,
-        int *ipiv_work, bool strict_2d_mode);
+        int *ipiv_work, bool strict_2d_mode, bool reuse_body = false);
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
         const RpaHeadwingSettings &settings);
