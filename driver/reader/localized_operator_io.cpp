@@ -225,10 +225,17 @@ private:
     std::size_t size_, pos_ = 0;
 };
 
-std::string line(TextCursor& input)
+bool next_line(TextCursor& input, std::string& text) { return input.getline(text); }
+bool next_line(std::istream& input, std::string& text)
+{
+    return static_cast<bool>(std::getline(input, text));
+}
+
+template <typename Input>
+std::string line(Input& input)
 {
     std::string result;
-    while (input.getline(result))
+    while (next_line(input, result))
     {
         const auto comment = result.find('#');
         if (comment != std::string::npos) result.erase(comment);
@@ -250,21 +257,15 @@ int last_integer(const std::string& text)
     return value;
 }
 
-enum class CsrFormat
-{
-    Compact,
-    Legacy,
-    Modern,
-};
-
-std::tuple<int, int, CsrFormat> header(TextCursor& input)
+template <typename Input>
+std::tuple<int, int, CsrFormat> header(Input& input)
 {
     std::string first = line(input);
     if (first.find("--- Ionic Step") != std::string::npos)
     {
         int n = -1, nr = -1;
         std::string text;
-        while (input.getline(text))
+        while (next_line(input, text))
         {
             if (text.find("--- Ionic Step") != std::string::npos)
                 throw std::runtime_error("Multiple ionic steps in QSGW AO CSR input");
@@ -513,6 +514,8 @@ void write_full_hamiltonian_csr(std::ostream& output, const librpa_int::Localize
     }
 }
 }  // namespace
+
+std::tuple<int, int, CsrFormat> read_csr_header(std::istream& input) { return header(input); }
 
 librpa_int::LocalizedAoOperators read_headwing_ao_operators(const std::string& overlap_file,
                                                             const std::string& position_file,

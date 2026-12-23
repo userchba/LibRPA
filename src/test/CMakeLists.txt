@@ -429,23 +429,13 @@ if(LIBRPA_LIBRI_HAS_HARTREE OR LIBRPA_USE_LIBGDLA)
     PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
 endif()
 
-config_test(test_native_velocity_kblacs 4)
-add_test(NAME test_native_velocity_kblacs_groups2
-  COMMAND mpirun -np 4 $<TARGET_FILE:test_native_velocity_kblacs> scalapack 2)
-set_tests_properties(test_native_velocity_kblacs_groups2 PROPERTIES PROCESSORS 4 TIMEOUT 180)
-if(LIBRPA_USE_DDLA)
-  add_test(NAME test_native_velocity_kblacs_ddla_cpu
-    COMMAND mpirun -np 4 $<TARGET_FILE:test_native_velocity_kblacs> ddla-cpu 2)
-  set_tests_properties(test_native_velocity_kblacs_ddla_cpu PROPERTIES PROCESSORS 4 TIMEOUT 180)
-  if(LIBRPA_USE_CUDA OR LIBRPA_USE_HIP)
-    foreach(np IN ITEMS 1 4)
-      add_test(NAME test_native_velocity_kblacs_gpu_np${np}
-        COMMAND mpirun -np ${np} $<TARGET_FILE:test_native_velocity_kblacs> gpu 1)
-      set_tests_properties(test_native_velocity_kblacs_gpu_np${np}
-        PROPERTIES PROCESSORS ${np} TIMEOUT 180)
-    endforeach()
-  endif()
-endif()
+config_test(test_native_velocity 4)
+foreach(nprocs 1 6)
+  add_test(NAME test_native_velocity_np${nprocs}
+    COMMAND mpirun -np ${nprocs} $<TARGET_FILE:test_native_velocity>)
+endforeach()
+set_tests_properties(test_native_velocity test_native_velocity_np1 test_native_velocity_np6
+  PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
 
 if(LIBRPA_USE_LIBRI)
   if(LIBRPA_USE_DDLA)

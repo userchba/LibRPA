@@ -496,6 +496,12 @@ void Handler::prepare_native_velocity(const Options& opts,
     ::librpa_prepare_native_velocity(h_, &opts, root_input, prepare_optical ? 1 : 0);
 }
 
+void Handler::prepare_native_velocity_distributed(
+    const Options& opts, const LibrpaDistributedVelocityInput& local_input, bool prepare_optical)
+{
+    ::librpa_prepare_native_velocity_distributed(h_, &opts, &local_input, prepare_optical ? 1 : 0);
+}
+
 OpticalResult Handler::get_optical_result() const
 {
     return OpticalResult(::librpa_get_optical_result(h_), ::librpa_delete_optical_result);

@@ -190,9 +190,15 @@ prescription. The `g0w0_band` task alias accepts the same options.
 The current native mode requires complete square AO/band frames, with scalar or SOC
 wavefunctions. Both a uniform full-BZ mesh and a symmetry-reduced grid whose k stars
 cover the full mesh are accepted; SOC additionally needs the magnetic spin operations.
-K-point-parallel SCF eigenvectors are accepted too: the head/wing frame is replicated
-from the owning ranks first, and a run whose blocks cannot be completed stops there
-instead of differentiating a partial frame. It checks the metric residual against 1e-6, Hamiltonian frame and
+The calculation is distributed from the files to the head and wing. Every rank reads
+an equal share of the nonzeros, and the operators stay sparse. The Bloch sums and the
+projection use block-cyclic matrices, on the k-point group grids with
+`use_kpara_scf_eigvec = true` and on the grid of all ranks otherwise. Only the pairs of
+a possibly occupied lower band and an upper band are kept, on the rank that evaluates
+their wing contribution, so no rank holds a complete velocity matrix. On a
+symmetry-reduced grid, the wavefunctions of the expanded mesh are still replicated.
+
+The calculation checks the metric residual against 1e-6, Hamiltonian frame and
 Hermiticity residuals against 1e-4 eV, and the imaginary velocity diagonal against
 1e-8 Ha Bohr. These input checks establish frame consistency within their tolerances;
 they do not certify material or basis convergence.
@@ -205,7 +211,9 @@ those blocks itself and no external velocity file is needed. With
 `output_level = debug`, either path writes `g0w0_velocity.csv` and
 `g0w0_headwing.csv` under `output_dir`, containing complete complex velocity, head
 and auxiliary-wing arrays. The head/wing snapshot is written before Wc consumes the
-auxiliary wing. These diagnostic files do not change the response calculation.
+auxiliary wing. These diagnostic files do not change the response calculation. At this
+output level the native velocity keeps all band pairs, distributed over the ranks, and
+rank zero collects one band matrix at a time for the file.
 
 ### Run the calculation
 

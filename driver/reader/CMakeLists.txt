@@ -4,6 +4,7 @@ add_library(librpa_file_reader STATIC
   ../stru_symops_parser.cpp
   file_reader.cpp
   localized_operator_io.cpp
+  distributed_csr.cpp
   reader_nao_overlap.cpp
   read_data.cpp
   bz_full_kmap.cpp

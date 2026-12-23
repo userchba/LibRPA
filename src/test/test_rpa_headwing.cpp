@@ -24,6 +24,7 @@
 #include "../core/chi0.h"
 #include "../core/coulmat.h"
 #include "../api/dataset.h"
+#include "../api/dataset_helper.h"
 #include "../core/dielecmodel.h"
 #include "../core/epsilon.h"
 #include "../core/meanfield_mpi.h"
@@ -5220,13 +5221,13 @@ void test_velocity_setters_invalidate_native_headwing_frame()
     {
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
-        initialize_velocity_matrix(ds->headwing_full_bz_velocity, 1, 1, 2);
+        ds->native_velocity.blocks.resize(1);
         ds->headwing_full_bz_ready = true;
     };
     const auto check_cleared = [&](const char *label)
     {
         if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            !ds->headwing_full_bz_velocity.empty())
+            !ds->native_velocity.empty())
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -5259,13 +5260,13 @@ void test_input_setters_invalidate_native_headwing_frame()
     {
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
-        initialize_velocity_matrix(ds->headwing_full_bz_velocity, 1, 1, 2);
+        ds->native_velocity.blocks.resize(1);
         ds->headwing_full_bz_ready = true;
     };
     const auto check_cleared = [&](const char *label)
     {
         if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            !ds->headwing_full_bz_velocity.empty())
+            !ds->native_velocity.empty())
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -5301,7 +5302,7 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
     const auto ds = librpa_int::api::get_dataset_instance(handler);
     ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
     ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
-    initialize_velocity_matrix(ds->headwing_full_bz_velocity, 1, 1, 2);
+    ds->native_velocity.blocks.resize(1);
     ds->headwing_full_bz_ready = true;
 
     auto *c_handler = const_cast<LibrpaHandler *>(handler.get_c_handler());
@@ -5319,7 +5320,7 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
     if (!rejected_incomplete_controls)
         throw std::runtime_error("librpa_create_qsgw_task accepted missing controls");
     if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-        !ds->headwing_full_bz_velocity.empty())
+        !ds->native_velocity.empty())
         throw std::runtime_error("librpa_create_qsgw_task kept the native head/wing frame");
 }
 
@@ -5418,8 +5419,14 @@ void test_native_optical_uses_handler_communicator()
         for (int axis = 0; axis != 3; ++axis)
         {
             const auto v01 = std::complex<double>{0.0, -1.0} * dipole[axis];
-            check(ds->velocity_matrix[0][0][axis](0, 1), v01);
-            check(ds->velocity_matrix[0][0][axis](1, 0), std::conj(v01));
+            // Only the (upper, lower) element exists, on the rank that owns the pair.
+            const auto &native = ds->native_velocity;
+            const int upper = native.pairs.indx_g2l_c(1), lower = native.pairs.indx_g2l_r(0);
+            const int owned = upper >= 0 && lower >= 0;
+            int n_owners = 0;
+            MPI_Allreduce(&owned, &n_owners, 1, MPI_INT, MPI_SUM, subgroup);
+            check(n_owners, 1.0);
+            if (owned) check(native.blocks[0][0][axis](upper, lower), std::conj(v01));
             for (std::size_t iw = 0; iw != frequencies.size(); ++iw)
                 for (int beta = 0; beta != 3; ++beta)
                 {
@@ -5430,6 +5437,20 @@ void test_native_optical_uses_handler_communicator()
                     check(heads[iw](axis, beta), expected);
                 }
         }
+
+        // The replicated velocity of the file and QSGW routes gives the same wing.
+        librpa_int::velocity_matrix_t replicated;
+        librpa_int::initialize_velocity_matrix(replicated, 1, 1, 2);
+        for (int axis = 0; axis != 3; ++axis)
+        {
+            replicated[0][0][axis](0, 1) = std::complex<double>{0.0, -1.0} * dipole[axis];
+            replicated[0][0][axis](1, 0) = std::conj(replicated[0][0][axis](0, 1));
+        }
+        ds->p_headwing.reset();
+        ds->native_velocity = {};
+        ds->velocity_matrix = replicated;
+        librpa_int::initialize_ds_headwing(*ds, opts, true);
+        check_wing();
 
         // Exercise the other wing reduction with the same analytic reference.
         SymmetryContext context;
@@ -5447,7 +5468,7 @@ void test_native_optical_uses_handler_communicator()
         ds->p_headwing->set_symmetry_context(context);
         ds->p_headwing->use_symmetry = true;
         ds->p_headwing->atom_nw = {{0, 2}};
-        ds->p_headwing->set_direct_full_bz_headwing_inputs(ds->velocity_matrix, ds->mf, {{0}});
+        ds->p_headwing->set_direct_full_bz_headwing_inputs(replicated, ds->mf, {{0}});
         ds->p_headwing->cal_wing(ds->cs_data, 0.0, ds->vq);
         check_wing();
     }
@@ -5459,6 +5480,7 @@ void test_native_optical_uses_handler_communicator()
                           snapshot->wing_rows == 1 && snapshot->wing_columns == 3,
                       "Native optical snapshot has incompatible model dimensions");
     const auto view = librpa_get_optical_view(snapshot.get());
+    require_condition(!view.velocity_ri, "Native velocity must stay distributed");
     const auto packed = [](const double *values, int entry)
     { return std::complex<double>{values[2 * entry], values[2 * entry + 1]}; };
     for (int iw = 0; iw != view.n_frequencies; ++iw)
@@ -5468,8 +5490,6 @@ void test_native_optical_uses_handler_communicator()
         for (int axis = 0; axis != 3; ++axis)
         {
             const auto v01 = std::complex<double>{0.0, -1.0} * dipole[axis];
-            check(packed(view.velocity_ri, axis * 4 + 1), v01);
-            check(packed(view.velocity_ri, axis * 4 + 2), std::conj(v01));
             const auto expected_wing = -4.0 * std::sqrt(4.0 * librpa_int::PI) * (0.375 * scale) *
                                        v01 / (1.0 + frequency * frequency);
             check(packed(view.wing_ri, iw * 3 + axis), expected_wing);

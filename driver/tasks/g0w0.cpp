@@ -18,12 +18,13 @@
 #include "../../src/io/global_io.h"
 #include "../../src/io/stl_io_helper.h"
 #include "../../src/math/complexmatrix.h"
+#include "../../src/math/symmetry.h"
 #include "../../src/mpi/collective_stage.h"
 #include "../../src/mpi/global_mpi.h"
 #include "../../src/utils/constants.h"
 #include "../../src/utils/profiler.h"
 #include "../driver.h"
-#include "../reader/localized_operator_io.h"
+#include "../reader/distributed_csr.h"
 #include "../read_data.h"
 #include "../reader_2d_coulomb_head.h"
 #include "../task.h"
@@ -33,76 +34,56 @@
 
 using librpa_int::collective_all_stage;
 
-namespace
-{
-struct LocalizedOperatorView
-{
-    std::vector<LibrpaLocalizedBlock> blocks;
-    LibrpaLocalizedOperator view{};
-
-    explicit LocalizedOperatorView(const librpa_int::LocalizedMatrix &matrix)
-    {
-        for (const auto &[translation, values] : matrix)
-        {
-            if (!view.dimension) view.dimension = values.nr();
-            if (values.nr() != view.dimension || values.nc() != view.dimension)
-                throw LIBRPA_RUNTIME_ERROR("Native operator contains inconsistent block shapes");
-            blocks.push_back({{translation.x, translation.y, translation.z},
-                              reinterpret_cast<const double *>(values.ptr()),
-                              values.is_row_major() ? 1 : 0});
-        }
-        view.n_blocks = blocks.size();
-        view.blocks = blocks.data();
-    }
-};
-}  // namespace
-
 static void prepare_g0w0_native_velocity(bool prepare_optical = true)
 {
     using namespace librpa_int;
+    using librpa::reader::read_distributed_csr;
     const auto &comm = global::mpi_comm_global_h;
     const auto &params = driver::driver_params;
-    LocalizedAoOperators operators;
-    std::vector<LocalizedMatrix> hamiltonians;
-    std::vector<LocalizedOperatorView> storage;
-    std::vector<LibrpaLocalizedOperator> h_views;
-    LibrpaNativeVelocityInput input{};
-    auto input_path = [&](const std::string &filename)
+    const auto input_path = [&](const std::string &filename)
     { return is_absolute_path(filename) ? filename : join_path(params.input_dir, filename); };
-    // The root reads the AO operator CSR files; the other ranks wait here.
-    global::profiler.start("g0w0_native_operator_input", "Read native AO operators");
+    const double energy_scale = params.g0w0_hr_unit == "Ry"   ? 0.5
+                                : params.g0w0_hr_unit == "eV" ? 1.0 / HA2EV
+                                                              : 1.0;
+    const double length_scale = params.g0w0_rr_unit == "Angstrom" ? ANG2BOHR : 1.0;
+
+    // Every rank keeps its share of the nonzeros. S and r use their upper triangle.
+    global::profiler.start("read_native_operators", "Read H(R), S(R) and r(R)");
+    const auto overlap = read_distributed_csr(comm, input_path(params.g0w0_fn_sr), 1, true, 1.0);
+    const auto position =
+        read_distributed_csr(comm, input_path(params.g0w0_fn_rr), 3, true, length_scale);
+    std::vector<librpa::reader::DistributedCsr> hamiltonians;
+    hamiltonians.push_back(
+        read_distributed_csr(comm, input_path(params.g0w0_fn_hr), 1, false, energy_scale));
+    if (!params.g0w0_fn_hr_spin1.empty())
+        hamiltonians.push_back(read_distributed_csr(comm, input_path(params.g0w0_fn_hr_spin1), 1,
+                                                    false, energy_scale));
+    global::profiler.stop("read_native_operators");
+
+    const auto view = [](const std::vector<LibrpaLocalizedEntry> &entries)
+    { return LibrpaLocalizedEntries{entries.size(), entries.data()}; };
+    std::vector<LibrpaLocalizedEntries> h_views;
+    LibrpaDistributedVelocityInput input{};
     collective_all_stage(
         comm, "G0W0 native operator input",
         [&]
         {
-            if (!comm.is_root()) return;
-            const double energy_scale = params.g0w0_hr_unit == "Ry"   ? 0.5
-                                        : params.g0w0_hr_unit == "eV" ? 1.0 / HA2EV
-                                                                      : 1.0;
-            const double length_scale = params.g0w0_rr_unit == "Angstrom" ? ANG2BOHR : 1.0;
-            operators = librpa::reader::read_headwing_ao_operators(
-                input_path(params.g0w0_fn_sr), input_path(params.g0w0_fn_rr), length_scale);
-            hamiltonians.push_back(librpa::reader::read_headwing_hamiltonian_csr(
-                input_path(params.g0w0_fn_hr), energy_scale));
-            if (!params.g0w0_fn_hr_spin1.empty())
-                hamiltonians.push_back(librpa::reader::read_headwing_hamiltonian_csr(
-                    input_path(params.g0w0_fn_hr_spin1), energy_scale));
-            storage.reserve(4 + hamiltonians.size());
-            storage.emplace_back(operators.overlap);
-            input.overlap = storage.back().view;
-            for (int axis = 0; axis < 3; ++axis)
-            {
-                storage.emplace_back(operators.position[axis]);
-                input.position[axis] = storage.back().view;
-            }
+            input.dimension = overlap.dimension;
+            bool consistent = position.dimension == input.dimension;
             for (const auto &hamiltonian : hamiltonians)
             {
-                storage.emplace_back(hamiltonian);
-                h_views.push_back(storage.back().view);
+                consistent = consistent && hamiltonian.dimension == input.dimension;
+                h_views.push_back(view(hamiltonian.components[0]));
             }
-            input.n_spins = h_views.size();
+            if (!consistent)
+                throw LIBRPA_RUNTIME_ERROR("Native H(R), S(R) and r(R) dimensions differ");
+            input.n_spins = static_cast<int>(h_views.size());
             input.hamiltonian = h_views.data();
-            if (prepare_optical && driver::get_bool(driver::opts.use_2d_dielectric))
+            input.overlap = view(overlap.components[0]);
+            for (int axis = 0; axis < 3; ++axis)
+                input.position[axis] = view(position.components[axis]);
+            if (comm.is_root() && prepare_optical &&
+                driver::get_bool(driver::opts.use_2d_dielectric))
             {
                 const auto metadata = read_strict_2d_coulomb_head_metadata(
                     join_path(params.input_dir, "librpa_2d_coulomb_head.txt"));
@@ -110,9 +91,7 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
                 input.auxiliary_monopole_norm_squared = metadata.auxiliary_monopole_norm_squared;
             }
         });
-    global::profiler.stop("g0w0_native_operator_input");
-    driver::h.prepare_native_velocity(driver::opts, comm.is_root() ? &input : nullptr,
-                                      prepare_optical);
+    driver::h.prepare_native_velocity_distributed(driver::opts, input, prepare_optical);
 }
 
 void driver::prepare_crpa_optical_velocity()
@@ -148,11 +127,62 @@ void driver::prepare_crpa_optical_velocity()
         });
 }
 
+// Collective. Root holds one band matrix at a time.
+static void write_g0w0_velocity_diagnostics(const librpa_int::MpiCommHandler &comm)
+{
+    using namespace librpa_int;
+    const auto ds = api::get_dataset_instance(driver::h);
+    const auto &native = ds->native_velocity;
+    std::ofstream output;
+    if (comm.is_root())
+    {
+        output.open(join_path(driver::opts.output_dir, "g0w0_velocity.csv"));
+        output << "spin,k,alpha,row,col,real_HaBohr,imag_HaBohr\n"
+               << std::scientific << std::setprecision(17);
+    }
+    for (int spin = 0; spin < ds->mf.get_n_spins(); ++spin)
+        for (int k = 0; k < ds->mf.get_n_kpoints(); ++k)
+        {
+            // Native velocity of an IBZ input is on the full mesh.
+            const int source = ds->headwing_full_bz_ready
+                                   ? fold_fractional_kpoint_to_targets(
+                                         ds->pbc.kfrac_list[k], ds->headwing_full_bz_pbc.kfrac_list,
+                                         1e-8)
+                                         .target_k_index
+                                   : k;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const auto matrix = native.empty()
+                                        ? ds->velocity_matrix.at(spin).at(k).at(axis)
+                                        : gather_velocity(native, spin, source, axis, comm);
+                if (!comm.is_root()) continue;
+                for (int row = 0; row < matrix.nr; ++row)
+                    for (int column = 0; column < matrix.nc; ++column)
+                        output << spin << ',' << k << ',' << axis << ',' << row << ',' << column
+                               << ',' << matrix(row, column).real() << ','
+                               << matrix(row, column).imag() << '\n';
+            }
+        }
+    collective_all_stage(comm, "G0W0 velocity diagnostics",
+                         [&]
+                         {
+                             if (comm.is_root() && !output.flush())
+                                 throw LIBRPA_RUNTIME_ERROR(
+                                     "Cannot write G0W0 velocity diagnostic output");
+                         });
+}
+
 static void write_g0w0_headwing_diagnostics()
 {
     using namespace librpa_int;
     if (!global::should_output(LIBRPA_VERBOSE_DEBUG)) return;
     const auto &comm = global::mpi_comm_global_h;
+    collective_all_stage(comm, "G0W0 diagnostic directory",
+                         [&]
+                         {
+                             if (comm.is_root()) create_directories(driver::opts.output_dir, 0);
+                         });
+    write_g0w0_velocity_diagnostics(comm);
     collective_all_stage(
         comm, "G0W0 head/wing diagnostics",
         [&]
@@ -160,22 +190,9 @@ static void write_g0w0_headwing_diagnostics()
             if (!comm.is_root()) return;
             const auto result = driver::h.get_optical_result();
             const auto view = librpa_get_optical_view(result.get());
-            create_directories(driver::opts.output_dir, 0);
-            std::ofstream velocity(join_path(driver::opts.output_dir, "g0w0_velocity.csv"));
             std::ofstream optical(join_path(driver::opts.output_dir, "g0w0_headwing.csv"));
-            if (!velocity || !optical)
+            if (!optical)
                 throw LIBRPA_RUNTIME_ERROR("Cannot open G0W0 head/wing diagnostic output");
-            velocity << "spin,k,alpha,row,col,real_HaBohr,imag_HaBohr\n"
-                     << std::scientific << std::setprecision(17);
-            std::size_t index = 0;
-            for (int spin = 0; spin < view.n_spins; ++spin)
-                for (int k = 0; k < view.n_kpoints; ++k)
-                    for (int axis = 0; axis < 3; ++axis)
-                        for (int row = 0; row < view.n_states; ++row)
-                            for (int column = 0; column < view.n_states; ++column, index += 2)
-                                velocity << spin << ',' << k << ',' << axis << ',' << row << ','
-                                         << column << ',' << view.velocity_ri[index] << ','
-                                         << view.velocity_ri[index + 1] << '\n';
             optical << "quantity,frequency,omega_Ha,row,col,real,imag\n"
                     << std::scientific << std::setprecision(17);
             const auto write = [&](const char *name, const double *values, int rows, int columns)
@@ -190,9 +207,8 @@ static void write_g0w0_headwing_diagnostics()
             };
             write("head", view.head_ri, view.head_rows, view.head_columns);
             write("wing_auxiliary", view.wing_ri, view.wing_rows, view.wing_columns);
-            velocity.flush();
             optical.flush();
-            if (!velocity || !optical)
+            if (!optical)
                 throw LIBRPA_RUNTIME_ERROR("Cannot flush G0W0 head/wing diagnostic output");
         });
 }

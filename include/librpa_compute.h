@@ -307,6 +307,14 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *optio
                                     const LibrpaNativeVelocityInput *root_input,
                                     int prepare_optical);
 
+/** As above for operators whose nonzeros are already spread over the ranks. No
+ * rank needs a dense operator. Both forms keep the velocity distributed, so
+ * LibrpaOpticalResult.velocity_ri is null after them.
+ */
+void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOptions *options,
+                                                const LibrpaDistributedVelocityInput *local_input,
+                                                int prepare_optical);
+
 /** Independently owned, rank-local snapshot of numerical optical outputs.
  * Obtain this structure with librpa_get_optical_result and release it only with
  * librpa_delete_optical_result. Do not modify its fields, free its arrays, or

@@ -4,7 +4,7 @@
 using namespace librpa_int;
 using gamma_wing::Z;
 
-static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle)
+static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle, bool distributed)
 {
     const AtomicBasis basis(std::vector<std::size_t>{2,5,4});
     const AtomicBasis aux(std::vector<std::size_t>{4,3,6});
@@ -54,8 +54,19 @@ static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle)
                     }
             cs[a][{b,0}] = std::move(t);
         }
+    // Distributed blocks (lower, upper) that keep two bands above the occupied ones.
+    ArrayDesc pairs(grid), stored(grid);
+    pairs.init(bands,bands,2,3,0,0);
+    stored.init(occ+2,bands,2,3,0,0);
+    std::vector<ComplexMatrix> blocks(3, ComplexMatrix(stored.n_loc(),stored.m_loc()));
+    for (int a = 0; distributed && a < 3; ++a)
+        for (int j = 0; j < blocks[a].nr; ++j)
+            for (int i = 0; i < blocks[a].nc; ++i)
+                blocks[a](j,i) = v[a](stored.indx_l2g_c(j),stored.indx_l2g_r(i));
+    const auto &velocity = distributed ? blocks : v;
+    const ArrayDesc *layout = distributed ? &pairs : nullptr;
     auto run = [&] { return gamma_wing::contract(handle,grid,wf,&local,ao,basis,aux,cs,
-                                                 energy,weight,v,omega,got); };
+                                                 energy,weight,velocity,omega,got,layout); };
     if (!run()) throw std::runtime_error("Gamma wing did not dispatch");
     MPI_Allreduce(MPI_IN_PLACE, got.data(), int(got.size()), MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,grid.comm());
     double err = 0, norm = 0;
@@ -82,7 +93,7 @@ static void check(const BlacsCtxtHandler &grid, ddla::DdlaHandle_t handle)
     if (run() || got != saved) throw std::runtime_error("Fractional occupancy fallback");
     weight(0,occ) = 0.;
     if (gamma_wing::contract(grid.myid ? handle : nullptr,grid,wf,&local,ao,basis,aux,cs,
-                             energy,weight,v,omega,got) || got != saved)
+                             energy,weight,velocity,omega,got,layout) || got != saved)
         throw std::runtime_error("Collective Gamma fallback");
 }
 
@@ -97,7 +108,8 @@ int main(int argc, char **argv)
         grid.init();
         grid.set_square_grid();
         grid.init_ddla_handle(gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU);
-        check(grid, gpu ? grid.ddla_handle : grid.ddla_cpu_handle);
+        for (const bool distributed : {false, true})
+            check(grid, gpu ? grid.ddla_handle : grid.ddla_cpu_handle, distributed);
     }
     catch (const std::exception &e)
     {
