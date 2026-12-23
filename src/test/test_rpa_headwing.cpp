@@ -2089,17 +2089,29 @@ void test_headwing_velocity_restore_uses_inverse_spatial_route()
     velocity_ibz[2](0, 0) = {-0.5, 0.25};
 
     const auto velocity_bz = librpa_int::rotate_headwing_velocity_to_kstar_member(
-        ctx, member, velocity_ibz, 1, false);
+        ctx, member, velocity_ibz, false);
     assert_complex_close(velocity_bz[0](0, 0), -velocity_ibz[1](0, 0), 1e-12);
     assert_complex_close(velocity_bz[1](0, 0), velocity_ibz[0](0, 0), 1e-12);
     assert_complex_close(velocity_bz[2](0, 0), velocity_ibz[2](0, 0), 1e-12);
 
     member.time_reversal = true;
     const auto velocity_bz_tr = librpa_int::rotate_headwing_velocity_to_kstar_member(
-        ctx, member, velocity_ibz, 1, true);
+        ctx, member, velocity_ibz, true);
     assert_complex_close(velocity_bz_tr[0](0, 0), std::conj(velocity_ibz[1](0, 0)), 1e-12);
     assert_complex_close(velocity_bz_tr[1](0, 0), -std::conj(velocity_ibz[0](0, 0)), 1e-12);
     assert_complex_close(velocity_bz_tr[2](0, 0), -std::conj(velocity_ibz[2](0, 0)), 1e-12);
+}
+
+// Local blocks of complete band matrices.
+librpa_int::DistributedVelocity distribute_velocity(const librpa_int::velocity_matrix_t &velocity,
+                                                    const BlacsCtxtHandler &grid)
+{
+    const int n = velocity[0][0][0].nr;
+    auto result = librpa_int::make_headwing_velocity(
+        static_cast<int>(velocity.size()), static_cast<int>(velocity[0].size()), n, n, grid, nullptr);
+    result.fill([&](int spin, int ik, int axis, int upper, int lower)
+                { return velocity[spin][ik][axis](upper, lower); });
+    return result;
 }
 
 // Complete nonorthogonal SOC frames. The reference below acts directly on
@@ -2251,7 +2263,7 @@ void test_ibz_soc_wfc_velocity_matches_nonorthogonal_ao_oracle()
 
         const auto velocity = ibz_soc_band_velocity(0.01);
         const auto restored_velocity = librpa_int::rotate_headwing_velocity_to_kstar_member(
-            ctx, member, velocity, 4, antiunitary);
+            ctx, member, velocity, antiunitary);
         const std::array<int, 3> input_axis{1, 2, 0};
         for (int alpha = 0; alpha != 3; ++alpha)
         {
@@ -2472,7 +2484,8 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
             if (route == InputRoute::StarWeighted)
                 reduced.normalize_ibz_star_weighted_occupations();
             if (route == InputRoute::FullCache)
-                reduced.set_direct_full_bz_headwing_inputs(full_velocity, full_mf, {{0}, {1, 2}});
+                reduced.set_direct_full_bz_headwing_inputs(
+                    distribute_velocity(full_velocity, blacs_h), full_mf, {{0}, {1, 2}});
             assert(reduced.has_direct_full_bz_headwing_inputs() ==
                    (route == InputRoute::FullCache));
             for (int source_ik = 0; source_ik != 2; ++source_ik)
@@ -2550,9 +2563,9 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
         }
         if (test_wing)
         {
-            // A complete BZ with single-member stars needs no reconstruction.
-            // Feed genuinely distributed complex AO/band blocks without a
-            // separate full-BZ cache, as in the collinear shrink-wing driver.
+            // Feed genuinely distributed complex AO/band blocks without a separate
+            // full-BZ cache, as in the collinear shrink-wing driver. A complete BZ with
+            // single-member stars needs no reconstruction; the IBZ sources do.
             SymmetryContext full_ctx = ctx;
             full_ctx.kstars.clear();
             full_ctx.kstar_grid_mapping.clear();
@@ -2565,67 +2578,79 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
                 full_ctx.kstars.push_back(star);
                 full_ctx.kstar_grid_mapping.push_back({ik, ik, {star.k_ibz}});
             }
-            KPointBlacsParallelContext kctx(
-                KPointBlacsProcessShape(1, librpa_int::get_mpi_size(MPI_COMM_WORLD), true),
-                MPI_COMM_WORLD, 3);
-            const auto desc_wfc = kctx.create_array_desc(2, 4, 1, 1);
-            MeanField distributed_mf = full_mf;
-            for (int ik = 0; ik != 3; ++ik)
-                for (int spinor = 0; spinor != 2; ++spinor)
-                {
-                    const auto &source = full_mf.get_eigenvectors()[0][spinor][ik];
-                    ComplexMatrix local(desc_wfc.n_loc(), desc_wfc.m_loc(), false);
-                    for (int band = 0; band != desc_wfc.n_loc(); ++band)
-                        for (int ao = 0; ao != desc_wfc.m_loc(); ++ao)
-                            local(band, ao) =
-                                source(desc_wfc.indx_l2g_c(band), desc_wfc.indx_l2g_r(ao));
-                    distributed_mf.get_eigenvectors()[0][spinor][ik] = std::move(local);
-                }
-            diele_func distributed(distributed_mf, full_velocity, full_pbc.kfrac_list, basis_wfc,
-                                   basis_abf, frequencies, 2, 4, 1, 2, full_pbc,
-                                   librpa_int::global::mpi_comm_global_h, blacs_h, true, &kctx,
-                                   &desc_wfc);
-            distributed.use_soc = distributed.use_symmetry = true;
-            distributed.set_symmetry_context(full_ctx);
-            distributed.atom_nw = basis_wfc.get_atom_nb_map();
-            distributed.coord_frac = full_ctx.input_coord_frac;
-            assert(!distributed.has_direct_full_bz_headwing_inputs());
-            distributed.init(0.0, empty_vq);
-            distributed.cal_head();
-            distributed.cal_wing(cs, 0.0, empty_vq);
-            double distributed_error = 0.0;
-            for (std::size_t frequency = 0; frequency != frequencies.size(); ++frequency)
+            const int n_ranks = librpa_int::get_mpi_size(MPI_COMM_WORLD);
+            for (const auto &[reduced, n_groups] : std::vector<std::pair<bool, int>>{
+                     {false, 1}, {true, 1}, {true, std::min(2, n_ranks)}})
             {
-                const auto &head = distributed.get_head_tensors()[frequency];
-                const auto &wing = distributed.get_wing_auxiliary()[frequency];
-                for (int alpha = 0; alpha != 3; ++alpha)
+                const int nk = reduced ? 2 : 3;
+                const auto &pbc = reduced ? ibz_pbc : full_pbc;
+                const auto &context = reduced ? ctx : full_ctx;
+                KPointBlacsParallelContext kctx(
+                    KPointBlacsProcessShape(n_groups, n_ranks / n_groups, true), MPI_COMM_WORLD, nk);
+                const auto desc_wfc = kctx.create_array_desc(2, 4, 1, 1);
+                MeanField distributed_mf = reduced ? ibz_mf : full_mf;
+                for (int ik = 0; ik != nk; ++ik)
+                    for (int spinor = 0; spinor != 2; ++spinor)
+                    {
+                        const auto &source = full_mf.get_eigenvectors()[0][spinor][ik];
+                        ComplexMatrix local(desc_wfc.n_loc(), desc_wfc.m_loc(), false);
+                        for (int band = 0; band != desc_wfc.n_loc(); ++band)
+                            for (int ao = 0; ao != desc_wfc.m_loc(); ++ao)
+                                local(band, ao) =
+                                    source(desc_wfc.indx_l2g_c(band), desc_wfc.indx_l2g_r(ao));
+                        auto &stored = distributed_mf.get_eigenvectors()[0][spinor];
+                        if (kctx.owns_kpoint(ik))
+                            stored[ik] = std::move(local);
+                        else
+                            stored.erase(ik);
+                    }
+                diele_func distributed(distributed_mf, reduced ? ibz_velocity : full_velocity,
+                                       pbc.kfrac_list, basis_wfc,
+                                       basis_abf, frequencies, 2, 4, 1, 2, pbc,
+                                       librpa_int::global::mpi_comm_global_h, blacs_h, true, &kctx,
+                                       &desc_wfc);
+                distributed.use_soc = distributed.use_symmetry = true;
+                distributed.set_symmetry_context(context);
+                distributed.atom_nw = basis_wfc.get_atom_nb_map();
+                distributed.coord_frac = context.input_coord_frac;
+                assert(!distributed.has_direct_full_bz_headwing_inputs());
+                distributed.init(0.0, empty_vq);
+                distributed.cal_head();
+                distributed.cal_wing(cs, 0.0, empty_vq);
+                double distributed_error = 0.0;
+                for (std::size_t frequency = 0; frequency != frequencies.size(); ++frequency)
                 {
-                    for (int beta = 0; beta != 3; ++beta)
-                        distributed_error = std::max(
-                            distributed_error,
-                            std::abs(head(alpha, beta) - full_head[frequency](alpha, beta)));
-                    for (int mu = 0; mu != 2; ++mu)
-                        distributed_error =
-                            std::max(distributed_error,
-                                     std::abs(wing(mu, alpha) - full_wing[frequency](mu, alpha)));
+                    const auto &head = distributed.get_head_tensors()[frequency];
+                    const auto &wing = distributed.get_wing_auxiliary()[frequency];
+                    for (int alpha = 0; alpha != 3; ++alpha)
+                    {
+                        for (int beta = 0; beta != 3; ++beta)
+                            distributed_error = std::max(
+                                distributed_error,
+                                std::abs(head(alpha, beta) - full_head[frequency](alpha, beta)));
+                        for (int mu = 0; mu != 2; ++mu)
+                            distributed_error =
+                                std::max(distributed_error,
+                                         std::abs(wing(mu, alpha) - full_wing[frequency](mu, alpha)));
+                    }
                 }
+                distributed.wing_mu_to_lambda(sqrt_v, sqrt_desc, 2);
+                for (std::size_t frequency = 0; frequency != frequencies.size(); ++frequency)
+                {
+                    const auto expected = full.get_rpa_chi0v_wing(frequency);
+                    const auto actual = distributed.get_rpa_chi0v_wing(frequency);
+                    for (int row = 0; row != expected.nr(); ++row)
+                        for (int col = 0; col != expected.nc(); ++col)
+                            distributed_error = std::max(
+                                distributed_error, std::abs(actual(row, col) - expected(row, col)));
+                }
+                MPI_Allreduce(MPI_IN_PLACE, &distributed_error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                if (librpa_int::global::mpi_comm_global_h.is_root())
+                    std::cout << "SOC k-BLACS symmetry error, " << (reduced ? "IBZ" : "full BZ") << ", "
+                              << n_groups << " k groups: " << distributed_error << std::endl;
+                assert(distributed_error < 2e-11);
+                maximum_error = std::max(maximum_error, distributed_error);
             }
-            distributed.wing_mu_to_lambda(sqrt_v, sqrt_desc, 2);
-            for (std::size_t frequency = 0; frequency != frequencies.size(); ++frequency)
-            {
-                const auto expected = full.get_rpa_chi0v_wing(frequency);
-                const auto actual = distributed.get_rpa_chi0v_wing(frequency);
-                for (int row = 0; row != expected.nr(); ++row)
-                    for (int col = 0; col != expected.nc(); ++col)
-                        distributed_error = std::max(
-                            distributed_error, std::abs(actual(row, col) - expected(row, col)));
-            }
-            MPI_Allreduce(MPI_IN_PLACE, &distributed_error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-            if (librpa_int::global::mpi_comm_global_h.is_root())
-                std::cout << "SOC full-BZ k-BLACS single-member symmetry error: "
-                          << distributed_error << std::endl;
-            assert(distributed_error < 2e-11);
-            maximum_error = std::max(maximum_error, distributed_error);
         }
         if (!change_degenerate_gauge)
             for (std::size_t frequency = 0; frequency != frequencies.size(); ++frequency)
@@ -5222,12 +5247,13 @@ void test_velocity_setters_invalidate_native_headwing_frame()
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
         ds->native_velocity.blocks.resize(1);
+        ds->native_velocity.native = true;
         ds->headwing_full_bz_ready = true;
     };
     const auto check_cleared = [&](const char *label)
     {
         if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            !ds->native_velocity.empty())
+            ds->native_velocity.native)
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -5261,12 +5287,13 @@ void test_input_setters_invalidate_native_headwing_frame()
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
         ds->native_velocity.blocks.resize(1);
+        ds->native_velocity.native = true;
         ds->headwing_full_bz_ready = true;
     };
     const auto check_cleared = [&](const char *label)
     {
         if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            !ds->native_velocity.empty())
+            ds->native_velocity.native)
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -5303,6 +5330,7 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
     ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
     ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
     ds->native_velocity.blocks.resize(1);
+    ds->native_velocity.native = true;
     ds->headwing_full_bz_ready = true;
 
     auto *c_handler = const_cast<LibrpaHandler *>(handler.get_c_handler());
@@ -5320,7 +5348,7 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
     if (!rejected_incomplete_controls)
         throw std::runtime_error("librpa_create_qsgw_task accepted missing controls");
     if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-        !ds->native_velocity.empty())
+        ds->native_velocity.native)
         throw std::runtime_error("librpa_create_qsgw_task kept the native head/wing frame");
 }
 
@@ -5438,17 +5466,15 @@ void test_native_optical_uses_handler_communicator()
                 }
         }
 
-        // The replicated velocity of the file and QSGW routes gives the same wing.
-        librpa_int::velocity_matrix_t replicated;
-        librpa_int::initialize_velocity_matrix(replicated, 1, 1, 2);
+        // A velocity set through the API gives the same wing.
+        std::vector<std::complex<double>> packed_velocity(12);
         for (int axis = 0; axis != 3; ++axis)
         {
-            replicated[0][0][axis](0, 1) = std::complex<double>{0.0, -1.0} * dipole[axis];
-            replicated[0][0][axis](1, 0) = std::conj(replicated[0][0][axis](0, 1));
+            const auto v01 = std::complex<double>{0.0, -1.0} * dipole[axis];
+            packed_velocity[4 * axis + 1] = v01;
+            packed_velocity[4 * axis + 2] = std::conj(v01);
         }
-        ds->p_headwing.reset();
-        ds->native_velocity = {};
-        ds->velocity_matrix = replicated;
+        handler.set_velocity_matrix_packed(1, 1, 2, packed_velocity.data());
         librpa_int::initialize_ds_headwing(*ds, opts, true);
         check_wing();
 
@@ -5468,7 +5494,7 @@ void test_native_optical_uses_handler_communicator()
         ds->p_headwing->set_symmetry_context(context);
         ds->p_headwing->use_symmetry = true;
         ds->p_headwing->atom_nw = {{0, 2}};
-        ds->p_headwing->set_direct_full_bz_headwing_inputs(replicated, ds->mf, {{0}});
+        ds->p_headwing->set_direct_full_bz_headwing_inputs(ds->native_velocity, ds->mf, {{0}});
         ds->p_headwing->cal_wing(ds->cs_data, 0.0, ds->vq);
         check_wing();
     }

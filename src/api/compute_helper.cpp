@@ -146,19 +146,10 @@ LibrpaOpticalResult *librpa_get_optical_result(const LibrpaHandler *h)
     std::unique_ptr<LibrpaOpticalResult, decltype(&librpa_delete_optical_result)> result(
         new LibrpaOpticalResult{}, librpa_delete_optical_result);
     auto &view = *result;
-    std::vector<double> velocity, head, wing;
+    std::vector<double> head, wing;
     view.n_spins = ds->mf.get_n_spins();
     view.n_kpoints = ds->mf.get_n_kpoints();
     view.n_states = ds->mf.get_n_states();
-    for (const auto &spin : ds->velocity_matrix)
-        for (const auto &k : spin)
-            for (const auto &axis : k)
-                for (int row = 0; row < axis.nr; ++row)
-                    for (int column = 0; column < axis.nc; ++column)
-                    {
-                        velocity.push_back(axis(row, column).real());
-                        velocity.push_back(axis(row, column).imag());
-                    }
     const auto &frequencies = ds->p_headwing->get_frequency_nodes();
     view.n_frequencies = frequencies.size();
     const auto &heads = ds->p_headwing->get_head_tensors();
@@ -175,7 +166,6 @@ LibrpaOpticalResult *librpa_get_optical_result(const LibrpaHandler *h)
         view.wing_columns = wings.front().nc();
         for (const auto &matrix : wings) append_matrix(wing, matrix);
     }
-    view.velocity_ri = copy_optical_buffer(velocity);
     view.frequencies_ha = copy_optical_buffer(frequencies);
     view.head_ri = copy_optical_buffer(head);
     view.wing_ri = copy_optical_buffer(wing);
@@ -191,7 +181,6 @@ LibrpaOpticalView librpa_get_optical_view(const LibrpaOpticalResult *result)
 void librpa_delete_optical_result(LibrpaOpticalResult *result)
 {
     if (!result) return;
-    delete[] result->velocity_ri;
     delete[] result->frequencies_ha;
     delete[] result->head_ri;
     delete[] result->wing_ri;
@@ -292,7 +281,7 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
     const auto &opts = *p_opts;
     // Velocity, frame and optical object belong to the inputs that built them.
     ds->invalidate_native_headwing_frame();
-    ds->velocity_matrix.clear();
+    ds->native_velocity = {};
 
     const SymmetryContext *symmetry = nullptr;
     collective_all_stage(

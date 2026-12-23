@@ -493,8 +493,8 @@ void read_headwing_input(const string &dir_path, bool need_wing,
 
     auto pds = librpa_int::api::get_dataset_instance(driver::h.get_c_handler());
     auto &mf = pds->mf;
-    auto &velocity_matrix = pds->velocity_matrix;
-    velocity_matrix.clear();
+    auto &velocity = pds->native_velocity;
+    velocity = {};
     const int scf_nk = mf.get_n_kpoints();
     if (static_cast<int>(pds->pbc.kfrac_list.size()) != scf_nk)
     {
@@ -535,9 +535,20 @@ void read_headwing_input(const string &dir_path, bool need_wing,
     auto bundle_ctx = driver_reader_context();
     bundle_ctx.params.prefix_eigvecs_scf = "KS_eigenvector";
 
+    // The QSGW band rotation and interband preparation, and the diagnostic output, use
+    // all band pairs.
+    const bool all_pairs = should_output(LIBRPA_VERBOSE_DEBUG) ||
+                           driver::driver_params.qsgw_headwing_velocity == "rotate_reference" ||
+                           driver::driver_params.constants_choice == "aims";
+    const auto prepare_velocity = [&]
+    {
+        velocity = make_headwing_velocity(
+            mf, pds->blacs_h, use_kpara_eigvec ? &pds->scfk_blacs_ctxt : nullptr, all_pairs);
+    };
+
     const auto &active_kfrac_list = pds->pbc.kfrac_list;
     std::vector<Vector3_Order<double>> kfrac_bundle;
-    velocity_matrix_t direct_full_bz_velocity;
+    DistributedVelocity direct_full_bz_velocity;
     MeanField direct_full_bz_wfc;
     std::vector<std::vector<int>> direct_full_bz_velocity_member_source_ik;
     int n_basis = 0;
@@ -638,8 +649,8 @@ void read_headwing_input(const string &dir_path, bool need_wing,
         }
         if (direct_headwing_kblacs_2d)
             pds->mark_eigvecs_kpara_2d_ready();
-        read_velocity(bundle_velocity, mf, velocity_matrix, source_to_target_ik,
-                      static_cast<int>(kfrac_bundle.size()));
+        prepare_velocity();
+        read_velocity(bundle_velocity, velocity, source_to_target_ik);
         if (n_basis != mf.get_n_aos() || n_states != mf.get_n_states() ||
             n_spin != mf.get_n_spins())
         {
@@ -655,17 +666,16 @@ void read_headwing_input(const string &dir_path, bool need_wing,
         n_states = mf.get_n_states();
         n_spin = mf.get_n_spins();
 
+        prepare_velocity();
         const string input_path = path_as_directory(dir_path);
         if (driver::driver_params.input_preset == "abacus" ||
             driver::driver_params.input_preset == "abacus-legacy")
         {
-            read_velocity_abacus(mf, input_path, driver::driver_params.prefix_velocity,
-                                velocity_matrix);
+            read_velocity_abacus(input_path, driver::driver_params.prefix_velocity, velocity);
         }
         else if (driver::driver_params.input_preset == "fhi-aims")
         {
-            read_velocity_aims(mf, input_path, driver::driver_params.prefix_velocity,
-                               velocity_matrix);
+            read_velocity_aims(input_path, driver::driver_params.prefix_velocity, velocity);
         }
         else
         {
@@ -705,7 +715,14 @@ void read_headwing_input(const string &dir_path, bool need_wing,
             throw std::runtime_error(
                 "Failed to read full-BZ head/wing bundle eigenvectors from " + bundle_dir);
         }
-        read_velocity(bundle_velocity, full_bz_headwing_mf, direct_full_bz_velocity);
+        // Keep the k-star members of the IBZ points of this rank.
+        direct_full_bz_velocity.pairs = velocity.pairs;
+        direct_full_bz_velocity.n_lower = velocity.n_lower;
+        for (const int ik_ibz : velocity.kpoints)
+            for (const int ik_source : direct_full_bz_velocity_member_source_ik[ik_ibz])
+                direct_full_bz_velocity.kpoints.push_back(ik_source);
+        direct_full_bz_velocity.allocate(mf.get_n_spins(), static_cast<int>(kfrac_bundle.size()));
+        read_velocity(bundle_velocity, direct_full_bz_velocity);
         direct_full_bz_wfc = std::move(full_bz_headwing_mf);
         librpa_int::global::lib_printf_root(
             "Head/wing symmetry: use direct full-BZ bundle WFC and velocity for %zu k-star members.\n",
@@ -723,10 +740,11 @@ void read_headwing_input(const string &dir_path, bool need_wing,
         require_symmetry_shell_layouts(*pds, "analytic head/wing");
     }
     pds->p_headwing = std::make_unique<diele_func>(
-        mf, velocity_matrix, pds->pbc.kfrac_list, pds->basis_wfc, headwing_basis_aux, freqs,
+        mf, velocity_matrix_t{}, pds->pbc.kfrac_list, pds->basis_wfc, headwing_basis_aux, freqs,
         n_basis, n_states, n_spin, headwing_basis_aux.nb_total, pds->pbc, pds->comm_h,
         pds->blacs_h, use_kpara_eigvec, &pds->scfk_blacs_ctxt,
         &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb : pds->desc_wfc_kb_full));
+    pds->p_headwing->set_distributed_velocity(velocity);
     const bool use_strict_2d = driver::get_bool(driver::opts.use_2d_dielectric);
     if (use_strict_2d)
     {
@@ -1701,39 +1719,25 @@ int read_eigenvector_kblacs_2d(const std::string &dir_path, librpa_int::MeanFiel
         ctx, dir_path, mf, use_spinor_wfc, kblacs_ctxt, desc_wfc, source_to_target_ik, text_order);
 }
 
-void read_velocity(const string &file_path, int n_spins, int n_kpoints, int n_states,
-                   velocity_matrix_t &velocity)
+void read_velocity(const string &file_path, librpa_int::DistributedVelocity &velocity,
+                   const std::vector<int> &source_to_target_ik)
 {
     auto ctx = driver_reader_context();
-    return librpa::reader::read_velocity(ctx, file_path, n_spins, n_kpoints, n_states, velocity);
+    return librpa::reader::read_velocity(ctx, file_path, velocity, source_to_target_ik);
 }
 
-void read_velocity(const string &file_path, const MeanField &mf, velocity_matrix_t &velocity)
+void read_velocity_abacus(const std::string &dir_path, const std::string &file_prefix,
+                          librpa_int::DistributedVelocity &velocity)
 {
     auto ctx = driver_reader_context();
-    return librpa::reader::read_velocity(ctx, file_path, mf, velocity);
+    return librpa::reader::read_velocity_abacus(ctx, dir_path, file_prefix, velocity);
 }
 
-void read_velocity(const string &file_path, const MeanField &mf, velocity_matrix_t &velocity,
-                   const std::vector<int> &source_to_target_ik, int source_n_kpoints)
+void read_velocity_aims(const std::string &file_path, const std::string &file_prefix,
+                        librpa_int::DistributedVelocity &velocity)
 {
     auto ctx = driver_reader_context();
-    return librpa::reader::read_velocity(ctx, file_path, mf, velocity, source_to_target_ik,
-                                         source_n_kpoints);
-}
-
-void read_velocity_abacus(const MeanField &mf, const std::string &dir_path,
-                          const std::string &file_prefix, velocity_matrix_t &velocity)
-{
-    auto ctx = driver_reader_context();
-    return librpa::reader::read_velocity_abacus(ctx, mf, dir_path, file_prefix, velocity);
-}
-
-void read_velocity_aims(const MeanField &mf, const std::string &file_path,
-                        const std::string &file_prefix, velocity_matrix_t &velocity)
-{
-    auto ctx = driver_reader_context();
-    return librpa::reader::read_velocity_aims(ctx, mf, file_path, file_prefix, velocity);
+    return librpa::reader::read_velocity_aims(ctx, file_path, file_prefix, velocity);
 }
 
 void read_bz_sampling(const std::string &file_path)

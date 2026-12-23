@@ -308,8 +308,7 @@ void librpa_prepare_native_velocity(LibrpaHandler *h, const LibrpaOptions *optio
                                     int prepare_optical);
 
 /** As above for operators whose nonzeros are already spread over the ranks. No
- * rank needs a dense operator. Both forms keep the velocity distributed, so
- * LibrpaOpticalResult.velocity_ri is null after them.
+ * rank needs a dense operator. Both forms keep the velocity distributed.
  */
 void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOptions *options,
                                                 const LibrpaDistributedVelocityInput *local_input,
@@ -322,8 +321,8 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
  * and remain valid until that original result is deleted, including after the
  * handler is changed or destroyed. Empty arrays have null pointers.
  *
- * Complex arrays are row-major, interleaved [real,imag]. Velocity is
- * [n_spins][n_kpoints][3][n_states][n_states][2], in Hartree*Bohr;
+ * Complex arrays are row-major, interleaved [real,imag]. velocity_ri is
+ * always null: the velocity stays distributed over the MPI ranks.
  * frequencies_ha contains n_frequencies imaginary-frequency nodes in Hartree.
  * Head and wing are [n_frequencies][rows][columns][2], with their respective
  * dimensions below. Head is dimensionless; the auxiliary-basis wing uses

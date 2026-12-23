@@ -4,6 +4,7 @@
 #include <complex>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -95,14 +96,46 @@ struct DistributedVelocity
     std::vector<int> kpoints;
     //! [spin][k][axis](local upper, local lower) in Ha Bohr; empty for other k points.
     velocity_matrix_t blocks;
+    //! Differentiated from H, S and r on the full mesh, so it is dropped with these inputs.
+    bool native = false;
 
     bool empty() const { return blocks.empty(); }
+    //! Zero blocks for the k points of this rank.
+    void allocate(int n_spins, int n_kpoints);
+    //! Set the local elements to element(spin, k, axis, upper, lower).
+    template <typename Element>
+    void fill(const Element &element)
+    {
+        for (int spin = 0; spin != static_cast<int>(blocks.size()); ++spin)
+            for (const int ik : kpoints)
+                for (int axis = 0; axis != 3; ++axis)
+                {
+                    auto &block = blocks[spin][ik][axis];
+                    for (int row = 0; row != block.nr; ++row)
+                        for (int column = 0; column != block.nc; ++column)
+                            block(row, column) = element(spin, ik, axis, pairs.indx_l2g_c(row),
+                                                         pairs.indx_l2g_r(column));
+                }
+    }
 };
 
 //! Layout of the wing charge vertex on a k-group grid or on the world grid.
 ArrayDesc headwing_pair_desc(int n_states, const BlacsCtxtHandler &grid, bool kpoint_groups);
 //! One more than the highest band that can be the lower state of a transition.
-int headwing_lower_band_count(const MeanField &mf);
+int headwing_lower_band_count(const MeanField &mf, double occupied = 1.0e-12);
+//! Zero velocity on the k-group grids, or on world_grid if kpoint_groups is null.
+DistributedVelocity make_headwing_velocity(int n_spins, int n_kpoints, int n_states, int n_lower,
+                                           const BlacsCtxtHandler &world_grid,
+                                           const KPointBlacsParallelContext *kpoint_groups);
+//! As above for the transitions of mf, or for complete band matrices with all_pairs.
+DistributedVelocity make_headwing_velocity(const MeanField &mf, const BlacsCtxtHandler &world_grid,
+                                           const KPointBlacsParallelContext *kpoint_groups,
+                                           bool all_pairs = false);
+//! Collective over world_grid. Move a velocity to the k-group grids, or to
+//! world_grid if kpoint_groups is null.
+DistributedVelocity redistribute_velocity(const DistributedVelocity &velocity,
+                                          const BlacsCtxtHandler &world_grid,
+                                          const KPointBlacsParallelContext *kpoint_groups);
 //! Collective diagnostic: one band matrix on the root rank, empty elsewhere.
 //! Pairs that are not stored are zero.
 ComplexMatrix gather_velocity(const DistributedVelocity &velocity, int spin, int ik, int axis,
@@ -145,7 +178,6 @@ std::array<ComplexMatrix, 3> rotate_headwing_velocity_to_kstar_member(
     const SymmetryContext &ctx,
     const SymmetryKStarMember &member,
     const std::array<ComplexMatrix, 3> &velocity_ibz,
-    int n_bands,
     bool use_time_reversal);
 std::array<ComplexMatrix, 3> direct_full_bz_velocity_for_kstar_member(
     const velocity_matrix_t &velocity_full,
@@ -272,9 +304,8 @@ private:
     const PeriodicBoundaryData &pbc_;
     const AtomicBasis &atomic_basis_wfc_;
     const AtomicBasis &atomic_basis_abf_;
-    const velocity_matrix_t &velocity_;
-    const DistributedVelocity *distributed_velocity_ = nullptr;
-    velocity_matrix_t direct_full_bz_velocity_;
+    std::shared_ptr<const DistributedVelocity> velocity_;
+    DistributedVelocity direct_full_bz_velocity_;
     MeanField direct_full_bz_wfc_;
     std::vector<std::vector<int>> direct_full_bz_velocity_member_source_ik_;
     const MpiCommHandler &comm_h;
@@ -322,8 +353,10 @@ public:
     std::map<atom_t, size_t> atom_nw;
     std::map<atom_t, std::array<double, 3>> coord_frac;
     void set_symmetry_context(const SymmetryContext &ctx) { symmetry_context_ = &ctx; }
+    //! velocity_full holds the k-star members of the k points of this rank, in
+    //! the pair layout of the head/wing velocity.
     void set_direct_full_bz_headwing_inputs(
-        velocity_matrix_t velocity_full,
+        DistributedVelocity velocity_full,
         MeanField wfc_full,
         std::vector<std::vector<int>> member_source_ik)
     {
@@ -336,11 +369,11 @@ public:
         return !direct_full_bz_velocity_.empty() && direct_full_bz_wfc_.initialized();
     }
 
-    //! Use distributed full-BZ blocks instead of the replicated constructor input.
-    //! The caller keeps them alive as long as this object.
+    //! Use distributed blocks instead of the constructor input. The caller keeps
+    //! them alive as long as this object.
     void set_distributed_velocity(const DistributedVelocity &velocity)
     {
-        distributed_velocity_ = &velocity;
+        velocity_ = std::shared_ptr<const DistributedVelocity>(std::shared_ptr<void>(), &velocity);
     }
 
     // Public access to the head/wing mean-field copy for driver-side validation
@@ -352,6 +385,8 @@ public:
     void normalize_ibz_star_weighted_occupations();
 
 public:
+    //! velocity holds complete band matrices on every rank; only the local blocks
+    //! are kept. It is empty if set_distributed_velocity follows.
     diele_func(const MeanField &mf, const velocity_matrix_t &velocity,
                const std::vector<Vector3_Order<double>> &kfrac,
                const AtomicBasis &atomic_basis_wfc,
@@ -374,7 +409,6 @@ public:
           pbc_(pbc),
           atomic_basis_wfc_(atomic_basis_wfc),
           atomic_basis_abf_(atomic_basis_abf),
-          velocity_(velocity),
           comm_h(comm_h_in),
           blacs_h(blacs_h_in),
           symmetry_context_(nullptr),
@@ -409,6 +443,7 @@ public:
                     "k-parallel head/wing wave-function descriptor is inconsistent");
             }
         }
+        if (!velocity.empty()) store_velocity(velocity);
     };
     ~diele_func(){};
     void init(double coulomb_eigen_threshold, const atpair_k_cplx_mat_t &Vq);
@@ -417,18 +452,19 @@ public:
     void cal_head();
 
 private:
-    //! Storage position of v(upper, lower). False if another rank holds it.
-    bool locate_velocity(int lower, int upper, int &row, int &column) const
-    {
-        row = upper;
-        column = lower;
-        if (distributed_velocity_ == nullptr) return true;
-        if (lower >= distributed_velocity_->n_lower) return false;
-        row = distributed_velocity_->pairs.indx_g2l_c(upper);
-        column = distributed_velocity_->pairs.indx_g2l_r(lower);
-        return row >= 0 && column >= 0;
-    }
+    void store_velocity(const velocity_matrix_t &velocity);
     void check_velocity_dimensions() const;
+    // Add the local transitions of one k point to the head. velocity holds three
+    // blocks in the layout of velocity_.
+    void add_head_transitions(int ispin, int ik, const ComplexMatrix *velocity,
+                              double occupation_scale,
+                              std::array<std::complex<double>, 9> &head_k_iomega0);
+    // As above for the wing of one auxiliary function with charge vertex C_mnk.
+    void add_wing_transitions(int ispin, int ik, const ComplexMatrix *velocity,
+                              const matrix_m<std::complex<double>> &C_mnk,
+                              double occupation_scale, int n_kpoints_bz,
+                              std::complex<double> *wing_mu_for_mu,
+                              std::complex<double> *wing_mu_iomega0_for_mu) const;
     // Full-BZ head summation (the historical path, now also used as the fallback
     // when symmetry restoration is unavailable). Expects wg indexed as wg(ik, ib).
     void cal_head_full_bz();
@@ -468,9 +504,6 @@ public:
     // diagonalize Vq(q=0)
     void get_Xv(double coulomb_eigen_threshold,
                 const librpa_int::atpair_k_cplx_mat_t &Vq);  // diagonalize Vq(q=0)
-    std::complex<double> compute_wing(const int alpha, const int iomega, const int mu, const int ik,
-                                      const int ispin, const ArrayDesc &desc_nband_nband,
-                                      const matrix_m<complex<double>> &C_nband_nband);
     // std::complex<double> compute_Cs_ij2mn(int mu, int m, int n, int ik);
     // std::complex<double> compute_Cijk(const librpa_int::Cs_LRI &Cs_data, int mu, int I, int i,
     // int J, int j, int ik); transform wing from ABF to Coulomb representation

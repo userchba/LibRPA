@@ -101,30 +101,15 @@ void driver::prepare_crpa_optical_velocity()
         prepare_g0w0_native_velocity(false);
         return;
     }
-    int n_spins, n_kpoints, n_states, n_aos, n_spinor;
-    librpa_get_meanfield_dimensions(h.get_c_handler(), 0, &n_spins, &n_kpoints, &n_states,
-                                     &n_aos, &n_spinor);
     const auto &name = driver_params.prefix_velocity;
     const auto path = librpa_int::is_absolute_path(name)
                           ? name
                           : librpa_int::join_path(driver_params.input_dir, name);
-    collective_all_stage(
-        librpa_int::global::mpi_comm_global_h, "cRPA optical velocity input",
-        [&]
-        {
-            std::vector<std::vector<std::vector<librpa_int::ComplexMatrix>>> velocity;
-            read_velocity(path, n_spins, n_kpoints, n_states,
-                          velocity);
-            std::vector<std::complex<double>> packed;
-            for (const auto &spin : velocity)
-                for (const auto &k : spin)
-                    for (const auto &axis : k)
-                        for (int row = 0; row < axis.nr; ++row)
-                            for (int column = 0; column < axis.nc; ++column)
-                                packed.push_back(axis(row, column));
-            h.set_velocity_matrix_packed(n_spins, n_kpoints, n_states,
-                                         packed.data());
-        });
+    const auto ds = librpa_int::api::get_dataset_instance(h);
+    ds->invalidate_native_headwing_frame();
+    ds->native_velocity = librpa_int::make_headwing_velocity(
+        ds->mf, ds->blacs_h, get_bool(opts.use_kpara_scf_eigvec) ? &ds->scfk_blacs_ctxt : nullptr);
+    read_velocity(path, ds->native_velocity);
 }
 
 // Collective. Root holds one band matrix at a time.
@@ -132,7 +117,6 @@ static void write_g0w0_velocity_diagnostics(const librpa_int::MpiCommHandler &co
 {
     using namespace librpa_int;
     const auto ds = api::get_dataset_instance(driver::h);
-    const auto &native = ds->native_velocity;
     std::ofstream output;
     if (comm.is_root())
     {
@@ -152,9 +136,7 @@ static void write_g0w0_velocity_diagnostics(const librpa_int::MpiCommHandler &co
                                    : k;
             for (int axis = 0; axis < 3; ++axis)
             {
-                const auto matrix = native.empty()
-                                        ? ds->velocity_matrix.at(spin).at(k).at(axis)
-                                        : gather_velocity(native, spin, source, axis, comm);
+                const auto matrix = gather_velocity(ds->native_velocity, spin, source, axis, comm);
                 if (!comm.is_root()) continue;
                 for (int row = 0; row < matrix.nr; ++row)
                     for (int column = 0; column < matrix.nc; ++column)

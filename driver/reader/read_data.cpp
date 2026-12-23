@@ -10,6 +10,7 @@
 #include "reader_coulomb.h"
 #include "reader_structure.h"
 #include "bz_full_kmap.h"
+#include "word_index.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cerrno>
@@ -24,12 +26,15 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <ios>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -859,43 +864,17 @@ int check_velocity_file_version(const std::string &file_path)
                              " in " + file_path);
 }
 
-std::size_t velocity_hit_index(const int is, const int ik, const int ia, const int n_kpoints)
-{
-    return (librpa_int::as_size(is) * librpa_int::as_size(n_kpoints) + librpa_int::as_size(ik)) *
-               3 +
-           librpa_int::as_size(ia);
-}
+// Stored (spin, target k, axis) blocks that the input files provide.
+using VelocityHits = std::set<std::array<int, 3>>;
 
-void check_velocity_target_hits(const std::vector<int> &target_hits, const int n_spins,
-                                const int n_kpoints)
+// Keep the local columns of elements [0, n_lower) of one row, in atomic units.
+void store_velocity_row(const DistributedVelocity &velocity, librpa_int::ComplexMatrix &block,
+                        const int row, const std::complex<double> *values)
 {
-    for (int is = 0; is != n_spins; ++is)
-    {
-        for (int ik = 0; ik != n_kpoints; ++ik)
-        {
-            for (int ia = 0; ia != 3; ++ia)
-            {
-                if (target_hits[velocity_hit_index(is, ik, ia, n_kpoints)] == 0)
-                {
-                    throw std::logic_error(
-                        "velocity_matrix is missing a selected head/wing k-point");
-                }
-            }
-        }
-    }
-}
-
-void validate_velocity_dimensions(const std::string &file_path, int target_spins, int target_kpoints, int target_states,
-                                  const int n_spins, const int n_bands)
-{
-    if (n_spins != target_spins || n_bands != target_states)
-    {
-        std::stringstream ss;
-        ss << "velocity_matrix dimensions are inconsistent with meanfield: velocity=(" << n_spins
-           << "," << n_bands << "), meanfield=(" << target_spins << "," << target_kpoints
-           << "," << target_states << "), file=" << file_path;
-        throw std::logic_error(ss.str());
-    }
+    using librpa_int::ANG2BOHR;
+    using librpa_int::HA2EV;
+    for (int column = 0; column != block.nc; ++column)
+        block(row, column) = ANG2BOHR * values[velocity.pairs.indx_l2g_r(column)] / HA2EV;
 }
 
 std::vector<std::string> discover_velocity_binary_v1_files(const string &file_path)
@@ -907,14 +886,10 @@ std::vector<std::string> discover_velocity_binary_v1_files(const string &file_pa
     return files;
 }
 
-void read_velocity_binary_v1_file(const string &file_path, int target_spins, int target_kpoints, int target_states,
-                                  velocity_matrix_t &velocity,
-                                  const std::vector<int> &source_to_target_ik,
-                                  std::vector<int> &target_hits)
+void read_velocity_binary_v1_file(const librpa_int::MpiCommHandler &comm, const string &file_path,
+                                  DistributedVelocity &velocity,
+                                  const std::vector<int> &source_to_target_ik, VelocityHits &hits)
 {
-    using librpa_int::ANG2BOHR;
-    using librpa_int::HA2EV;
-
     std::ifstream infile(file_path, std::ios::in | std::ios::binary);
     if (!infile.good()) throw std::logic_error("Failed to open velocity_matrix file " + file_path);
 
@@ -939,7 +914,16 @@ void read_velocity_binary_v1_file(const string &file_path, int target_spins, int
         throw std::logic_error("Invalid velocity_matrix v1 header in " + file_path);
     }
 
-    validate_velocity_dimensions(file_path, target_spins, target_kpoints, target_states, n_spins, n_bands);
+    const int target_spins = static_cast<int>(velocity.blocks.size());
+    const int target_kpoints = static_cast<int>(velocity.blocks[0].size());
+    if (n_spins != target_spins || n_bands != velocity.pairs.n())
+    {
+        std::stringstream ss;
+        ss << "velocity_matrix dimensions are inconsistent with meanfield: velocity=(" << n_spins
+           << "," << n_bands << "), meanfield=(" << target_spins << "," << target_kpoints
+           << "," << velocity.pairs.n() << "), file=" << file_path;
+        throw std::logic_error(ss.str());
+    }
 
     std::vector<VelocityKpointBlock> blocks(librpa_int::as_size(n_kpoints_source));
     for (auto &block : blocks)
@@ -949,137 +933,183 @@ void read_velocity_binary_v1_file(const string &file_path, int target_spins, int
         if (block.offset < 0) throw std::logic_error("Invalid velocity_matrix v1 block offset");
     }
 
-    const auto n_block = librpa_int::as_size(n_spins) * 3 * librpa_int::as_size(n_bands) *
-                         librpa_int::as_size(n_bands);
-    std::vector<std::complex<double>> block_data(n_block);
-
-    for (const auto &block : blocks)
+    constexpr std::int64_t element_bytes = sizeof(std::complex<double>);
+    const std::int64_t row_bytes = n_bands * element_bytes;
+    const std::int64_t file_bytes = std::filesystem::file_size(file_path);
+    for (auto &block : blocks)
     {
         const int ik_source = block.ik - 1;
         if (ik_source < 0 || ik_source >= static_cast<int>(source_to_target_ik.size()))
             throw std::logic_error("velocity_matrix v1 k-point index is out of range");
-        const int ik_target = source_to_target_ik[ik_source];
-        if (ik_target < 0) continue;
-
-        infile.clear();
-        infile.seekg(static_cast<std::streamoff>(block.offset), std::ios::beg);
-        if (!infile.good()) throw std::logic_error("Failed to seek velocity_matrix v1 payload");
-        infile.read(reinterpret_cast<char *>(block_data.data()),
-                    static_cast<std::streamsize>(block_data.size() * sizeof(std::complex<double>)));
-        if (!infile.good()) throw std::logic_error("Failed to read velocity_matrix v1 payload");
-
+        block.ik = source_to_target_ik[ik_source];
+        if (block.ik < 0) continue;
+        if (block.offset + n_spins * 3 * n_bands * row_bytes > file_bytes)
+            throw std::logic_error("Failed to read velocity_matrix v1 payload");
         for (int is = 0; is != n_spins; ++is)
+            for (int ia = 0; ia != 3; ++ia) hits.insert({is, block.ik, ia});
+    }
+
+    // Each rank reads its own rows of its own k points.
+    collective_all_stage(
+        comm, "velocity_matrix v1 payload",
+        [&]
         {
-            for (int ia = 0; ia != 3; ++ia)
+            std::vector<std::complex<double>> values(velocity.n_lower);
+            for (const auto &block : blocks)
             {
-                target_hits[velocity_hit_index(is, ik_target, ia, target_kpoints)] = 1;
-                for (int i = 0; i != n_bands; ++i)
-                {
-                    for (int j = 0; j != n_bands; ++j)
+                if (block.ik < 0) continue;
+                for (int is = 0; is != n_spins; ++is)
+                    for (int ia = 0; ia != 3; ++ia)
                     {
-                        const auto index =
-                            (((librpa_int::as_size(is) * 3 + librpa_int::as_size(ia)) *
-                                  librpa_int::as_size(n_bands) +
-                              librpa_int::as_size(i)) *
-                                 librpa_int::as_size(n_bands) +
-                             librpa_int::as_size(j));
-                        velocity.at(is).at(ik_target).at(ia)(i, j) =
-                            ANG2BOHR * block_data[index] / HA2EV;
+                        auto &local = velocity.blocks[is][block.ik][ia];
+                        for (int row = 0; row != local.nr; ++row)
+                        {
+                            const std::int64_t i =
+                                (is * 3 + ia) * static_cast<std::int64_t>(n_bands) +
+                                velocity.pairs.indx_l2g_c(row);
+                            infile.seekg(block.offset + i * row_bytes);
+                            if (!infile.read(reinterpret_cast<char *>(values.data()),
+                                             velocity.n_lower * element_bytes))
+                                throw std::logic_error(
+                                    "Failed to read velocity_matrix v1 payload");
+                            store_velocity_row(velocity, local, row, values.data());
+                        }
                     }
-                }
             }
-        }
-    }
+        });
 }
 
-}  // namespace
-
-void read_velocity(ReaderContext &ctx, const string &file_path, const MeanField &mf, velocity_matrix_t &velocity)
+// Header "n_kpoints n_spins n_bands n_aos", then for every spin, k point and axis
+// the words "axis k spin" and n_bands x n_bands pairs "real imaginary".
+void read_velocity_text(const librpa_int::MpiCommHandler &comm, const string &file_path,
+                        DistributedVelocity &velocity, const std::vector<int> &source_to_target_ik,
+                        const bool mapped, VelocityHits &hits)
 {
-    read_velocity(ctx, file_path, mf.get_n_spins(), mf.get_n_kpoints(), mf.get_n_states(),
-                   velocity);
-}
-
-void read_velocity(ReaderContext &ctx, const string &file_path, int target_spins,
-                   int target_kpoints, int target_states, velocity_matrix_t &velocity)
-{
-    using librpa_int::ANG2BOHR;
-    using librpa_int::HA2EV;
-
-    librpa_int::require_readable_file(file_path);
-    if (check_velocity_file_version(file_path) == 1)
-    {
-        std::vector<int> source_to_target_ik(librpa_int::as_size(target_kpoints));
-        for (int ik = 0; ik != target_kpoints; ++ik) source_to_target_ik[ik] = ik;
-        librpa_int::global::lib_printf_root("velocity_matrix reader: binary v1\n");
-        initialize_velocity_matrix(velocity, target_spins, target_kpoints,
-                                   target_states);
-        std::vector<int> target_hits(
-            librpa_int::as_size(target_kpoints) * librpa_int::as_size(target_spins) * 3, 0);
-        for (const auto &velocity_file : discover_velocity_binary_v1_files(file_path))
-        {
-            read_velocity_binary_v1_file(velocity_file, target_spins, target_kpoints, target_states, velocity, source_to_target_ik,
-                                         target_hits);
-        }
-        check_velocity_target_hits(target_hits, target_spins, target_kpoints);
-        if (ctx.comm.is_root())
-            std::cout << "* Success: read head/wing velocity matrix (ABACUS)." << std::endl;
-        return;
-    }
-
-    ifstream infile;
-    infile.open(file_path);
-    string alpha, kk, ss, single_re, single_im;
+    using namespace word_index;
     int n_kpoints, n_spins, n_bands, n_aos;
-    infile >> n_kpoints;
-    infile >> n_spins;
-    infile >> n_bands;
-    infile >> n_aos;
-    if (!infile.good())
+    ifstream infile(file_path);
+    if (!(infile >> n_kpoints >> n_spins >> n_bands >> n_aos))
         throw std::logic_error("Failed to read velocity dimensions from " + file_path);
-    if (n_kpoints != target_kpoints || n_spins != target_spins ||
-        n_bands != target_states)
+    const bool same_kpoints = n_kpoints == static_cast<int>(source_to_target_ik.size());
+    if (mapped && !same_kpoints)
+        throw std::logic_error("velocity_matrix k-point count is inconsistent with k_path_info");
+    const int target_spins = static_cast<int>(velocity.blocks.size());
+    if (!same_kpoints || n_spins != target_spins || n_bands != velocity.pairs.n())
     {
         std::stringstream ss;
         ss << "velocity_matrix dimensions are inconsistent with meanfield: velocity=(" << n_spins
            << "," << n_kpoints << "," << n_bands << "), meanfield=(" << target_spins << ","
-           << target_kpoints << "," << target_states << ")";
+           << velocity.blocks[0].size() << "," << velocity.pairs.n() << ")";
         throw std::logic_error(ss.str());
     }
 
-    initialize_velocity_matrix(velocity, n_spins, n_kpoints, n_bands);
-    for (int is = 0; is != n_spins; is++)
-    {
-        for (int ik = 0; ik != n_kpoints; ik++)
+    const int n_blocks = n_spins * n_kpoints * 3;
+    const long long block_words = 3 + 2LL * n_bands * n_bands;
+    const WordIndex index(comm, file_path, 0, std::filesystem::file_size(file_path), 1 << 16);
+    if (index.size() < 4 + n_blocks * block_words)
+        throw std::logic_error("Failed to read velocity_matrix element");
+    const auto block_word = [&](const int block) { return 4 + block * block_words; };
+
+    std::vector<int> source_ik(n_blocks, 0);
+    collective_all_stage(
+        comm, "velocity_matrix block headers",
+        [&]
         {
-            for (int ia = 0; ia != 3; ia++)
-            {
-                infile >> alpha >> kk >> ss;
-                int k_index = stoi(kk) - 1;
-                int a_index = stoi(alpha) - 1;
-                int s_index = stoi(ss) - 1;
-                assert(k_index == ik);
-                assert(a_index == ia);
-                assert(s_index == is);
-                for (int i = 0; i != n_bands; i++)
+            const int first = static_cast<long long>(n_blocks) * comm.myid / comm.nprocs;
+            const int last = static_cast<long long>(n_blocks) * (comm.myid + 1) / comm.nprocs;
+            parallel_over_file(
+                file_path, last - first,
+                [&](std::ifstream &input, const long long i)
                 {
-                    for (int j = 0; j != n_bands; j++)
-                    {
-                        infile >> single_re >> single_im;
-                        velocity.at(is).at(ik).at(ia)(i, j) =
-                            ANG2BOHR * std::complex<double>(stod(single_re), stod(single_im)) /
-                            HA2EV;
-                    }
-                }
-            }
-        }
+                    const int block = first + static_cast<int>(i);
+                    std::array<long long, 3> header;
+                    index.visit(input, block_word(block), 3,
+                                [&](const long long j, const char *begin, const char *end)
+                                { header[j] = parse_integer(begin, end); });
+                    if (header[1] < 1 || header[1] > n_kpoints)
+                        throw std::logic_error("velocity_matrix k-point index is out of range");
+                    if (header[0] != block % 3 + 1 || header[2] != block / (3 * n_kpoints) + 1)
+                        throw std::logic_error("velocity_matrix block order is inconsistent");
+                    source_ik[block] = static_cast<int>(header[1]) - 1;
+                });
+        });
+    comm.allreduce(MPI_IN_PLACE, source_ik.data(), n_blocks, MPI_SUM);
+
+    // Each rank parses its own rows of its own k points.
+    const auto position = [&](const int block)
+    {
+        return std::array<int, 3>{block / (3 * n_kpoints), source_to_target_ik[source_ik[block]],
+                                  block % 3};
+    };
+    std::vector<std::array<int, 2>> rows;
+    for (int block = 0; block != n_blocks; ++block)
+    {
+        const auto [is, ik, ia] = position(block);
+        if (ik < 0) continue;
+        hits.insert({is, ik, ia});
+        for (int row = 0; row != velocity.blocks[is][ik][ia].nr; ++row)
+            rows.push_back({block, row});
     }
+    collective_all_stage(
+        comm, "velocity_matrix elements",
+        [&]
+        {
+            parallel_over_file(
+                file_path, rows.size(),
+                [&](std::ifstream &input, const long long i)
+                {
+                    const auto [block, row] = rows[i];
+                    const auto [is, ik, ia] = position(block);
+                    std::vector<std::complex<double>> values(velocity.n_lower);
+                    auto *parts = reinterpret_cast<double *>(values.data());
+                    index.visit(input,
+                                block_word(block) + 3 +
+                                    2LL * n_bands * velocity.pairs.indx_l2g_c(row),
+                                2LL * velocity.n_lower,
+                                [&](const long long j, const char *begin, const char *end)
+                                {
+                                    const char *stop = nullptr;
+                                    parts[j] = parse_real(begin, end, stop);
+                                    if (stop != end)
+                                        throw std::logic_error(
+                                            "Failed to read velocity_matrix element");
+                                });
+                    store_velocity_row(velocity, velocity.blocks[is][ik][ia], row, values.data());
+                });
+        });
+}
+
+}  // namespace
+
+void read_velocity(ReaderContext &ctx, const string &file_path, DistributedVelocity &velocity,
+                   std::vector<int> source_to_target_ik)
+{
+    librpa_int::require_readable_file(file_path);
+    const auto n_kpoints = velocity.blocks.at(0).size();
+    const bool mapped = !source_to_target_ik.empty();
+    if (!mapped)
+    {
+        source_to_target_ik.resize(n_kpoints);
+        std::iota(source_to_target_ik.begin(), source_to_target_ik.end(), 0);
+    }
+    VelocityHits hits;
+    if (check_velocity_file_version(file_path) == 1)
+    {
+        librpa_int::global::lib_printf_root("velocity_matrix reader: binary v1\n");
+        for (const auto &velocity_file : discover_velocity_binary_v1_files(file_path))
+            read_velocity_binary_v1_file(ctx.comm, velocity_file, velocity, source_to_target_ik,
+                                         hits);
+    }
+    else
+        read_velocity_text(ctx.comm, file_path, velocity, source_to_target_ik, mapped, hits);
+    if (hits.size() != velocity.blocks.size() * n_kpoints * 3)
+        throw std::logic_error("velocity_matrix is missing a selected head/wing k-point");
     if (ctx.comm.is_root())
         std::cout << "* Success: read head/wing velocity matrix (ABACUS)." << std::endl;
 }
 
-void read_velocity_abacus(ReaderContext &ctx, const MeanField &mf, const string &dir_path,
-                          const string &file_prefix, velocity_matrix_t &velocity)
+void read_velocity_abacus(ReaderContext &ctx, const string &dir_path, const string &file_prefix,
+                          DistributedVelocity &velocity)
 {
     const auto files = librpa_int::discover_files_with_prefix(dir_path, file_prefix);
     for (const auto &name : {file_prefix + ".txt", file_prefix})
@@ -1091,7 +1121,7 @@ void read_velocity_abacus(ReaderContext &ctx, const MeanField &mf, const string 
         {
             if (ctx.comm.is_root())
                 std::cout << "* Read ABACUS velocity file: " << *file << std::endl;
-            read_velocity(ctx, *file, mf, velocity);
+            read_velocity(ctx, *file, velocity);
             return;
         }
     }
@@ -1100,141 +1130,12 @@ void read_velocity_abacus(ReaderContext &ctx, const MeanField &mf, const string 
                            + " under " + dir_path);
 }
 
-void read_velocity(ReaderContext &ctx, const string &file_path, const MeanField &mf, velocity_matrix_t &velocity,
-                   const std::vector<int> &source_to_target_ik,
-                   const int source_n_kpoints_expected)
+void read_velocity_aims(ReaderContext &ctx, const string &file_path, const string &file_prefix,
+                        DistributedVelocity &velocity)
 {
-    using librpa_int::ANG2BOHR;
-    using librpa_int::HA2EV;
-
-    librpa_int::require_readable_file(file_path);
-    if (check_velocity_file_version(file_path) == 1)
-    {
-        librpa_int::global::lib_printf_root("velocity_matrix reader: binary v1\n");
-        if (source_n_kpoints_expected != static_cast<int>(source_to_target_ik.size()))
-        {
-            throw std::logic_error("velocity_matrix k-point count is inconsistent with k_path_info");
-        }
-        initialize_velocity_matrix(velocity, mf.get_n_spins(), mf.get_n_kpoints(),
-                                   mf.get_n_states());
-        std::vector<int> target_hits(librpa_int::as_size(mf.get_n_kpoints()) *
-                                         librpa_int::as_size(mf.get_n_spins()) * 3,
-                                     0);
-        for (const auto &velocity_file : discover_velocity_binary_v1_files(file_path))
-        {
-            read_velocity_binary_v1_file(velocity_file, mf.get_n_spins(), mf.get_n_kpoints(),
-                                         mf.get_n_states(), velocity, source_to_target_ik,
-                                         target_hits);
-        }
-        check_velocity_target_hits(target_hits, mf.get_n_spins(), mf.get_n_kpoints());
-        if (ctx.comm.is_root())
-            std::cout << "* Success: read head/wing velocity matrix (ABACUS)." << std::endl;
-        return;
-    }
-
-    ifstream infile;
-    infile.open(file_path);
-    string alpha, kk, ss, single_re, single_im;
-    int n_kpoints_source, n_spins, n_bands, n_aos;
-    infile >> n_kpoints_source;
-    infile >> n_spins;
-    infile >> n_bands;
-    infile >> n_aos;
-    if (!infile.good())
-        throw std::logic_error("Failed to read velocity dimensions from " + file_path);
-    if (n_kpoints_source != source_n_kpoints_expected ||
-        n_kpoints_source != static_cast<int>(source_to_target_ik.size()))
-    {
-        throw std::logic_error("velocity_matrix k-point count is inconsistent with k_path_info");
-    }
-    if (n_spins != mf.get_n_spins() || n_bands != mf.get_n_states())
-    {
-        std::stringstream ss;
-        ss << "velocity_matrix dimensions are inconsistent with meanfield: velocity=(" << n_spins
-           << "," << n_kpoints_source << "," << n_bands << "), meanfield=(" << mf.get_n_spins()
-           << "," << mf.get_n_kpoints() << "," << mf.get_n_states() << ")";
-        throw std::logic_error(ss.str());
-    }
-
-    initialize_velocity_matrix(velocity, n_spins, mf.get_n_kpoints(), n_bands);
-    std::vector<int> target_hits(librpa_int::as_size(mf.get_n_kpoints()) *
-                                     librpa_int::as_size(n_spins) * 3,
-                                 0);
-    for (int is = 0; is != n_spins; is++)
-    {
-        for (int ik_read = 0; ik_read != n_kpoints_source; ik_read++)
-        {
-            for (int ia = 0; ia != 3; ia++)
-            {
-                infile >> alpha >> kk >> ss;
-                if (!infile.good())
-                    throw std::logic_error("Failed to read velocity_matrix block header");
-                const int k_index_source = stoi(kk) - 1;
-                const int a_index = stoi(alpha) - 1;
-                const int s_index = stoi(ss) - 1;
-                if (k_index_source < 0 || k_index_source >= n_kpoints_source)
-                    throw std::logic_error("velocity_matrix k-point index is out of range");
-                if (a_index != ia || s_index != is)
-                    throw std::logic_error("velocity_matrix block order is inconsistent");
-                const int k_index_target = source_to_target_ik[k_index_source];
-                for (int i = 0; i != n_bands; i++)
-                {
-                    for (int j = 0; j != n_bands; j++)
-                    {
-                        infile >> single_re >> single_im;
-                        if (!infile.good())
-                            throw std::logic_error("Failed to read velocity_matrix element");
-                        if (k_index_target < 0) continue;
-                        target_hits[(librpa_int::as_size(is) *
-                                         librpa_int::as_size(mf.get_n_kpoints()) +
-                                     librpa_int::as_size(k_index_target)) *
-                                        3 +
-                                    librpa_int::as_size(ia)] = 1;
-                        velocity.at(is).at(k_index_target).at(ia)(i, j) =
-                            ANG2BOHR * std::complex<double>(stod(single_re), stod(single_im)) /
-                            HA2EV;
-                    }
-                }
-            }
-        }
-    }
-    for (int is = 0; is != n_spins; ++is)
-    {
-        for (int ik = 0; ik != mf.get_n_kpoints(); ++ik)
-        {
-            for (int ia = 0; ia != 3; ++ia)
-            {
-                if (target_hits[(librpa_int::as_size(is) *
-                                     librpa_int::as_size(mf.get_n_kpoints()) +
-                                 librpa_int::as_size(ik)) *
-                                    3 +
-                                librpa_int::as_size(ia)] == 0)
-                {
-                    throw std::logic_error(
-                        "velocity_matrix is missing a selected head/wing k-point");
-                }
-            }
-        }
-    }
-    if (ctx.comm.is_root())
-        std::cout << "* Success: read head/wing velocity matrix (ABACUS)." << std::endl;
-}
-
-void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &file_path,
-                        const string &file_prefix, velocity_matrix_t &velocity)
-{
-
-    using std::cerr;
-    using std::complex;
-    using std::endl;
-    using std::vector;
-
-    int nk = mf.get_n_kpoints();
-    int n_spins = mf.get_n_spins();
-    int nbands = mf.get_n_bands();
-    initialize_velocity_matrix(velocity, n_spins, nk, nbands);
-
-    for (int ik = 0; ik < nk; ik++)
+    const int n_spins = static_cast<int>(velocity.blocks.size());
+    const std::int64_t nbands = velocity.pairs.n();
+    const auto read_kpoint = [&](const int ik)
     {
         std::stringstream ss;
         ss << file_path << file_prefix << std::setfill('0') << std::setw(6) << ik + 1 << ".dat";
@@ -1247,40 +1148,49 @@ void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &f
         if (!infile.is_open())
         {
             std::cerr << "Failed to open file: " << ss.str() << std::endl;
-            continue;
+            return;
         }
 
-        int i_k_point, n_state_min, n_state_max, ld, n_spin_in, n_pol_dir;
-        infile.read(reinterpret_cast<char *>(&i_k_point), sizeof(int));
-        infile.read(reinterpret_cast<char *>(&n_state_min), sizeof(int));
-        infile.read(reinterpret_cast<char *>(&n_state_max), sizeof(int));
-        infile.read(reinterpret_cast<char *>(&ld), sizeof(int));
-        infile.read(reinterpret_cast<char *>(&n_spin_in), sizeof(int));
-        infile.read(reinterpret_cast<char *>(&n_pol_dir), sizeof(int));
-
-        int n_pairs = ld * n_spin_in * n_pol_dir;
-        std::vector<std::complex<double>> mommat(n_pairs);
-        infile.read(reinterpret_cast<char *>(mommat.data()),
-                    n_pairs * sizeof(std::complex<double>));
-        infile.close();
-
-        int iline = 0;
-        for (int ipol = 0; ipol < n_pol_dir; ipol++)
-        {
+        // i_k_point, n_state_min, n_state_max, ld, n_spin_in, n_pol_dir
+        std::array<int, 6> header{};
+        infile.read(reinterpret_cast<char *>(header.data()), sizeof(header));
+        // Then the elements (im, in >= im) by rows, for each spin of each direction.
+        std::vector<std::complex<double>> mommat(nbands);
+        for (int ipol = 0; ipol < header[5]; ipol++)
             for (int is = 0; is < n_spins; is++)
             {
-                for (int im = 0; im < nbands; im++)
+                auto &local = velocity.blocks[is][ik].at(ipol);
+                for (int im = 0; im < velocity.n_lower; im++)
                 {
-                    for (int in = im; in < nbands; in++)
+                    const int row_im = velocity.pairs.indx_g2l_c(im);
+                    const int column_im = velocity.pairs.indx_g2l_r(im);
+                    if (row_im < 0 && column_im < 0) continue;
+                    const std::int64_t first =
+                        (ipol * n_spins + is) * (nbands * (nbands + 1) / 2) +
+                        im * nbands - im * (im - 1LL) / 2;
+                    infile.seekg(sizeof(header) + first * sizeof(std::complex<double>));
+                    if (!infile.read(reinterpret_cast<char *>(mommat.data() + im),
+                                     (nbands - im) * sizeof(std::complex<double>)))
+                        throw std::runtime_error("Failed to read momentum matrix from " +
+                                                 ss.str());
+                    for (int row = 0; column_im >= 0 && row < local.nr; row++)
                     {
-                        velocity.at(is).at(ik).at(ipol)(in, im) = mommat[iline];
-                        velocity.at(is).at(ik).at(ipol)(im, in) = std::conj(mommat[iline]);
-                        iline++;
+                        const int in = velocity.pairs.indx_l2g_c(row);
+                        if (in >= im) local(row, column_im) = mommat[in];
+                    }
+                    for (int column = 0; row_im >= 0 && column < local.nc; column++)
+                    {
+                        const int in = velocity.pairs.indx_l2g_r(column);
+                        if (in >= im) local(row_im, column) = std::conj(mommat[in]);
                     }
                 }
             }
-        }
-    }
+    };
+    librpa_int::collective_all_stage(ctx.comm, "FHI-aims momentum matrix",
+                                     [&]
+                                     {
+                                         for (const int ik : velocity.kpoints) read_kpoint(ik);
+                                     });
 
     if (ctx.comm.is_root())
         std::cout << "* Success: read moment from mommat_ks_kpt_*.dat (FHI-aims)." << std::endl;

@@ -175,8 +175,10 @@ std::shared_ptr<librpa_int::Dataset> read_dataset_from_files(
     require_input_file(input_path / opts.fn_velocity);
     run_reader(opts.fn_velocity.c_str(), [&]
     {
-        reader::read_velocity(ctx, (input_path / opts.fn_velocity).string(), pds->mf,
-                      pds->velocity_matrix);
+        pds->native_velocity
+            = librpa_int::make_headwing_velocity(pds->mf, pds->blacs_h, nullptr, true);
+        reader::read_velocity(ctx, (input_path / opts.fn_velocity).string(),
+                      pds->native_velocity);
     });
     if (opts.read_band_data)
     {

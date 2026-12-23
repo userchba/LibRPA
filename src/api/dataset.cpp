@@ -629,12 +629,12 @@ void Dataset::reset_band_eigvecs_kpara_state()
 
 void Dataset::invalidate_native_headwing_frame()
 {
-    // A rebuild of the optical object selects the native velocity and its expanded
-    // full-BZ frame before `velocity_matrix`, so both must go with the object.
+    // A rebuild of the optical object uses the native velocity and its expanded
+    // full-BZ frame, so both must go with the object.
     p_headwing.reset();
     headwing_full_bz_mf = MeanField{};
     headwing_full_bz_pbc = PeriodicBoundaryData{};
-    native_velocity = DistributedVelocity{};
+    if (native_velocity.native) native_velocity = DistributedVelocity{};
     headwing_full_bz_ready = false;
 }
 

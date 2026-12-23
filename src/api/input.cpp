@@ -1307,13 +1307,29 @@ void librpa_set_dielect_func_imagfreq(LibrpaHandler* h, int nfreq, const double 
     pds->epsmacs_imagfreq = std::vector<double>(dielect_func, dielect_func + nfreq);
 }
 
-static std::size_t _velocity_matrix_flat_index(const int ispin, const int ik,
-                                               const int alpha, const int i_state,
-                                               const int j_state, const int n_kpts,
-                                               const int n_states)
+// Keep the local elements of a complete velocity. element(i) is the value at the
+// flat index [n_spins][n_kpts][3][n_states][n_states].
+template <typename Element>
+static void _set_velocity(LibrpaHandler *h, const int n_spins, const int n_kpts,
+                          const int n_states, const Element &element)
 {
-    return (((static_cast<std::size_t>(ispin) * n_kpts + ik) * 3 + alpha) * n_states
-            + i_state) * n_states + j_state;
+    using namespace librpa_int;
+    if (n_spins <= 0 || n_kpts <= 0 || n_states <= 0)
+        throw LIBRPA_RUNTIME_ERROR("velocity matrix dimensions must be positive");
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    // A new velocity source invalidates the optical object and the native
+    // full-BZ frame that was differentiated from the previous inputs.
+    pds->invalidate_native_headwing_frame();
+    // Occupations and k-point-parallel options may come later: keep all pairs on the
+    // world grid. The head/wing build moves them to the k-group grids if needed.
+    pds->native_velocity = make_headwing_velocity(n_spins, n_kpts, n_states, n_states,
+                                                  pds->blacs_h, nullptr);
+    pds->native_velocity.fill(
+        [&](const int ispin, const int ik, const int alpha, const int i, const int j)
+        {
+            return element((((static_cast<std::size_t>(ispin) * n_kpts + ik) * 3 + alpha) *
+                                n_states + i) * n_states + j);
+        });
 }
 
 void librpa_set_velocity_matrix(LibrpaHandler* h, int n_spins, int n_kpts,
@@ -1325,37 +1341,11 @@ void librpa_set_velocity_matrix(LibrpaHandler* h, int n_spins, int n_kpts,
 
     const std::string tname = "api_set_velocity_matrix";
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
-    if (n_spins <= 0 || n_kpts <= 0 || n_states <= 0)
-        throw LIBRPA_RUNTIME_ERROR("velocity matrix dimensions must be positive");
     if (velocity_real == nullptr || velocity_imag == nullptr)
         throw LIBRPA_RUNTIME_ERROR("velocity matrix real/imag arrays must not be null");
 
-    auto pds = librpa_int::api::get_dataset_instance(h);
-    initialize_velocity_matrix(pds->velocity_matrix, n_spins, n_kpts, n_states);
-    for (int ispin = 0; ispin != n_spins; ++ispin)
-    {
-        for (int ik = 0; ik != n_kpts; ++ik)
-        {
-            for (int alpha = 0; alpha != 3; ++alpha)
-            {
-                auto &vmat = pds->velocity_matrix[ispin][ik][alpha];
-                for (int i = 0; i != n_states; ++i)
-                {
-                    for (int j = 0; j != n_states; ++j)
-                    {
-                        const auto idx =
-                            _velocity_matrix_flat_index(ispin, ik, alpha, i, j,
-                                                        n_kpts, n_states);
-                        vmat(i, j) = std::complex<double>(velocity_real[idx],
-                                                          velocity_imag[idx]);
-                    }
-                }
-            }
-        }
-    }
-    // A new velocity source invalidates the optical object and the native
-    // full-BZ frame that was differentiated from the previous inputs.
-    pds->invalidate_native_headwing_frame();
+    _set_velocity(h, n_spins, n_kpts, n_states, [&](const std::size_t i)
+                  { return std::complex<double>(velocity_real[i], velocity_imag[i]); });
 
     profiler.stop(tname);
 }
@@ -1368,37 +1358,11 @@ void librpa_set_velocity_matrix_packed(LibrpaHandler* h, int n_spins, int n_kpts
 
     const std::string tname = "api_set_velocity_matrix_packed";
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
-    if (n_spins <= 0 || n_kpts <= 0 || n_states <= 0)
-        throw LIBRPA_RUNTIME_ERROR("velocity matrix dimensions must be positive");
     if (velocity_ri == nullptr)
         throw LIBRPA_RUNTIME_ERROR("velocity matrix packed array must not be null");
 
-    auto pds = librpa_int::api::get_dataset_instance(h);
-    initialize_velocity_matrix(pds->velocity_matrix, n_spins, n_kpts, n_states);
-    for (int ispin = 0; ispin != n_spins; ++ispin)
-    {
-        for (int ik = 0; ik != n_kpts; ++ik)
-        {
-            for (int alpha = 0; alpha != 3; ++alpha)
-            {
-                auto &vmat = pds->velocity_matrix[ispin][ik][alpha];
-                for (int i = 0; i != n_states; ++i)
-                {
-                    for (int j = 0; j != n_states; ++j)
-                    {
-                        const auto idx =
-                            _velocity_matrix_flat_index(ispin, ik, alpha, i, j,
-                                                        n_kpts, n_states);
-                        vmat(i, j) = std::complex<double>(velocity_ri[2 * idx],
-                                                          velocity_ri[2 * idx + 1]);
-                    }
-                }
-            }
-        }
-    }
-    // A new velocity source invalidates the optical object and the native
-    // full-BZ frame that was differentiated from the previous inputs.
-    pds->invalidate_native_headwing_frame();
+    _set_velocity(h, n_spins, n_kpts, n_states, [&](const std::size_t i)
+                  { return std::complex<double>(velocity_ri[2 * i], velocity_ri[2 * i + 1]); });
 
     profiler.stop(tname);
 }

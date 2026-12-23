@@ -570,11 +570,8 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
 
     NativeVelocityResult result;
     auto &velocity = result.velocity;
-    velocity.pairs = headwing_pair_desc(n, grids.grid, kpoint_groups != nullptr);
-    velocity.n_lower = all_pairs ? n : std::max(1, headwing_lower_band_count(mf));
-    velocity.kpoints = local_kpoints;
-    velocity.blocks.assign(ns, std::vector<std::vector<ComplexMatrix>>(
-                                   nk, std::vector<ComplexMatrix>(3)));
+    velocity = make_headwing_velocity(mf, world_grid, kpoint_groups, all_pairs);
+    velocity.native = true;
 
     const FrameProjector projector(grids.grid, n, velocity.n_lower, velocity.pairs);
     const auto &desc = projector.operators;

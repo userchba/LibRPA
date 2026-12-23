@@ -1882,7 +1882,8 @@ void test_constrained_soc_optical()
 {
     Fixture f(true, 0.37);
     const double pi = std::acos(-1.0);
-    initialize_velocity_matrix(f.ds.velocity_matrix, 1, 4, f.bands);
+    librpa_int::velocity_matrix_t velocity;
+    initialize_velocity_matrix(velocity, 1, 4, f.bands);
     // Hermitian imaginary AO velocity operators, odd under time reversal.
     for (int k = 0; k < 4; ++k)
         for (int alpha = 0; alpha < 3; ++alpha)
@@ -1891,7 +1892,7 @@ void test_constrained_soc_optical()
                     for (int s = 0; s < 2; ++s)
                         for (int i = 0; i < 3; ++i)
                             for (int j = 0; j < 3; ++j)
-                                f.ds.velocity_matrix[0][k][alpha](n, m) +=
+                                velocity[0][k][alpha](n, m) +=
                                     std::conj(f.coefficients(3 * s + i, n)) *
                                     Z(0, 0.025 * (alpha + 1) * (j - i)) *
                                     f.coefficients(3 * s + j, m);
@@ -1901,7 +1902,7 @@ void test_constrained_soc_optical()
     f.compare_response(false, &fractional);
     const auto make_optical = [&](const MeanField& mf, int constrained)
     {
-        auto optical = std::make_unique<diele_func>(mf, f.ds.velocity_matrix, f.ds.pbc.kfrac_list,
+        auto optical = std::make_unique<diele_func>(mf, velocity, f.ds.pbc.kfrac_list,
                                                     f.ds.basis_wfc, f.ds.basis_aux, frequencies, 3,
                                                     6, 1, 2, f.ds.pbc, f.ds.comm_h, f.ds.blacs_h);
         optical->use_soc = true;
@@ -1935,10 +1936,10 @@ void test_constrained_soc_optical()
                             delta * delta + frequencies[iw] * frequencies[iw];
                         for (int alpha = 0; alpha < 3; ++alpha)
                         {
-                            const auto& va = f.ds.velocity_matrix[0][k][alpha];
+                            const auto& va = velocity[0][k][alpha];
                             for (int beta = 0; beta < 3; ++beta)
                                 head(alpha, beta) += 4 * pi * 0.5 * remainder * va(m, n) *
-                                                     f.ds.velocity_matrix[0][k][beta](n, m) /
+                                                     velocity[0][k][beta](n, m) /
                                                      (delta * denominator);
                             for (int mu = 0; mu < 2; ++mu)
                                 wing(mu, alpha) -= 2 * std::sqrt(4 * pi) * 0.25 * remainder *

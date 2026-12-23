@@ -16,14 +16,14 @@ using Z = std::complex<double>;
 
 // One k group, closed shell, exact Gamma. The Fourier coefficients are real,
 // but neither the eigenvectors nor the velocity matrix need to be real.
-// DDLA operations are rank-local. velocity[axis] is a complete (upper, lower)
-// band matrix, or the local block of the layout pairs (lower, upper) if given.
+// DDLA operations are rank-local. velocity[axis] is the local (upper, lower)
+// block of the layout pairs (lower, upper).
 inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
                      const ArrayDesc &wf, const ComplexMatrix *local_u,
                      const ArrayDesc &ao, const AtomicBasis &basis, const AtomicBasis &aux,
                      const HeadwingCsIJKMap &cs, const matrix &energy, const matrix &weight,
-                     const std::vector<ComplexMatrix> &velocity, const std::vector<double> &omega,
-                     std::vector<Z> &result, const ArrayDesc *pairs = nullptr)
+                     const std::vector<ComplexMatrix> &velocity, const ArrayDesc &pairs,
+                     const std::vector<double> &omega, std::vector<Z> &result)
 {
     const int n = wf.m(), bands = wf.n(), nr = ao.m_loc(), nc = ao.n_loc();
     const int na = static_cast<int>(aux.nb_total);
@@ -40,7 +40,7 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
     bool eligible = h && occ > 0 && occ < bands && !omega.empty() && omega.size() <= INT_MAX/3 &&
                     wf.ictxt() == grid.ictxt && ao.ictxt() == grid.ictxt &&
                     n == ao.m() && n == ao.n() && nr && nc && velocity.size() == 3 &&
-                    (!pairs || pairs->ictxt() == grid.ictxt) &&
+                    pairs.ictxt() == grid.ictxt &&
                     basis.n_atoms == aux.n_atoms && basis.nb_total == std::size_t(n) &&
                     (wf.m_loc() == 0 || wf.n_loc() == 0 ||
                      (local_u && local_u->c && local_u->size == wf.m_loc()*wf.n_loc()));
@@ -116,33 +116,22 @@ inline bool contract(ddla::DdlaHandle_t h, const BlacsCtxtHandler &grid,
         // so each local tile needs D_ij + D_ji, not a Hermitian sum.
         const auto &v = velocity[l%3];
         const double w = omega[l/3];
-        const auto set_weight = [&](int i, int j, const Z &value) {
-            const double gap = energy(0,occ+j)-energy(0,i);
-            weights[i+std::size_t(j)*occ] = value/(gap*gap+w*w);
-        };
-        if (pairs)
-        {
-            // Sum the weighted elements of one channel; no rank collects the velocity.
-            std::fill(weights.begin(),weights.end(),Z{});
+        // Sum the weighted elements of one channel; no rank collects the velocity.
+        std::fill(weights.begin(),weights.end(),Z{});
 #pragma omp parallel for schedule(static)
-            for (int row = 0; row < v.nr; ++row)
+        for (int row = 0; row < v.nr; ++row)
+        {
+            const int j = pairs.indx_l2g_c(row)-occ;
+            for (int column = 0; j >= 0 && column < v.nc; ++column)
             {
-                const int j = pairs->indx_l2g_c(row)-occ;
-                for (int column = 0; j >= 0 && column < v.nc; ++column)
-                {
-                    const int i = pairs->indx_l2g_r(column);
-                    if (i < occ) set_weight(i,j,v(row,column));
-                }
+                const int i = pairs.indx_l2g_r(column);
+                if (i >= occ) continue;
+                const double gap = energy(0,occ+j)-energy(0,i);
+                weights[i+std::size_t(j)*occ] = v(row,column)/(gap*gap+w*w);
             }
-            MPI_Allreduce(MPI_IN_PLACE,weights.data(),int(weights.size()),
-                          MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,comm);
         }
-        else
-        {
-#pragma omp parallel for schedule(static)
-            for (int j = 0; j < empty; ++j)
-                for (int i = 0; i < occ; ++i) set_weight(i,j,v(occ+j,i));
-        }
+        MPI_Allreduce(MPI_IN_PLACE,weights.data(),int(weights.size()),
+                      MPI_CXX_DOUBLE_COMPLEX,MPI_SUM,comm);
         attempt([&] {
             copy(f,weights.data(),weights.size());
             auto *tile = d + std::size_t(l)*pitch; // column-major [nc, nr]

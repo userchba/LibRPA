@@ -108,13 +108,11 @@ public:
     // Input data.
     //! Mean-field starting point
     MeanField mf;
-    //! Velocity/momentum matrix input.
-    //! Currently consumed by analytic head/wing construction.
-    //! File readers may convert producer-specific momentum/velocity files before
-    //! storing them here; public API setters store values as provided.
+    //! Replicated velocity of the QSGW state.
     velocity_matrix_t velocity_matrix;
-    //! Native velocity on the full mesh. Analytic head/wing uses it instead of
-    //! velocity_matrix when it is not empty.
+    //! Velocity/momentum matrix for analytic head/wing: file or API input on the SCF
+    //! k list, or the native velocity on the full mesh. File readers convert
+    //! producer-specific units; public API setters store values as provided.
     DistributedVelocity native_velocity;
     //! Full-BZ eigenframe for analytic head/wing when the SCF grid is
     //! symmetry-reduced. Native velocity expands the IBZ states first and then
@@ -200,7 +198,8 @@ public:
     void reset_band_eigvecs_kpara_state();
 
     //! Drop the full-BZ eigenframe and velocity that the native head/wing route
-    //! built, together with the optical object it feeds. Call this when the inputs
+    //! built, together with the optical object it feeds. A velocity from a file or
+    //! the API is an input and stays. Call this when the inputs
     //! the frame was differentiated from change, and when a task that never builds
     //! such a frame starts on a handler that may carry one.
     void invalidate_native_headwing_frame();
