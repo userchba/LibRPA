@@ -88,8 +88,8 @@ void write_aims(const std::string &path, const int ik)
 }
 
 // Every element with lower < n_lower is on one rank and equals the reference.
-void check(const DistributedVelocity &velocity, const int n_lower, const std::vector<int> &source_ik,
-           const double scale)
+void check(const DistributedVelocity &velocity, const int n_lower,
+           const std::vector<int> &source_ik, const double scale)
 {
     assert(velocity.n_lower == n_lower);
     const int nk = static_cast<int>(source_ik.size());
@@ -107,9 +107,9 @@ void check(const DistributedVelocity &velocity, const int n_lower, const std::ve
                         const int lower = velocity.pairs.indx_l2g_r(column);
                         ++owners[(((spin * nk + ik) * 3 + axis) * n_bands + upper) * n_bands +
                                  lower];
-                        error = std::max(
-                            error, std::abs(block(row, column) - scale * element(spin, source_ik[ik],
-                                                                                 axis, upper, lower)));
+                        const auto expected =
+                            scale * element(spin, source_ik[ik], axis, upper, lower);
+                        error = std::max(error, std::abs(block(row, column) - expected));
                     }
             }
     MPI_Allreduce(MPI_IN_PLACE, owners.data(), static_cast<int>(owners.size()), MPI_INT, MPI_SUM,
@@ -149,7 +149,8 @@ void test_formats(const std::string &dir, const BlacsCtxtHandler &grid)
         std::filesystem::copy_file(dir + "binary", dir + "truncated");
         std::filesystem::resize_file(dir + "truncated",
                                      std::filesystem::file_size(dir + "binary") - 8);
-        for (const int ik : all) write_aims(dir + "mommat_00000" + std::to_string(ik + 1) + ".dat", ik);
+        for (const int ik : all)
+            write_aims(dir + "mommat_00000" + std::to_string(ik + 1) + ".dat", ik);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 

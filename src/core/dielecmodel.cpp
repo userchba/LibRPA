@@ -1141,8 +1141,9 @@ DistributedVelocity make_headwing_velocity(const int n_spins, const int n_kpoint
                                            const KPointBlacsParallelContext *kpoint_groups)
 {
     DistributedVelocity velocity;
-    velocity.pairs = headwing_pair_desc(n_states, kpoint_groups ? kpoint_groups->blacs_h : world_grid,
-                                        kpoint_groups != nullptr);
+    velocity.pairs =
+        headwing_pair_desc(n_states, kpoint_groups ? kpoint_groups->blacs_h : world_grid,
+                           kpoint_groups != nullptr);
     velocity.n_lower = n_lower;
     velocity.kpoints = headwing_local_kpoints(n_kpoints, kpoint_groups);
     velocity.allocate(n_spins, n_kpoints);
@@ -2253,9 +2254,8 @@ void diele_func::cal_wing(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
     const auto wfc_layouts =
         can_try_sym ? atomic_basis_wfc_.build_species_basis_layouts(symmetry_context_->atom_to_type)
                     : std::vector<SpeciesBasisLayout>{};
-    // Single-member stars already cover the complete BZ. Keep their native
-    // k-BLACS WFC blocks on the full-BZ route; only reduced stars need WFC
-    // reconstruction, whose source-only input must remain undistributed.
+    // Single-member stars already cover the complete BZ and stay on the full-BZ
+    // route; only reduced stars need WFC reconstruction.
     const bool can_sym =
         can_try_sym && librpa_int::can_restore_symmetry_kstar_meanfield(
                            *symmetry_context_, wfc_layouts, meanfield_df, kfrac_band, atom_nw);

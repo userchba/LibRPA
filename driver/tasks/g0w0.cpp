@@ -107,8 +107,7 @@ void driver::prepare_crpa_optical_velocity()
                           : librpa_int::join_path(driver_params.input_dir, name);
     const auto ds = librpa_int::api::get_dataset_instance(h);
     ds->invalidate_native_headwing_frame();
-    ds->native_velocity = librpa_int::make_headwing_velocity(
-        ds->mf, ds->blacs_h, get_bool(opts.use_kpara_scf_eigvec) ? &ds->scfk_blacs_ctxt : nullptr);
+    ds->native_velocity = librpa_int::make_headwing_velocity(ds->mf, ds->blacs_h, nullptr);
     read_velocity(path, ds->native_velocity);
 }
 

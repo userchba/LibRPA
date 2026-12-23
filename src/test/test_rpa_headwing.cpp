@@ -2108,7 +2108,8 @@ librpa_int::DistributedVelocity distribute_velocity(const librpa_int::velocity_m
 {
     const int n = velocity[0][0][0].nr;
     auto result = librpa_int::make_headwing_velocity(
-        static_cast<int>(velocity.size()), static_cast<int>(velocity[0].size()), n, n, grid, nullptr);
+        static_cast<int>(velocity.size()), static_cast<int>(velocity[0].size()), n, n, grid,
+        nullptr);
     result.fill([&](int spin, int ik, int axis, int upper, int lower)
                 { return velocity[spin][ik][axis](upper, lower); });
     return result;
@@ -2586,7 +2587,8 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
                 const auto &pbc = reduced ? ibz_pbc : full_pbc;
                 const auto &context = reduced ? ctx : full_ctx;
                 KPointBlacsParallelContext kctx(
-                    KPointBlacsProcessShape(n_groups, n_ranks / n_groups, true), MPI_COMM_WORLD, nk);
+                    KPointBlacsProcessShape(n_groups, n_ranks / n_groups, true), MPI_COMM_WORLD,
+                    nk);
                 const auto desc_wfc = kctx.create_array_desc(2, 4, 1, 1);
                 MeanField distributed_mf = reduced ? ibz_mf : full_mf;
                 for (int ik = 0; ik != nk; ++ik)
@@ -2629,9 +2631,9 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
                                 distributed_error,
                                 std::abs(head(alpha, beta) - full_head[frequency](alpha, beta)));
                         for (int mu = 0; mu != 2; ++mu)
-                            distributed_error =
-                                std::max(distributed_error,
-                                         std::abs(wing(mu, alpha) - full_wing[frequency](mu, alpha)));
+                            distributed_error = std::max(
+                                distributed_error,
+                                std::abs(wing(mu, alpha) - full_wing[frequency](mu, alpha)));
                     }
                 }
                 distributed.wing_mu_to_lambda(sqrt_v, sqrt_desc, 2);
@@ -2644,10 +2646,11 @@ void test_ibz_soc_headwing_matches_complete_complex_bz(const BlacsCtxtHandler &b
                             distributed_error = std::max(
                                 distributed_error, std::abs(actual(row, col) - expected(row, col)));
                 }
-                MPI_Allreduce(MPI_IN_PLACE, &distributed_error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &distributed_error, 1, MPI_DOUBLE, MPI_MAX,
+                              MPI_COMM_WORLD);
                 if (librpa_int::global::mpi_comm_global_h.is_root())
-                    std::cout << "SOC k-BLACS symmetry error, " << (reduced ? "IBZ" : "full BZ") << ", "
-                              << n_groups << " k groups: " << distributed_error << std::endl;
+                    std::cout << "SOC k-BLACS symmetry error, " << (reduced ? "IBZ" : "full BZ")
+                              << ", " << n_groups << " k groups: " << distributed_error << std::endl;
                 assert(distributed_error < 2e-11);
                 maximum_error = std::max(maximum_error, distributed_error);
             }

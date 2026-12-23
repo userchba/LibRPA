@@ -189,7 +189,8 @@ Analytic head/wing calculations can receive velocity matrices through
 {librpa}`Handler::set_velocity_matrix` and
 {librpa}`Handler::set_velocity_matrix_packed`. These setters are not currently
 exposed by the Fortran wrapper. Matrix elements are ordered as
-`[spin][k-point][Cartesian component][row state][column state]`.
+`[spin][k-point][Cartesian component][row state][column state]`. Pass the
+same matrices on every rank; each rank keeps only its share of them.
 
 For spinor workflows, initialize the handler with two spinor components, then use the spinor
 wavefunction setters. Internally, LibRPA selects the normal or spinor path from the mean-field
@@ -406,12 +407,12 @@ the analytic wing automatically. For strict 2D, also supply the area and
 auxiliary monopole normalization decoded from the matching producer export.
 
 `librpa_get_optical_result` provides a noncollective, rank-local owning snapshot
-of the computed velocity, frequency nodes, head and auxiliary wing matrices.
+of the frequency nodes, head and auxiliary wing matrices.
 Its public `LibrpaOpticalResult` fields describe row-major, interleaved-complex
 arrays and their dimensions. Read those fields directly or obtain a borrowed
 copy with `librpa_get_optical_view`; both refer to the same read-only arrays.
-`velocity_ri` is null after a native velocity calculation, because no rank has
-the complete matrices. The snapshot survives changes to, or destruction of, its handler. Release only
+`velocity_ri` is always null, because no rank has the complete velocity matrices.
+The snapshot survives changes to, or destruction of, its handler. Release only
 the original result with `librpa_delete_optical_result`; do not free individual
 arrays or delete a copied view. A snapshot does not gather a global
 matrix from distributed ranks. The C++ Handler wrappers preserve the same

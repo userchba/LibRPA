@@ -207,12 +207,13 @@ For options 3, 4, and 53, the default `option_velocity = pyatb` preserves the
 existing reader: it looks for a velocity matrix produced by an external optical
 code under `pyatb_librpa_df/`. When ABACUS writes the real-space H(R), S(R) and
 r(R) blocks, prefer `option_velocity = native` — LibRPA then differentiates
-those blocks itself and no external velocity file is needed. With
+those blocks itself and no external velocity file is needed. Every rank reads only
+its own band pairs from the file, in the layout described above. With
 `output_level = debug`, either path writes `g0w0_velocity.csv` and
 `g0w0_headwing.csv` under `output_dir`, containing complete complex velocity, head
 and auxiliary-wing arrays. The head/wing snapshot is written before Wc consumes the
 auxiliary wing. These diagnostic files do not change the response calculation. At this
-output level the native velocity keeps all band pairs, distributed over the ranks, and
+output level the velocity keeps all band pairs, distributed over the ranks, and
 rank zero collects one band matrix at a time for the file.
 
 ### Run the calculation
