@@ -60,6 +60,13 @@ endif()
 add_test(NAME test_la_connector_single_rank_subcommunicators
   COMMAND mpirun -np 4 $<TARGET_FILE:test_la_connector_single_rank>)
 config_test(test_linear_algebra_options 1)
+config_test(test_native_velocity 4)
+foreach(nprocs 1 6)
+  add_test(NAME test_native_velocity_np${nprocs}
+    COMMAND mpirun -np ${nprocs} $<TARGET_FILE:test_native_velocity>)
+endforeach()
+set_tests_properties(test_native_velocity test_native_velocity_np1 test_native_velocity_np6
+  PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
 if(LIBRPA_USE_DDLA AND LIBRPA_USE_LIBRI)
   config_test(test_rpa_gamma_lu 4)
   set_tests_properties(test_rpa_gamma_lu PROPERTIES TIMEOUT 60)

@@ -10,7 +10,6 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <tuple>
 #include <vector>
 
 #include "../../src/utils/constants.h"
@@ -44,51 +43,6 @@ int last_integer(const std::string& text)
     const int value = std::stoi(token, &end);
     if (end != token.size()) throw std::runtime_error("Invalid QSGW AO CSR header");
     return value;
-}
-
-enum class CsrFormat
-{
-    Compact,
-    Legacy,
-    Modern,
-};
-
-std::tuple<int, int, CsrFormat> header(std::istream& input)
-{
-    std::string first = line(input);
-    if (first.find("--- Ionic Step") != std::string::npos)
-    {
-        int n = -1, nr = -1;
-        std::string text;
-        while (std::getline(input, text))
-        {
-            if (text.find("--- Ionic Step") != std::string::npos)
-                throw std::runtime_error("Multiple ionic steps in QSGW AO CSR input");
-            if (text.find("number of localized basis") != std::string::npos)
-            {
-                if (!(std::istringstream(text) >> n))
-                    throw std::runtime_error("Invalid QSGW AO CSR basis count");
-            }
-            if (text.find("number of Bravais lattice vector R") != std::string::npos)
-            {
-                if (!(std::istringstream(text) >> nr))
-                    throw std::runtime_error("Invalid QSGW AO CSR R count");
-            }
-            if (text.find("CSR Format") != std::string::npos)
-            {
-                if (n <= 0 || nr < 0) throw std::runtime_error("Invalid QSGW AO CSR dimensions");
-                return {n, nr, CsrFormat::Modern};
-            }
-        }
-        throw std::runtime_error("Missing CSR Format section in QSGW AO input");
-    }
-    const bool native = first.find("STEP:") != std::string::npos ||
-                        first.find("Matrix Dimension") != std::string::npos;
-    if (first.find("STEP:") != std::string::npos) first = line(input);
-    const int n = last_integer(first);
-    const int nr = last_integer(line(input));
-    if (n <= 0 || nr < 0) throw std::runtime_error("Invalid QSGW AO CSR dimensions");
-    return {n, nr, native ? CsrFormat::Legacy : CsrFormat::Compact};
 }
 
 void skip_comment_lines(std::istream& input)
@@ -219,6 +173,44 @@ void write_full_hamiltonian_csr(std::ostream& output, const librpa_int::Localize
 }
 }  // namespace
 
+std::tuple<int, int, CsrFormat> read_csr_header(std::istream& input)
+{
+    std::string first = line(input);
+    if (first.find("--- Ionic Step") != std::string::npos)
+    {
+        int n = -1, nr = -1;
+        std::string text;
+        while (std::getline(input, text))
+        {
+            if (text.find("--- Ionic Step") != std::string::npos)
+                throw std::runtime_error("Multiple ionic steps in QSGW AO CSR input");
+            if (text.find("number of localized basis") != std::string::npos)
+            {
+                if (!(std::istringstream(text) >> n))
+                    throw std::runtime_error("Invalid QSGW AO CSR basis count");
+            }
+            if (text.find("number of Bravais lattice vector R") != std::string::npos)
+            {
+                if (!(std::istringstream(text) >> nr))
+                    throw std::runtime_error("Invalid QSGW AO CSR R count");
+            }
+            if (text.find("CSR Format") != std::string::npos)
+            {
+                if (n <= 0 || nr < 0) throw std::runtime_error("Invalid QSGW AO CSR dimensions");
+                return {n, nr, CsrFormat::Modern};
+            }
+        }
+        throw std::runtime_error("Missing CSR Format section in QSGW AO input");
+    }
+    const bool native = first.find("STEP:") != std::string::npos ||
+                        first.find("Matrix Dimension") != std::string::npos;
+    if (first.find("STEP:") != std::string::npos) first = line(input);
+    const int n = last_integer(first);
+    const int nr = last_integer(line(input));
+    if (n <= 0 || nr < 0) throw std::runtime_error("Invalid QSGW AO CSR dimensions");
+    return {n, nr, native ? CsrFormat::Legacy : CsrFormat::Compact};
+}
+
 librpa_int::LocalizedAoOperators read_headwing_ao_operators(const std::string& overlap_file,
                                                             const std::string& position_file,
                                                             const double position_scale_bohr)
@@ -227,8 +219,8 @@ librpa_int::LocalizedAoOperators read_headwing_ao_operators(const std::string& o
         throw std::runtime_error("Invalid head/wing position-unit conversion");
     std::ifstream s(overlap_file), r(position_file);
     if (!s || !r) throw std::runtime_error("Cannot open QSGW head/wing S(R) or r(R) CSR input");
-    const auto [n, ns, format_s] = header(s);
-    const auto [nr, nr_blocks, format_r] = header(r);
+    const auto [n, ns, format_s] = read_csr_header(s);
+    const auto [nr, nr_blocks, format_r] = read_csr_header(r);
     if (n != nr) throw std::runtime_error("QSGW head/wing S(R) and r(R) dimensions differ");
     librpa_int::LocalizedAoOperators result;
     result.dimension = n;
@@ -275,7 +267,7 @@ librpa_int::LocalizedMatrix read_headwing_hamiltonian_csr(const std::string& fil
         throw std::runtime_error("Invalid head/wing Hamiltonian-unit conversion");
     std::ifstream input(filename);
     if (!input) throw std::runtime_error("Cannot open head/wing H(R) CSR input: " + filename);
-    const auto [n, nr, format] = header(input);
+    const auto [n, nr, format] = read_csr_header(input);
     librpa_int::LocalizedMatrix result;
     for (int i = 0; i < nr; ++i)
     {

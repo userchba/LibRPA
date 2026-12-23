@@ -614,6 +614,10 @@ public:
     //! Collective original-H/S/r velocity in the loaded SCF frame; input on rank zero.
     void prepare_native_velocity(const Options &opts, const LibrpaNativeVelocityInput *root_input,
                                  bool prepare_optical = true);
+    //! Same calculation from operator nonzeros that are spread over the ranks.
+    void prepare_native_velocity_distributed(const Options &opts,
+                                             const LibrpaDistributedVelocityInput &local_input,
+                                             bool prepare_optical = true);
     //! Noncollective owning snapshot of this rank's numerical optical results.
     OpticalResult get_optical_result() const;
 

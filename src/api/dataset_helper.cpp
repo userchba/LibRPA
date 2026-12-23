@@ -427,7 +427,8 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
                                                    bool need_wing,
                                                    const HeadwingBandSelection *excluded)
 {
-    if (ds.velocity_matrix.empty())
+    const bool native = !ds.native_velocity.empty();
+    if (!native && ds.velocity_matrix.empty())
     {
         throw LIBRPA_RUNTIME_ERROR("analytic head/wing requested but velocity matrix is not set");
     }
@@ -452,8 +453,8 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
         throw LIBRPA_RUNTIME_ERROR("analytic head/wing auxiliary basis is not initialized");
 
     const bool use_headwing_symmetry =
-        !use_full_bz_frame && (opts.use_symmetry_rpa == LIBRPA_SWITCH_ON ||
-                               opts.use_symmetry_gw == LIBRPA_SWITCH_ON);
+        !native && (opts.use_symmetry_rpa == LIBRPA_SWITCH_ON ||
+                    opts.use_symmetry_gw == LIBRPA_SWITCH_ON);
     if (excluded && (use_headwing_symmetry || opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
                      opts.use_2d_dielectric == LIBRPA_SWITCH_ON))
         throw LIBRPA_INVALID_ARGUMENT(
@@ -473,10 +474,11 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
     // the SCF k-BLACS context does not describe it.
     const bool headwing_kpara = use_full_bz_frame ? false : use_kpara_eigvec;
     auto optical = std::make_unique<diele_func>(
-        mf, use_full_bz_frame ? ds.headwing_full_bz_velocity : ds.velocity_matrix, headwing_kfrac,
+        mf, ds.velocity_matrix, headwing_kfrac,
         ds.basis_wfc, headwing_basis_aux, freqs, mf.get_n_aos(), mf.get_n_states(),
         mf.get_n_spins(), headwing_basis_aux.nb_total, headwing_pbc, ds.comm_h, ds.blacs_h,
         headwing_kpara, use_full_bz_frame ? nullptr : &ds.scfk_blacs_ctxt, &desc_scf_wfc);
+    if (native) optical->set_distributed_velocity(ds.native_velocity);
     optical->use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
     optical->use_soc = mf.get_n_spinor() > 1;
     // librpa_set_wg_ekb_efermi accepts IBZ occupations that carry the k-star

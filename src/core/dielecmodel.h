@@ -79,6 +79,35 @@ using HeadwingBandSelection = std::vector<std::vector<std::vector<double>>>;
 void initialize_velocity_matrix(velocity_matrix_t &velocity, int n_spins, int n_kpoints,
                                 int n_states);
 
+//! Band velocity stored only where the optical head and wing read it.
+//!
+//! A transition needs v(upper, lower) for a lower state that can be occupied.
+//! The rank that holds the wing charge vertex C(lower, upper) holds this
+//! element, so no rank keeps a complete band matrix. v(lower, upper) is its
+//! complex conjugate. Elements with upper < lower are not defined.
+struct DistributedVelocity
+{
+    //! Layout of the n_states x n_states charge vertex: (lower, upper).
+    ArrayDesc pairs;
+    //! Only bands [0, n_lower) are stored as lower states.
+    int n_lower = 0;
+    //! k points whose blocks are on the grid of this rank.
+    std::vector<int> kpoints;
+    //! [spin][k][axis](local upper, local lower) in Ha Bohr; empty for other k points.
+    velocity_matrix_t blocks;
+
+    bool empty() const { return blocks.empty(); }
+};
+
+//! Layout of the wing charge vertex on a k-group grid or on the world grid.
+ArrayDesc headwing_pair_desc(int n_states, const BlacsCtxtHandler &grid, bool kpoint_groups);
+//! One more than the highest band that can be the lower state of a transition.
+int headwing_lower_band_count(const MeanField &mf);
+//! Collective diagnostic: one band matrix on the root rank, empty elsewhere.
+//! Pairs that are not stored are zero.
+ComplexMatrix gather_velocity(const DistributedVelocity &velocity, int spin, int ik, int axis,
+                              const MpiCommHandler &comm);
+
 std::vector<int> map_kpoints_by_coordinates(
     const std::vector<Vector3_Order<double>> &target_kpoints,
     const std::vector<Vector3_Order<double>> &source_kpoints, double tolerance = 1.0e-5);
@@ -244,6 +273,7 @@ private:
     const AtomicBasis &atomic_basis_wfc_;
     const AtomicBasis &atomic_basis_abf_;
     const velocity_matrix_t &velocity_;
+    const DistributedVelocity *distributed_velocity_ = nullptr;
     velocity_matrix_t direct_full_bz_velocity_;
     MeanField direct_full_bz_wfc_;
     std::vector<std::vector<int>> direct_full_bz_velocity_member_source_ik_;
@@ -304,6 +334,13 @@ public:
     bool has_direct_full_bz_headwing_inputs() const
     {
         return !direct_full_bz_velocity_.empty() && direct_full_bz_wfc_.initialized();
+    }
+
+    //! Use distributed full-BZ blocks instead of the replicated constructor input.
+    //! The caller keeps them alive as long as this object.
+    void set_distributed_velocity(const DistributedVelocity &velocity)
+    {
+        distributed_velocity_ = &velocity;
     }
 
     // Public access to the head/wing mean-field copy for driver-side validation
@@ -380,6 +417,18 @@ public:
     void cal_head();
 
 private:
+    //! Storage position of v(upper, lower). False if another rank holds it.
+    bool locate_velocity(int lower, int upper, int &row, int &column) const
+    {
+        row = upper;
+        column = lower;
+        if (distributed_velocity_ == nullptr) return true;
+        if (lower >= distributed_velocity_->n_lower) return false;
+        row = distributed_velocity_->pairs.indx_g2l_c(upper);
+        column = distributed_velocity_->pairs.indx_g2l_r(lower);
+        return row >= 0 && column >= 0;
+    }
+    void check_velocity_dimensions() const;
     // Full-BZ head summation (the historical path, now also used as the fallback
     // when symmetry restoration is unavailable). Expects wg indexed as wg(ik, ib).
     void cal_head_full_bz();

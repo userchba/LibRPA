@@ -156,3 +156,14 @@ if(BUILD_SHARED_LIBS)
   target_link_libraries(test_reader_nao_overlap PRIVATE ${math_libs} ${parallel_libs})
 endif()
 add_test(NAME test_reader_nao_overlap COMMAND $<TARGET_FILE:test_reader_nao_overlap>)
+
+add_executable(test_distributed_csr test_distributed_csr.cpp)
+target_link_libraries(test_distributed_csr PRIVATE librpa_file_reader)
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(test_distributed_csr PRIVATE ${math_libs} ${parallel_libs})
+endif()
+foreach(nprocs 1 3)
+  add_test(NAME test_distributed_csr_np${nprocs}
+    COMMAND mpirun -np ${nprocs} $<TARGET_FILE:test_distributed_csr>
+      ${CMAKE_CURRENT_BINARY_DIR}/distributed-csr-np${nprocs})
+endforeach()

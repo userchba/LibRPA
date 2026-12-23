@@ -1,11 +1,22 @@
 #pragma once
 
+#include <istream>
 #include <string>
+#include <tuple>
 
 #include "../../src/math/localized_operator.h"
 
 namespace librpa::reader
 {
+enum class CsrFormat
+{
+    Compact,
+    Legacy,
+    Modern,
+};
+//! AO dimension, number of R blocks and layout. Leaves input at the first block.
+std::tuple<int, int, CsrFormat> read_csr_header(std::istream& input);
+
 // Native ABACUS compact/legacy/HContainer CSR: S dimensionless, r in Bohr.
 // QSGW supplies its current H in memory. G0W0 and native-baseline QSGW export
 // read the original DFT H below.

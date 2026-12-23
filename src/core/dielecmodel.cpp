@@ -1173,6 +1173,75 @@ void initialize_velocity_matrix(velocity_matrix_t &velocity, const int n_spins,
     }
 }
 
+ArrayDesc headwing_pair_desc(const int n_states, const BlacsCtxtHandler &grid,
+                             const bool kpoint_groups)
+{
+    ArrayDesc desc(grid);
+    if (kpoint_groups)
+    {
+        const int block = get_capped_blacs_block_size(n_states, wfc_gemm_block_size_opt, grid);
+        desc.init(n_states, n_states, block, block, 0, 0);
+    }
+    else
+        desc.init_1b1p(n_states, n_states, 0, 0);
+    return desc;
+}
+
+int headwing_lower_band_count(const MeanField &mf)
+{
+    // Head and wing skip pairs with a weight below 1e-8. Keep a margin for the
+    // k-star and spin factors that scale the stored occupations.
+    constexpr double occupied = 1.0e-12;
+    int count = 0;
+    for (const auto &weights : mf.get_weight())
+        for (int ik = 0; ik != weights.nr; ++ik)
+            for (int band = count; band != weights.nc; ++band)
+                if (weights(ik, band) > occupied) count = band + 1;
+    return count;
+}
+
+ComplexMatrix gather_velocity(const DistributedVelocity &velocity, const int spin, const int ik,
+                              const int axis, const MpiCommHandler &comm)
+{
+    struct Element
+    {
+        int lower, upper;
+        double real, imaginary;
+    };
+    const auto &block = velocity.blocks.at(spin).at(ik).at(axis);
+    std::vector<Element> local, all;
+    for (int row = 0; row != block.nr; ++row)
+        for (int column = 0; column != block.nc; ++column)
+        {
+            const int upper = velocity.pairs.indx_l2g_c(row);
+            const int lower = velocity.pairs.indx_l2g_r(column);
+            if (lower <= upper)
+                local.push_back(
+                    {lower, upper, block(row, column).real(), block(row, column).imag()});
+        }
+    const int count = static_cast<int>(local.size());
+    std::vector<int> counts(comm.nprocs), begin(comm.nprocs + 1, 0);
+    MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, comm.comm);
+    std::partial_sum(counts.begin(), counts.end(), begin.begin() + 1);
+    if (comm.is_root()) all.resize(begin.back());
+    MPI_Datatype type;
+    MPI_Type_contiguous(sizeof(Element), MPI_BYTE, &type);
+    MPI_Type_commit(&type);
+    MPI_Gatherv(local.data(), count, type, all.data(), counts.data(), begin.data(), type, 0,
+                comm.comm);
+    MPI_Type_free(&type);
+    if (!comm.is_root()) return {};
+    ComplexMatrix result(velocity.pairs.m(), velocity.pairs.n());
+    for (const auto &element : all)
+    {
+        const std::complex<double> value{element.real,
+                                         element.lower == element.upper ? 0.0 : element.imaginary};
+        result(element.upper, element.lower) = value;
+        result(element.lower, element.upper) = std::conj(value);
+    }
+    return result;
+}
+
 std::vector<int> map_kpoints_by_coordinates(
     const std::vector<Vector3_Order<double>> &target_kpoints,
     const std::vector<Vector3_Order<double>> &source_kpoints, const double tolerance)
@@ -1633,28 +1702,25 @@ void diele_func::normalize_ibz_star_weighted_occupations()
     }
 }
 
-void diele_func::init(double coulomb_eigen_threshold, const librpa_int::atpair_k_cplx_mat_t &Vq)
+void diele_func::check_velocity_dimensions() const
 {
-    this->n_abf = atomic_basis_abf_.nb_total;
-    this->nk = this->kfrac_band.size();
-    if (use_soc && nk < pbc_.get_n_cells_bvk())
+    if (distributed_velocity_ != nullptr)
     {
-        if (!use_symmetry || symmetry_context_ == nullptr || !symmetry_context_->available ||
-            symmetry_context_->spin_operations.empty() ||
-            symmetry_context_->count_kstar_members() !=
-                static_cast<std::size_t>(pbc_.get_n_cells_bvk()) ||
-            !atomic_basis_wfc_.has_l_shells())
+        const auto &velocity = *distributed_velocity_;
+        if (static_cast<int>(velocity.blocks.size()) != n_spin ||
+            velocity.pairs.m() != n_states || velocity.pairs.n() != n_states)
             throw LIBRPA_RUNTIME_ERROR(
-                "IBZ SOC head/wing requires complete magnetic k-stars and AO shell metadata");
-        const auto layouts =
-            atomic_basis_wfc_.build_species_basis_layouts(symmetry_context_->atom_to_type);
-        if (!can_restore_symmetry_kstar_meanfield(*symmetry_context_, layouts, meanfield_df,
-                                                  kfrac_band, atom_nw))
-            throw LIBRPA_RUNTIME_ERROR("IBZ SOC head/wing cannot restore the supplied eigenframe");
-        if (!has_direct_full_bz_headwing_inputs() && use_kpara_eigvec_)
+                "distributed head/wing velocity dimensions are inconsistent with meanfield");
+        for (const auto &spin : velocity.blocks)
+            if (static_cast<int>(spin.size()) != nk)
+                throw LIBRPA_RUNTIME_ERROR(
+                    "distributed head/wing velocity k points are inconsistent with k path");
+        if (nk != pbc_.get_n_cells_bvk())
+            throw LIBRPA_RUNTIME_ERROR("distributed head/wing velocity requires the full k mesh");
+        if (headwing_lower_band_count(meanfield_df) > velocity.n_lower)
             throw LIBRPA_RUNTIME_ERROR(
-                "IBZ-only SOC head/wing requires undistributed AO/band wave-function blocks; "
-                "disable use_kpara_scf_eigvec or supply paired full-BZ inputs");
+                "occupations changed after the native velocity was built; prepare it again");
+        return;
     }
     if (static_cast<int>(velocity_.size()) != n_spin)
         throw LIBRPA_RUNTIME_ERROR(
@@ -1678,6 +1744,32 @@ void diele_func::init(double coulomb_eigen_threshold, const librpa_int::atpair_k
             }
         }
     }
+}
+
+void diele_func::init(double coulomb_eigen_threshold, const librpa_int::atpair_k_cplx_mat_t &Vq)
+{
+    this->n_abf = atomic_basis_abf_.nb_total;
+    this->nk = this->kfrac_band.size();
+    if (use_soc && nk < pbc_.get_n_cells_bvk())
+    {
+        if (!use_symmetry || symmetry_context_ == nullptr || !symmetry_context_->available ||
+            symmetry_context_->spin_operations.empty() ||
+            symmetry_context_->count_kstar_members() !=
+                static_cast<std::size_t>(pbc_.get_n_cells_bvk()) ||
+            !atomic_basis_wfc_.has_l_shells())
+            throw LIBRPA_RUNTIME_ERROR(
+                "IBZ SOC head/wing requires complete magnetic k-stars and AO shell metadata");
+        const auto layouts =
+            atomic_basis_wfc_.build_species_basis_layouts(symmetry_context_->atom_to_type);
+        if (!can_restore_symmetry_kstar_meanfield(*symmetry_context_, layouts, meanfield_df,
+                                                  kfrac_band, atom_nw))
+            throw LIBRPA_RUNTIME_ERROR("IBZ SOC head/wing cannot restore the supplied eigenframe");
+        if (!has_direct_full_bz_headwing_inputs() && use_kpara_eigvec_)
+            throw LIBRPA_RUNTIME_ERROR(
+                "IBZ-only SOC head/wing requires undistributed AO/band wave-function blocks; "
+                "disable use_kpara_scf_eigvec or supply paired full-BZ inputs");
+    }
+    check_velocity_dimensions();
     if (has_direct_full_bz_headwing_inputs())
     {
         if (symmetry_context_ == nullptr ||
@@ -1814,8 +1906,9 @@ void diele_func::cal_head()
             "constrained optical head requires full BZ and 3D dielectric");
     profiler.start("cal_head");
 
-    const bool can_try_sym =
-        use_symmetry && symmetry_context_ != nullptr && atomic_basis_wfc_.has_l_shells();
+    // Distributed velocity already covers the full mesh.
+    const bool can_try_sym = use_symmetry && distributed_velocity_ == nullptr &&
+                             symmetry_context_ != nullptr && atomic_basis_wfc_.has_l_shells();
     const auto wfc_layouts =
         can_try_sym ? atomic_basis_wfc_.build_species_basis_layouts(symmetry_context_->atom_to_type)
                     : std::vector<SpeciesBasisLayout>{};
@@ -1885,7 +1978,10 @@ void diele_func::cal_head_full_bz()
     // wg is indexed as wg(ik, ib) so that k-dependent occupations are honored.
     std::complex<double> tmp;
     const bool use_kblacs = use_matching_kpoint_blacs(nk, kblacs_ctxt_);
-    const auto kpoints = headwing_local_kpoint_roots(nk, kblacs_ctxt_);
+    const auto *distributed = distributed_velocity_;
+    // Replicated velocity is summed once per k group, distributed blocks on every rank.
+    const auto kpoints =
+        distributed ? distributed->kpoints : headwing_local_kpoint_roots(nk, kblacs_ctxt_);
     std::vector<std::array<std::complex<double>, 9>> head_k_iomega0(as_size(nk));
     for (auto &head_k : head_k_iomega0) head_k.fill({0.0, 0.0});
 
@@ -1893,14 +1989,15 @@ void diele_func::cal_head_full_bz()
     {
         auto &wg = this->meanfield_df.get_weight()[ispin];
         auto &eigenvalues = this->meanfield_df.get_eigenvals()[ispin];
-        const auto &velocity = this->velocity_[ispin];
+        const auto &velocity = distributed ? distributed->blocks[ispin] : this->velocity_[ispin];
         for (const int ik : kpoints)
         {
             for (int iocc = 0; iocc != n_states; iocc++)
             {
                 for (int iunocc = 0; iunocc != n_states; iunocc++)
                 {
-                    if (iocc < iunocc)
+                    int row, column;
+                    if (iocc < iunocc && locate_velocity(iocc, iunocc, row, column))
                     {
                         const double retained = retained_band_pair_weight(ispin, ik, iocc, iunocc);
                         if (retained == 0.0) continue;
@@ -1918,12 +2015,15 @@ void diele_func::cal_head_full_bz()
                             {
                                 for (int beta = 0; beta != 3; beta++)
                                 {
+                                    const auto velocity_occ_unocc =
+                                        distributed ? std::conj(velocity[ik][beta](row, column))
+                                                    : velocity[ik][beta](iocc, iunocc);
                                     for (size_t iomega = 0; iomega != this->omega.size(); iomega++)
                                     {
                                         double omega_ev = this->omega[iomega];  // * HA2EV;
                                         tmp = 2.0 * factor * retained *
-                                              velocity[ik][alpha](iunocc, iocc) *
-                                              velocity[ik][beta](iocc, iunocc) /
+                                              velocity[ik][alpha](row, column) *
+                                              velocity_occ_unocc /
                                               (egap * egap + omega_ev * omega_ev) / egap;
                                         this->head.at(iomega)(alpha, beta) -= tmp;
                                         if (iomega == 0)
@@ -1938,7 +2038,9 @@ void diele_func::cal_head_full_bz()
             }
         }
     }
-    if (use_kblacs) allreduce_head_matrices(this->head, comm_h.comm);
+    if (use_kblacs || distributed) allreduce_head_matrices(this->head, comm_h.comm);
+    if (distributed)
+        comm_h.reduce(MPI_IN_PLACE, head_k_iomega0.front().data(), nk * 9, 0, MPI_SUM);
     if (comm_h.is_root())
     {
         for (int ik = 0; ik != nk; ++ik)
@@ -2269,8 +2371,9 @@ void diele_func::cal_wing(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
     if (!excluded_band_pairs_.empty() && (use_symmetry || use_2d_dielectric))
         throw LIBRPA_INVALID_ARGUMENT(
             "constrained optical wing requires full BZ and 3D dielectric");
-    const bool can_try_sym =
-        use_symmetry && symmetry_context_ != nullptr && atomic_basis_wfc_.has_l_shells();
+    // Distributed velocity already covers the full mesh.
+    const bool can_try_sym = use_symmetry && distributed_velocity_ == nullptr &&
+                             symmetry_context_ != nullptr && atomic_basis_wfc_.has_l_shells();
     const auto wfc_layouts =
         can_try_sym ? atomic_basis_wfc_.build_species_basis_layouts(symmetry_context_->atom_to_type)
                     : std::vector<SpeciesBasisLayout>{};
@@ -2334,6 +2437,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
             "wave-function descriptor");
     }
     const BlacsCtxtHandler &wing_blacs_h = use_kblacs ? kblacs_ctxt_->blacs_h : blacs_h;
+    const auto *distributed = distributed_velocity_;
     const auto kpoints_local = headwing_local_kpoints(nk, use_kblacs ? kblacs_ctxt_ : nullptr);
 
     ArrayDesc desc_nao_nao(wing_blacs_h);
@@ -2375,7 +2479,13 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                 const bool use_soc_wing = meanfield_df.get_n_spinor() > 1;
                 const auto &eigenvalues = this->meanfield_df.get_eigenvals();
                 const auto &wg = this->meanfield_df.get_weight()[isp];
-                const auto &velocity = this->velocity_[isp][ik];
+                if (distributed && (distributed->pairs.ictxt() != desc_nband_nband.ictxt() ||
+                                    distributed->pairs.mb() != desc_nband_nband.mb() ||
+                                    distributed->pairs.nb() != desc_nband_nband.nb()))
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "distributed velocity and wing charge vertex use different layouts");
+                const auto &velocity =
+                    distributed ? distributed->blocks[isp][ik] : this->velocity_[isp][ik];
                 auto *wing_mu_for_mu = local_wing_mu.data() + as_size(mu) * this->omega.size() * 3;
                 auto *wing_mu_k_iomega0_for_mu =
                     local_wing_mu_k_iomega0.data() + as_size(ik * n_abf + mu) * 3;
@@ -2413,9 +2523,11 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                         factor2 *= retained;
 
                         const auto c_mn = C_mnk(loc_m, loc_n);
+                        int row, column;
+                        if (!locate_velocity(iocc, iunocc, row, column)) continue;
                         const std::array<std::complex<double>, 3> velocity_unocc_occ{
-                            velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
-                            velocity[2](iunocc, iocc)};
+                            velocity[0](row, column), velocity[1](row, column),
+                            velocity[2](row, column)};
                         accumulate_wing_mu_for_pair(this->omega, velocity_unocc_occ, c_mn, egap,
                                                     factor1, factor2, wing_mu_for_mu,
                                                     wing_mu_k_iomega0_for_mu);

@@ -394,9 +394,12 @@ The public header specifies Fourier, spinor and matrix-storage conventions.
 
 `librpa_prepare_native_velocity` is collective over the handler communicator.
 Only its rank zero supplies the borrowed operator views; other ranks pass a
-null input pointer. The operators remain valid until the call returns. The
+null input pointer. The operators remain valid until the call returns.
+`librpa_prepare_native_velocity_distributed` performs the same calculation from
+operator nonzeros that are already spread over the ranks, in any order and
+split. Use it for large systems: no rank then needs a dense operator. The
 calculation preserves the loaded SCF energies, occupations and eigenvectors,
-sets the velocity through the existing public setter, and optionally prepares
+keeps the velocity distributed, and optionally prepares
 analytic head/wing. Pass numerical option 3, 4, or 53. For
 option 3 or 53 with optical preparation, the shared Wc implementation consumes
 the analytic wing automatically. For strict 2D, also supply the area and
@@ -407,7 +410,8 @@ of the computed velocity, frequency nodes, head and auxiliary wing matrices.
 Its public `LibrpaOpticalResult` fields describe row-major, interleaved-complex
 arrays and their dimensions. Read those fields directly or obtain a borrowed
 copy with `librpa_get_optical_view`; both refer to the same read-only arrays.
-The snapshot survives changes to, or destruction of, its handler. Release only
+`velocity_ri` is null after a native velocity calculation, because no rank has
+the complete matrices. The snapshot survives changes to, or destruction of, its handler. Release only
 the original result with `librpa_delete_optical_result`; do not free individual
 arrays or delete a copied view. A snapshot does not gather a global
 matrix from distributed ranks. The C++ Handler wrappers preserve the same

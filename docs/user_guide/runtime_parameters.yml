@@ -333,8 +333,10 @@ blocks:
       are retained in AO-major/spinor-minor order. On a symmetry-reduced SCF
       grid the IBZ states are expanded to the full mesh before H(R)/S(R)/r(R) are
       differentiated; no second eigenproblem is solved and the main GW stages keep
-      the reduced grid. K-point-parallel SCF eigenvectors are accepted: the
-      head/wing frame is replicated from the owning ranks first. See the native head/wing example in
+      the reduced grid. Velocity stays
+      distributed: every rank keeps only the occupied-unoccupied pairs whose wing it
+      evaluates, on the k-point group grids with `use_kpara_scf_eigvec = true`.
+      See the native head/wing example in
       [Driver Usage](driver_usage.md#native-g0w0-headwing-velocity).
     fields:
       - driver.option_velocity

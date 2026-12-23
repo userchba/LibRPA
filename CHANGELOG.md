@@ -28,6 +28,12 @@
 
 ### Added
 
+- Distributed the native G0W0/cRPA velocity (`option_velocity = native`): every rank
+  reads its share of the H(R), S(R) and r(R) nonzeros, the projection uses
+  block-cyclic matrices, and only the band pairs of the head and wing are stored.
+  Added `librpa_prepare_native_velocity_distributed` for callers whose operators
+  are already distributed. After a native velocity calculation,
+  `LibrpaOpticalResult.velocity_ri` is null.
 - Added `output_chi0_rf` and `output_chi0_static` (default off) to export the
   bare chi0 of `task = rpa` and single-shot `task = g0w0` in the full auxiliary
   basis, also with `use_shrink_abfs = t`: at the grid node of smallest |omega|,

@@ -54,6 +54,41 @@ extern "C" {
         double auxiliary_monopole_norm_squared;
     } LibrpaNativeVelocityInput;
 
+    /** One nonzero element of a real-space operator, with zero-based AO-spinor
+     * indices and an interleaved complex value.
+     */
+    typedef struct
+    {
+        int row, column;
+        int translation[3];
+        double value_ri[2];
+    } LibrpaLocalizedEntry;
+
+    /** This rank's share of the nonzeros of one operator. Every nonzero belongs
+     * to one rank; the split between ranks is arbitrary and can be empty.
+     */
+    typedef struct
+    {
+        size_t n_entries;
+        const LibrpaLocalizedEntry* entries;
+    } LibrpaLocalizedEntries;
+
+    /** Distributed form of LibrpaNativeVelocityInput. Units, AO order and the
+     * completion of S and r are the same. dimension and n_spins agree on all
+     * ranks; hamiltonian has n_spins items. The two strict-2D values are taken
+     * from handler rank zero.
+     */
+    typedef struct
+    {
+        int dimension;
+        int n_spins;
+        const LibrpaLocalizedEntries* hamiltonian;
+        LibrpaLocalizedEntries overlap;
+        LibrpaLocalizedEntries position[3];
+        double inplane_area_bohr2;
+        double auxiliary_monopole_norm_squared;
+    } LibrpaDistributedVelocityInput;
+
 /**
  * @brief Set meanfield wavefunction dimension.
  * @param[in] h        Handler.
