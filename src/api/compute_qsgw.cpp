@@ -255,6 +255,8 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         [ds](const LibrpaOptions& opts) { initialize_ds_tfgrids(*ds, opts); },
         [ds](const LibrpaOptions& opts, bool wing)
         {
+            // The first update has no device handle yet, and the wing needs one.
+            initialize_ds_global_ddla(*ds, opts);
             initialize_ds_headwing(*ds, opts, wing);
         },
         [ds](bool rotations)

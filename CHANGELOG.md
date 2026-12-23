@@ -119,6 +119,8 @@
 
 ### Fixed
 
+- QSGW creates the DDLA handle before the first head/wing build, as G0W0 and RPA do. The
+  first update used the slow wing path on GPU builds.
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex
   macroscopic head values in the internal Wc interface. Before this fix,
   the Gamma square roots dropped imaginary Coulomb entries, and Cholesky
