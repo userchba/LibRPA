@@ -1,6 +1,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <filesystem>
 #include <fstream>
@@ -30,10 +31,11 @@ void require(const bool condition, const std::string &message)
     if (!condition) throw std::runtime_error(message);
 }
 
-// Write a file as ABACUS does. A real file has plain numbers.
-void write_file(const std::string &name, const CsrFormat format, const int n,
+// Write a file as ABACUS does, and return its nonzeros. A real file has plain numbers.
+Elements write_file(const std::string &name, const CsrFormat format, const int n,
                 const int n_components, const bool real, const int seed)
 {
+    Elements elements;
     std::mt19937 random(seed);
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
     const int n_cells = 5;
@@ -68,6 +70,9 @@ void write_file(const std::string &name, const CsrFormat format, const int n,
                     values.emplace_back(zero ? 0.0 : uniform(random),
                                         zero || real ? 0.0 : uniform(random));
                     columns.push_back(column);
+                    if (!zero)
+                        elements[{component, cell - 2, cell % 2, -cell, row, column}] =
+                            values.back();
                 }
                 pointers.push_back(static_cast<int>(values.size()));
             }
@@ -90,6 +95,7 @@ void write_file(const std::string &name, const CsrFormat format, const int n,
             file << '\n';
         }
     }
+    return elements;
 }
 
 Elements gather(const librpa_int::MpiCommHandler &comm, const librpa::reader::DistributedCsr &csr,
@@ -122,16 +128,12 @@ Elements gather(const librpa_int::MpiCommHandler &comm, const librpa::reader::Di
     return result;
 }
 
-Elements dense_elements(const std::vector<const librpa_int::LocalizedMatrix *> &components)
+Elements scaled(const Elements &elements, const double scale, const bool upper_only)
 {
     Elements result;
-    for (std::size_t component = 0; component < components.size(); ++component)
-        for (const auto &[cell, matrix] : *components[component])
-            for (int row = 0; row < matrix.nr(); ++row)
-                for (int column = 0; column < matrix.nc(); ++column)
-                    if (matrix(row, column) != 0.0)
-                        result[{static_cast<int>(component), cell.x, cell.y, cell.z, row, column}] =
-                            matrix(row, column);
+    for (const auto &[key, value] : elements)
+        if (!upper_only || std::get<5>(key) >= std::get<4>(key))
+            result[key] = {value.real() * scale, value.imag() * scale};
     return result;
 }
 
@@ -142,20 +144,16 @@ void test_formats(const librpa_int::MpiCommHandler &comm, const std::string &dir
         for (const bool real : {false, true})
         {
             const std::string s = directory + "/s.csr", r = directory + "/r.csr";
-            if (comm.is_root())
-            {
-                write_file(s, format, n, 1, real, 7);
-                write_file(r, format, n, 3, real, 11);
-            }
+            // The other ranks only need the elements.
+            const auto name = [&](const std::string &file)
+            { return comm.is_root() ? file : std::string("/dev/null"); };
+            const auto elements_s = write_file(name(s), format, n, 1, real, 7);
+            const auto elements_r = write_file(name(r), format, n, 3, real, 11);
             comm.barrier();
-            // The dense reader defines the meaning of the three layouts.
             const double scale = 1.7;
-            const auto operators = librpa::reader::read_headwing_ao_operators(s, r, scale);
-            const auto hamiltonian = librpa::reader::read_headwing_hamiltonian_csr(s, scale);
-            const auto expected_s = dense_elements({&operators.overlap});
-            const auto expected_h = dense_elements({&hamiltonian});
-            const auto expected_r = dense_elements(
-                {&operators.position[0], &operators.position[1], &operators.position[2]});
+            const auto expected_s = scaled(elements_s, 1.0, true);
+            const auto expected_h = scaled(elements_s, scale, false);
+            const auto expected_r = scaled(elements_r, scale, true);
             require(expected_h.size() > expected_s.size() && !expected_r.empty(),
                     "test data are too simple");
             for (const long long chunk : {1LL, 7LL, 64LL, 1000LL, 1LL << 16})
@@ -165,6 +163,12 @@ void test_formats(const librpa_int::MpiCommHandler &comm, const std::string &dir
                 const auto csr_h = read_distributed_csr(comm, s, 1, false, scale, chunk);
                 const auto csr_r = read_distributed_csr(comm, r, 3, true, scale, chunk);
                 require(csr_s.dimension == n && csr_r.dimension == n, "wrong dimension");
+                // The first R block of S and the first component of that of r are empty.
+                for (const auto *csr : {&csr_s, &csr_h, &csr_r})
+                    require(csr->translations ==
+                                std::vector<std::array<int, 3>>{
+                                    {-2, 0, 0}, {-1, 1, -1}, {0, 0, -2}, {1, 1, -3}, {2, 0, -4}},
+                            "wrong R blocks");
                 require(gather(comm, csr_s, entries) == expected_s, "S(R) differs");
                 require(gather(comm, csr_r, entries) == expected_r, "r(R) differs");
                 require(gather(comm, csr_h, entries) == expected_h, "H(R) differs");
@@ -198,6 +202,47 @@ void test_long_words_and_comments(const librpa_int::MpiCommHandler &comm,
                                 {{0, 0, 0, 0, 1, 1}, 0.3}};
         require(elements == expected, "comment file differs");
     }
+}
+
+void test_operator_files(const librpa_int::MpiCommHandler &comm, const std::string &directory)
+{
+    using librpa::reader::NativeOperatorFiles;
+    const int n = 5;
+    const std::string s = directory + "/s.csr", r = directory + "/r.csr", h = directory + "/h.csr";
+    const std::string wrong = directory + "/wrong.csr";
+    if (comm.is_root())
+    {
+        write_file(s, CsrFormat::Modern, n, 1, true, 1);
+        write_file(r, CsrFormat::Compact, n, 3, true, 2);
+        write_file(h, CsrFormat::Legacy, n, 1, false, 3);
+        write_file(wrong, CsrFormat::Legacy, n + 1, 1, false, 3);
+    }
+    comm.barrier();
+    const NativeOperatorFiles files(comm, s, r, 1.0, {h, s}, 0.5);
+    const auto &input = files.input();
+    require(input.dimension == n && input.n_spins == 2, "wrong operator dimensions");
+    // Every operator has an entry for all five R blocks. In each file one of them is empty.
+    for (const auto *list :
+         {&input.overlap, &input.position[0], &input.position[1], &input.position[2],
+          &input.hamiltonian[0], &input.hamiltonian[1]})
+    {
+        int found[5]{};
+        for (std::size_t i = 0; i < list->n_entries; ++i)
+            ++found[list->entries[i].translation[0] + 2];
+        MPI_Allreduce(MPI_IN_PLACE, found, 5, MPI_INT, MPI_SUM, comm.comm);
+        require(std::all_of(found, found + 5, [](int count) { return count > 0; }),
+                "an R block is missing");
+    }
+    bool rejected = false;
+    try
+    {
+        const NativeOperatorFiles other(comm, s, r, 1.0, {wrong}, 0.5);
+    }
+    catch (const std::exception &)
+    {
+        rejected = true;
+    }
+    require(rejected, "different dimensions are accepted");
 }
 
 void test_errors(const librpa_int::MpiCommHandler &comm, const std::string &directory)
@@ -275,6 +320,7 @@ int main(int argc, char **argv)
         comm.barrier();
         test_formats(comm, directory);
         test_long_words_and_comments(comm, directory);
+        test_operator_files(comm, directory);
         test_errors(comm, directory);
         if (comm.is_root()) std::cout << "distributed CSR tests passed\n";
     }

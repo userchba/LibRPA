@@ -1,5 +1,6 @@
 #include "../core/meanfield_mpi.h"
 #include "../core/qsgw/projection_target.h"
+#include "distributed_states.h"
 
 #include <cmath>
 #include <iostream>
@@ -11,11 +12,19 @@ namespace
 {
 
 using namespace librpa_int;
-using qsgw::validate_live_symmetry_state;
 
 void require(const bool condition, const std::string& message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void validate_live_symmetry_state(const MeanField& state, const AtomicBasis& basis,
+                                  const PeriodicBoundaryData& pbc, const SymmetryContext& symmetry,
+                                  const bool expanded_from_ibz)
+{
+    const librpa_test::DistributedStates states(state);
+    qsgw::validate_live_symmetry_state(states.layout, states.distribute(state), basis, pbc,
+                                       symmetry, expanded_from_ibz);
 }
 
 struct InversionModel
@@ -114,7 +123,22 @@ void test_numerical_frames()
     }
 
     const auto covariant = model.meanfield(std::acos(-1.0) / 4.0);
-    validate_symmetry_band_weights(covariant, model.basis, model.pbc, model.symmetry);
+    const librpa_test::DistributedStates states(covariant);
+    validate_symmetry_band_weights(states.layout, states.distribute(covariant), model.basis,
+                                   model.pbc, model.symmetry);
+    // A rotation by another angle mixes the two parities.
+    const auto broken = model.meanfield(0.31);
+    bool rejected = false;
+    try
+    {
+        validate_symmetry_band_weights(states.layout, states.distribute(broken), model.basis,
+                                       model.pbc, model.symmetry);
+    }
+    catch (const std::runtime_error&)
+    {
+        rejected = true;
+    }
+    require(rejected, "a state that breaks inversion was accepted");
     validate_live_symmetry_state(covariant, model.basis, model.pbc,
                                  model.explicit_spin_symmetry(), false);
     validate_live_symmetry_state(covariant, model.basis, model.pbc, model.symmetry, true);
@@ -135,18 +159,12 @@ void test_numerical_frames()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    try
-    {
-        test_numerical_frames();
-        test_collinear_product_reuse();
-    }
-    catch (const std::exception& error)
-    {
-        std::cerr << error.what() << '\n';
-        return 1;
-    }
-    std::cout << "QSGW live symmetry validation controls passed\n";
-    return 0;
+    return librpa_test::run_mpi_test(argc, argv,
+                                     []
+                                     {
+                                         test_numerical_frames();
+                                         test_collinear_product_reuse();
+                                     });
 }

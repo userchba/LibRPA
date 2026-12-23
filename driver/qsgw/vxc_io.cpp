@@ -260,7 +260,8 @@ Matz read_abacus_vxc_ha(std::istream& input,
 
 VxcMatrices read_qsgw_vxc(const std::string& input_directory, const std::string& prefix,
                           const int nspins, const int nkpoints, const int nspinor,
-                          const bool aims_input, const bool band_path)
+                          const bool aims_input, const bool band_path, const int n_parts,
+                          const int part)
 {
     if (!aims_input && nspinor != 1 && (nspinor != 2 || nspins != 1))
         throw std::invalid_argument(
@@ -276,6 +277,7 @@ VxcMatrices read_qsgw_vxc(const std::string& input_directory, const std::string&
     for (int spin = 0; spin < nspins; ++spin)
         for (int kpoint = 0; kpoint < nkpoints; ++kpoint)
         {
+            if ((spin * nkpoints + kpoint) % n_parts != part) continue;
             std::ostringstream filename;
             filename << path_prefix;
             if (aims_input)

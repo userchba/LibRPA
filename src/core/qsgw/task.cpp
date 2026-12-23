@@ -15,19 +15,17 @@
 
 #include "../../io/fs.h"
 #include "../../io/global_io.h"
-#include "../../math/utils_matrix_mpi.h"
-#include "../../math/utils_matrix_m_mpi.h"
 #include "../../mpi/collective_stage.h"
 #include "../../utils/constants.h"
 #include "../../utils/profiler.h"
 #include "qp_diagnostics.h"
 #include "band_remap.h"
 #include "../hartree.h"
+#include "../meanfield_mpi.h"
 #include "band_output.h"
 #include "checkpoint.h"
 #include "convergence.h"
 #include "correlation_potential.h"
-#include "distributed_matrix.h"
 #include "effective_hamiltonian.h"
 #include "fixed_basis.h"
 #include "hamiltonian_cut.h"
@@ -68,30 +66,6 @@ void configure_coulomb_head(TaskContext& ds, const LibrpaOptions& opts, const Ta
     }
     else
         ds.p_headwing->configure_strict_2d_coulomb_head(false);
-}
-void broadcast_localized(LocalizedMatrix& matrices, const MpiCommHandler& comm, int dimension)
-{
-    int count = matrices.size();
-    comm.bcast(&count, 1, 0);
-    auto source = matrices.begin();
-    for (int i = 0; i < count; ++i)
-    {
-        int r[3]{};
-        Matz block(dimension, dimension, MAJOR::ROW);
-        if (comm.is_root())
-        {
-            r[0] = source->first.x;
-            r[1] = source->first.y;
-            r[2] = source->first.z;
-            for (int row = 0; row < dimension; ++row)
-                for (int col = 0; col < dimension; ++col)
-                    block(row, col) = source->second(row, col);
-            ++source;
-        }
-        comm.bcast(r, 3, 0);
-        comm.bcast(block.ptr(), block.size(), 0);
-        if (!comm.is_root()) matrices[{r[0], r[1], r[2]}] = std::move(block);
-    }
 }
 class ScopedSigmaMatrixRetention
 {
@@ -147,168 +121,101 @@ private:
 };
 
 using librpa_int::collective_all_stage;
-
-template <typename Function>
-void collective_root_stage(const librpa_int::MpiCommHandler& communicator, const std::string& label,
-                           Function&& function)
-{
-    std::exception_ptr root_error;
-    int failed = 0;
-    if (communicator.is_root())
-    {
-        try
-        {
-            function();
-        }
-        catch (const std::exception& error)
-        {
-            failed = 1;
-            root_error = std::current_exception();
-            librpa_int::global::lib_printf(LIBRPA_VERBOSE_CRITICAL, "%s failed: %s\n",
-                                           label.c_str(), error.what());
-        }
-        catch (...)
-        {
-            failed = 1;
-            root_error = std::current_exception();
-        }
-    }
-    communicator.bcast(&failed, 1, 0);
-    if (failed)
-    {
-        if (communicator.is_root()) std::rethrow_exception(root_error);
-        throw LIBRPA_RUNTIME_ERROR(label + " failed on root");
-    }
-}
+using librpa_int::collective_root_stage;
 
 std::string resolve_input_path(const std::string& base, const std::string& path)
 {
     return librpa_int::is_absolute_path(path) ? path : librpa_int::join_path(base, path);
 }
 
-void prepare_qsgw_symmetry_context(TaskContext& dataset, const LibrpaOptions& opts)
+bool all_symmetry_routes(const LibrpaOptions& opts)
 {
-    const bool symmetry_reduced_scf_grid =
-        dataset.pbc.kfrac_list.size() < dataset.pbc.kfrac_list_full.size();
-    if (!symmetry_reduced_scf_grid) return;
-
-    const bool all_symmetry_routes_enabled = enabled(opts.use_symmetry_exx) &&
-                                             enabled(opts.use_symmetry_gw) &&
-                                             enabled(opts.use_symmetry_rpa);
-    if (all_symmetry_routes_enabled) dataset.initialize_symmetry(true);
+    return enabled(opts.use_symmetry_exx) && enabled(opts.use_symmetry_gw) &&
+           enabled(opts.use_symmetry_rpa);
 }
 
-void validate_qsgw_reference(const TaskContext& dataset, const bool compute_band,
-                             const LibrpaOptions& opts)
+//! The SCF grid or the band path. Every rank has the blocks of its own k points.
+struct StateMesh
 {
-    using namespace librpa_int::qsgw;
-    validate_projection_target(dataset.mf, dataset.pbc.kfrac_list, dataset.mf.get_n_spins(),
-                               dataset.mf.get_n_spinor(), dataset.mf.get_n_aos(), "grid");
-    const bool symmetry_reduced_scf_grid =
-        dataset.pbc.kfrac_list.size() < dataset.pbc.kfrac_list_full.size();
-    if (symmetry_reduced_scf_grid)
+    IterationChannel channel;
+    const char* name;
+    const StateLayout& layout;
+    MeanField& live;
+    const std::vector<Vector3_Order<double>>& kpoints;
+    int first_hartree_k;
+
+    const MeanField reference;
+    const SpinKMatrixMap reference_hamiltonian;
+    SpinKMatrixMap dft_vxc;
+
+    // The current iteration. rotation is U in C_live = C_reference U.
+    SpinKMatrixMap hamiltonian, rotation, delta_hartree, exchange;
+    SigmaMatrixMap sigma;
+
+    StateMesh(IterationChannel channel_in, const StateLayout& layout_in, MeanField& live_in,
+              const std::vector<Vector3_Order<double>>& kpoints_in, int first_hartree_k_in)
+        : channel(channel_in),
+          name(channel_in == IterationChannel::Grid ? "grid" : "band"),
+          layout(layout_in),
+          live(live_in),
+          kpoints(kpoints_in),
+          first_hartree_k(first_hartree_k_in),
+          reference(live_in),
+          reference_hamiltonian(build_reference_hamiltonian(layout_in, live_in))
     {
-        const bool all_symmetry_routes_enabled = enabled(opts.use_symmetry_exx) &&
-                                                 enabled(opts.use_symmetry_gw) &&
-                                                 enabled(opts.use_symmetry_rpa);
-        if (!all_symmetry_routes_enabled || !dataset.symmetry_context.available ||
-            dataset.symmetry_context.kstars.size() != dataset.pbc.kfrac_list.size() ||
-            dataset.symmetry_context.count_kstar_members() != dataset.pbc.kfrac_list_full.size())
-        {
-            throw std::invalid_argument(
-                "QSGW symmetry-reduced SCF input requires complete EXX/GW/RPA k-star restoration");
-        }
     }
-    if (compute_band)
+
+    int n_spins() const { return reference.get_n_spins(); }
+    //! State 0 is the uncut DFT Hamiltonian. The cut applies from the first update.
+    const SpinKMatrixMap& entering_hamiltonian(const int state) const
     {
-        const int complete_dimension = dataset.mf.get_n_aos() * dataset.mf.get_n_spinor();
-        if (dataset.mf.get_n_bands() != complete_dimension ||
-            dataset.mf_band.get_n_bands() != complete_dimension)
-        {
+        return state == 0 ? reference_hamiltonian : hamiltonian;
+    }
+    //! Take the matrices that EXX and G0W0 projected on the reference states.
+    void take_self_energy(const Exx& exx, const G0W0& g0w0)
+    {
+        collective_all_stage(layout.comm(), std::string("QSGW ") + name + " self-energy",
+                             [&]
+                             {
+                                 exchange.clear();
+                                 sigma.clear();
+                                 for (int spin = 0; spin < n_spins(); ++spin)
+                                     for (const int k : layout.grid.kpoints_local())
+                                     {
+                                         exchange[spin][k] = exx.exx_KS.at(spin).at(k);
+                                         sigma[spin][k] = g0w0.sigc_is_ik_f_KS.at(spin).at(k);
+                                     }
+                                 layout.check(exchange, n_spins(), "QSGW EXX");
+                             });
+    }
+};
+
+void validate_qsgw_reference(const TaskContext& dataset, const StateLayout& layout,
+                             const StateLayout* band_layout, const LibrpaOptions& opts)
+{
+    const auto& mf = dataset.mf;
+    const int n_spins = mf.get_n_spins(), n_spinor = mf.get_n_spinor(), n_aos = mf.get_n_aos();
+    validate_projection_target(layout, mf, dataset.pbc.kfrac_list, n_spins, n_spinor, n_aos,
+                               "grid");
+    if (dataset.pbc.kfrac_list.size() < dataset.pbc.kfrac_list_full.size() &&
+        (!all_symmetry_routes(opts) || !dataset.symmetry_context.available ||
+         dataset.symmetry_context.kstars.size() != dataset.pbc.kfrac_list.size() ||
+         dataset.symmetry_context.count_kstar_members() != dataset.pbc.kfrac_list_full.size()))
+        throw std::invalid_argument(
+            "QSGW symmetry-reduced SCF input requires complete EXX/GW/RPA k-star restoration");
+    if (band_layout)
+    {
+        if (mf.get_n_bands() != n_aos * n_spinor ||
+            dataset.mf_band.get_n_bands() != n_aos * n_spinor)
             throw std::invalid_argument(
                 "QSGW fixed-basis band rotation requires complete square grid and band references");
-        }
-        validate_projection_target(dataset.mf_band, dataset.kfrac_band_list,
-                                   dataset.mf.get_n_spins(), dataset.mf.get_n_spinor(),
-                                   dataset.mf.get_n_aos(), "band");
+        validate_projection_target(*band_layout, dataset.mf_band, dataset.kfrac_band_list, n_spins,
+                                   n_spinor, n_aos, "band");
     }
 }
 
-SpinKMatrixMap copy_exx_root(const librpa_int::Exx& exchange, const MeanField& reference)
+CorrelationPotentialSettings correlation_settings(const LibrpaOptions& options)
 {
-    SpinKMatrixMap result;
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-    {
-        for (int kpoint = 0; kpoint < reference.get_n_kpoints(); ++kpoint)
-        {
-            const auto spin_it = exchange.exx_KS.find(spin);
-            if (spin_it == exchange.exx_KS.end())
-                throw std::runtime_error("QSGW EXX spin channel is missing");
-            const auto k_it = spin_it->second.find(kpoint);
-            if (k_it == spin_it->second.end() || k_it->second.nr() != reference.get_n_bands() ||
-                k_it->second.nc() != reference.get_n_bands())
-            {
-                throw std::runtime_error("QSGW EXX fixed-basis matrix is missing or malformed");
-            }
-            result[spin][kpoint] = k_it->second.copy();
-        }
-    }
-    return result;
-}
-
-SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const MeanField& reference,
-                                  const std::vector<double>& frequencies,
-                                  const librpa_int::MpiCommHandler& communicator)
-{
-    using librpa_int::collect_blacs_matrix_root;
-    SigmaMatrixMap result;
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-    {
-        for (int kpoint = 0; kpoint < reference.get_n_kpoints(); ++kpoint)
-        {
-            for (const double frequency : frequencies)
-            {
-                const Matz* local = nullptr;
-                const auto spin_it = self_energy.sigc_is_ik_f_KS.find(spin);
-                if (spin_it != self_energy.sigc_is_ik_f_KS.end())
-                {
-                    const auto k_it = spin_it->second.find(kpoint);
-                    if (k_it != spin_it->second.end())
-                    {
-                        const auto f_it = k_it->second.find(frequency);
-                        if (f_it != k_it->second.end()) local = &f_it->second;
-                    }
-                }
-                int valid = local != nullptr && local->major() == librpa_int::MAJOR::COL &&
-                                    local->nr() == self_energy.desc_sigc_is_ik_f_KS.m_loc() &&
-                                    local->nc() == self_energy.desc_sigc_is_ik_f_KS.n_loc()
-                                ? 1
-                                : 0;
-                int all_valid = 0;
-                communicator.allreduce(&valid, &all_valid, 1, MPI_MIN);
-                if (!all_valid)
-                    throw std::runtime_error("QSGW distributed fixed-basis Sigma is incomplete");
-                Matz full = collect_blacs_matrix_root(*local, self_energy.desc_sigc_is_ik_f_KS);
-                if (communicator.is_root())
-                {
-                    if (full.nr() != reference.get_n_bands() ||
-                        full.nc() != reference.get_n_bands())
-                    {
-                        throw std::runtime_error("QSGW collected Sigma has an invalid shape");
-                    }
-                    result[spin][kpoint][frequency] = std::move(full);
-                }
-            }
-        }
-    }
-    return result;
-}
-
-SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
-                                     const std::vector<double>& frequencies,
-                                     const LibrpaOptions& options)
-{
-    using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
     settings.mode = CorrelationPotentialMode::ModeB;
     settings.anacon_method = options.anacon_method;
@@ -319,128 +226,215 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
     settings.n_params_anacon_resample = options.n_params_anacon_resample < 0
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
-
-    SpinKMatrixMap result;
-    for (int spin = 0; spin < live.get_n_spins(); ++spin)
-    {
-        for (int kpoint = 0; kpoint < live.get_n_kpoints(); ++kpoint)
-        {
-            result[spin][kpoint] = build_qsgw_correlation_potential(
-                live, frequencies, sigma.at(spin).at(kpoint), spin, kpoint, settings);
-        }
-    }
-    return result;
+    return settings;
 }
+
+//! Text of the matrix trace. Its functions are collective. Rank 0 receives one
+//! complete matrix at a time and keeps only the text.
+class MatrixTrace
+{
+public:
+    std::ostringstream text;
+
+    explicit MatrixTrace(const bool enabled) : enabled_(enabled)
+    {
+        if (enabled_) write_matrix_trace_header(text);
+    }
+
+    template <typename Write>
+    void write(const MpiCommHandler& comm, const Write& function)
+    {
+        if (enabled_) collective_root_stage(comm, "QSGW matrix trace", function);
+    }
+
+    void matrices(const StateMesh& mesh, const int iteration, const std::string& component,
+                  const SpinKMatrixMap& matrices)
+    {
+        if (!enabled_) return;
+        for (int spin = 0; spin < mesh.n_spins(); ++spin)
+            for (int k = 0; k < mesh.layout.n_kpoints(); ++k)
+                matrix(mesh, iteration, component, spin, k, mesh.layout.gather(matrices, spin, k));
+    }
+
+    void sigma(const StateMesh& mesh, const int iteration, const std::vector<double>& frequencies)
+    {
+        if (!enabled_) return;
+        for (int spin = 0; spin < mesh.n_spins(); ++spin)
+            for (int k = 0; k < mesh.layout.n_kpoints(); ++k)
+            {
+                SpinKFrequencyMatrixMap complete;
+                for (const double frequency : frequencies)
+                    complete[spin][k][frequency] = mesh.layout.gather(
+                        mesh.layout.grid.owns_kpoint(k)
+                            ? mesh.sigma.at(spin).at(k).at(frequency).ptr()
+                            : nullptr,
+                        mesh.layout.states, k);
+                write(mesh.layout.comm(),
+                      [&]
+                      {
+                          write_frequency_matrix_component_trace(text, iteration, mesh.channel,
+                                                                 "sigma_c_iw", complete);
+                      });
+            }
+    }
+
+    //! Wave functions [state, AO] and occupations.
+    void states(const StateMesh& mesh, const int iteration, const MeanField& mf)
+    {
+        if (!enabled_) return;
+        for (int spinor = 0; spinor < mf.get_n_spinor(); ++spinor)
+            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                    matrix(mesh, iteration, "wfc_spinor" + std::to_string(spinor), spin, k,
+                           row_major_transpose(mesh.layout.gather(mf, spin, spinor, k)));
+        write(mesh.layout.comm(),
+              [&] { write_occupation_trace(text, iteration, mesh.channel, mf); });
+    }
+
+    void velocity(const StateMesh& mesh, const int iteration, const DistributedVelocity& v)
+    {
+        if (!enabled_) return;
+        for (int axis = 0; axis < 3; ++axis)
+            for (int spin = 0; spin < mesh.n_spins(); ++spin)
+                for (int k = 0; k < mesh.layout.n_kpoints(); ++k)
+                    matrix(mesh, iteration, "head_velocity_" + std::to_string(axis), spin, k,
+                           row_major_transpose(mesh.layout.gather(
+                               mesh.layout.grid.owns_kpoint(k) ? v.blocks[spin][k][axis].c
+                                                               : nullptr,
+                               v.pairs, k)));
+    }
+
+private:
+    static Matz row_major_transpose(const Matz& m)
+    {
+        return Matz(m.nc(), m.nr(), m.ptr(), MAJOR::ROW);
+    }
+
+    void matrix(const StateMesh& mesh, const int iteration, const std::string& component,
+                const int spin, const int k, const Matz& complete)
+    {
+        write(mesh.layout.comm(),
+              [&]
+              {
+                  write_matrix_component_trace(text, iteration, mesh.channel, component,
+                                               {{spin, {{k, complete}}}});
+              });
+    }
+
+    bool enabled_;
+};
 
 // The matrices are already available for QSGW. Rotate to the entering
 // eigenframe and reuse G0W0 continuation/roots without a second GW build.
-void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
-                         const std::string& channel, const MeanField& live,
-                         const std::vector<Vector3_Order<double>>& kpoints,
-                         const SpinKMatrixMap& rotation, const SpinKMatrixMap& entering_hamiltonian,
-                         const SpinKMatrixMap& reference_hamiltonian, const SpinKMatrixMap& dft_vxc,
-                         const SpinKMatrixMap* delta_hartree, const SpinKMatrixMap& exchange,
-                         const SigmaMatrixMap& sigma, const librpa_int::TFGrids& tfg,
+// Collective. The text is written on rank 0.
+void write_qsgw_qp_state(std::ostream& output, const int state_index, const int update,
+                         const StateMesh& mesh, const TFGrids& tfg,
                          const std::vector<double>& kpoint_weights, const LibrpaOptions& options,
                          const TaskControls& controls,
                          const std::function<void(OutputKind, const std::string&, int, int)>& emit)
 {
+    const auto& live = mesh.live;
+    const auto& layout = mesh.layout;
     const int low = std::max(0, controls.i_state_low);
     const int high = std::min(live.get_n_states(), controls.i_state_high);
     const int n = high - low, nk = live.get_n_kpoints(), ns = live.get_n_spins();
     if (n <= 0) return;
     const auto frequencies = tfg.get_freq_nodes();
+    const int nfreq = static_cast<int>(frequencies.size());
     std::vector<int> iks(nk);
     std::iota(iks.begin(), iks.end(), 0);
     std::vector<double> potential(ns * nk * n), exx(potential.size());
-    std::vector<cplxdb> diagonal;
-    diagonal.reserve(potential.size() * frequencies.size());
+    std::vector<cplxdb> diagonal(potential.size() * nfreq);
     const auto static_subtraction = build_qp_static_subtraction(
-        entering_hamiltonian, reference_hamiltonian, dft_vxc, delta_hartree);
+        layout, mesh.entering_hamiltonian(state_index), mesh.reference_hamiltonian, mesh.dft_vxc,
+        controls.qsgw_update_hartree ? &mesh.delta_hartree : nullptr);
     for (int spin = 0; spin < ns; ++spin)
-        for (int kpoint = 0; kpoint < nk; ++kpoint)
+        for (const int kpoint : layout.grid.kpoints_local())
         {
-            const auto& u = rotation.at(spin).at(kpoint);
-            const auto adjoint = transpose(u, true);
-            const auto rotate = [&](const Matz& matrix)
+            const auto& u = mesh.rotation.at(spin).at(kpoint);
+            const auto vstatic =
+                layout.rotated_diagonal(u, static_subtraction.at(spin).at(kpoint));
+            const auto sigx = layout.rotated_diagonal(u, mesh.exchange.at(spin).at(kpoint));
+            std::vector<std::vector<cplxdb>> sigc;
+            for (const double frequency : frequencies)
+                sigc.push_back(
+                    layout.rotated_diagonal(u, mesh.sigma.at(spin).at(kpoint).at(frequency)));
+            // Every rank of the k-point group has the diagonals.
+            if (!layout.grid.comm_blacs_h.is_root()) continue;
+            const std::size_t first = static_cast<std::size_t>(spin * nk + kpoint) * n;
+            for (int i = 0; i < n; ++i)
             {
-                // BLACS Sigma/EXX are column-major; the fixed-frame rotation
-                // can be row-major. Normalize storage before the BLAS product.
-                const Matz aligned(matrix.nr(), matrix.nc(), matrix.ptr(), matrix.major(),
-                                   u.major());
-                return adjoint * aligned * u;
-            };
-            const auto vstatic = rotate(static_subtraction.at(spin).at(kpoint));
-            const auto sigx = rotate(exchange.at(spin).at(kpoint));
-            for (int band = low; band < high; ++band)
-            {
-                const int i = (spin * nk + kpoint) * n + band - low;
-                potential[i] = vstatic(band, band).real();
-                exx[i] = sigx(band, band).real();
-            }
-            for (double frequency : frequencies)
-            {
-                const auto sigc = rotate(sigma.at(spin).at(kpoint).at(frequency));
-                for (int band = low; band < high; ++band) diagonal.push_back(sigc(band, band));
+                potential[first + i] = vstatic[low + i].real();
+                exx[first + i] = sigx[low + i].real();
+                for (int f = 0; f < nfreq; ++f) diagonal[first * nfreq + f * n + i] = sigc[f][low + i];
             }
         }
-    std::vector<double> real(potential.size()), imag(potential.size()), eqp(potential.size());
-    std::vector<int> info(potential.size());
-    solve_qsgw_qpe_diagonal(live, tfg, options, diagonal, iks, nk, iks.data(), low, n,
-                                        potential.data(), exx.data(), real.data(), imag.data(),
-                                        eqp.data(), "QSGW entering-state G0W0", info.data());
-    for (int spin = 0; spin < ns; ++spin)
-        for (int kpoint = 0; kpoint < nk; ++kpoint)
-            for (int band = low; band < high; ++band)
-            {
-                const int i = (spin * nk + kpoint) * n + band - low;
-                const auto& k = kpoints.at(kpoint);
-                const double weighted_occupation = live.get_weight().at(spin)(kpoint, band);
-                const double occupation = channel == "grid"
-                                              ? occupation_number_from_kpoint_weight(
-                                                    weighted_occupation, kpoint_weights.at(kpoint))
-                                              : weighted_occupation * nk;
-                output << state_index << ',' << update << ',' << channel << ',' << spin + 1 << ','
-                       << kpoint + 1 << ',' << k.x << ',' << k.y << ',' << k.z << ',' << band + 1
-                       << ',' << occupation << ','
-                       << live.get_eigenvals().at(spin)(kpoint, band) * librpa_int::HA2EV << ','
-                       << potential[i] * librpa_int::HA2EV << ',' << exx[i] * librpa_int::HA2EV
-                       << ',' << real[i] * librpa_int::HA2EV << ',' << imag[i] * librpa_int::HA2EV
-                       << ',' << eqp[i] * librpa_int::HA2EV << ',' << info[i] << '\n';
-            }
-    output.flush();
-    if (!output) throw LIBRPA_RUNTIME_ERROR("Cannot write QSGW quasiparticle output");
-    // Use the ordinary G0W0 writers, including their energy/occupation units
-    // and selected-state layout. The iteration is encoded in the filename.
-    std::vector<librpa_int::matrix> vstatic_diagonal(ns);
-    std::vector<cplxdb> correlation(potential.size());
-    for (int spin = 0; spin < ns; ++spin)
+    const auto& comm = layout.comm();
+    comm.allreduce(MPI_IN_PLACE, potential.data(), static_cast<int>(potential.size()), MPI_SUM);
+    comm.allreduce(MPI_IN_PLACE, exx.data(), static_cast<int>(exx.size()), MPI_SUM);
+    comm.allreduce(MPI_IN_PLACE, diagonal.data(), static_cast<int>(diagonal.size()), MPI_SUM);
+    const auto write = [&]
     {
-        vstatic_diagonal[spin].create(nk, live.get_n_states());
-        vstatic_diagonal[spin].zero_out();
-        for (int kpoint = 0; kpoint < nk; ++kpoint)
-            for (int band = low; band < high; ++band)
-            {
-                const int i = (spin * nk + kpoint) * n + band - low;
-                vstatic_diagonal[spin](kpoint, band) = potential[i];
-                correlation[i] = cplxdb(real[i], imag[i]);
-            }
-    }
-    if (channel == "grid")
-    {
-        std::ostringstream table;
-        write_energy_qp(table, live, kpoints, {}, vstatic_diagonal, exx, correlation, nk, low, n,
-                        kpoint_weights);
-        emit(OutputKind::EnergyQp, table.str(), update, 0);
-    }
-    if (channel == "band")
+        std::vector<double> real(potential.size()), imag(potential.size()), eqp(potential.size());
+        std::vector<int> info(potential.size());
+        solve_qsgw_qpe_diagonal(live, tfg, options, diagonal, iks, nk, iks.data(), low, n,
+                                potential.data(), exx.data(), real.data(), imag.data(), eqp.data(),
+                                "QSGW entering-state G0W0", info.data());
+        const bool grid = mesh.channel == IterationChannel::Grid;
+        for (int spin = 0; spin < ns; ++spin)
+            for (int kpoint = 0; kpoint < nk; ++kpoint)
+                for (int band = low; band < high; ++band)
+                {
+                    const int i = (spin * nk + kpoint) * n + band - low;
+                    const auto& k = mesh.kpoints.at(kpoint);
+                    const double weighted_occupation = live.get_weight().at(spin)(kpoint, band);
+                    const double occupation =
+                        grid ? occupation_number_from_kpoint_weight(weighted_occupation,
+                                                                    kpoint_weights.at(kpoint))
+                             : weighted_occupation * nk;
+                    output << state_index << ',' << update << ',' << mesh.name << ',' << spin + 1
+                           << ',' << kpoint + 1 << ',' << k.x << ',' << k.y << ',' << k.z << ','
+                           << band + 1 << ',' << occupation << ','
+                           << live.get_eigenvals().at(spin)(kpoint, band) * HA2EV << ','
+                           << potential[i] * HA2EV << ',' << exx[i] * HA2EV << ','
+                           << real[i] * HA2EV << ',' << imag[i] * HA2EV << ',' << eqp[i] * HA2EV
+                           << ',' << info[i] << '\n';
+                }
+        output.flush();
+        if (!output) throw LIBRPA_RUNTIME_ERROR("Cannot write QSGW quasiparticle output");
+        // Use the ordinary G0W0 writers, including their energy/occupation units
+        // and selected-state layout. The iteration is encoded in the filename.
+        std::vector<librpa_int::matrix> vstatic_diagonal(ns);
+        std::vector<cplxdb> correlation(potential.size());
         for (int spin = 0; spin < ns; ++spin)
         {
-            std::ostringstream table;
-            write_gw_band_spin_table(table, live, kpoints, vstatic_diagonal, exx, correlation, spin,
-                                     low, n);
-            emit(OutputKind::GwBand, table.str(), update, spin);
+            vstatic_diagonal[spin].create(nk, live.get_n_states());
+            vstatic_diagonal[spin].zero_out();
+            for (int kpoint = 0; kpoint < nk; ++kpoint)
+                for (int band = low; band < high; ++band)
+                {
+                    const int i = (spin * nk + kpoint) * n + band - low;
+                    vstatic_diagonal[spin](kpoint, band) = potential[i];
+                    correlation[i] = cplxdb(real[i], imag[i]);
+                }
         }
+        if (grid)
+        {
+            std::ostringstream table;
+            write_energy_qp(table, live, mesh.kpoints, {}, vstatic_diagonal, exx, correlation, nk,
+                            low, n, kpoint_weights);
+            emit(OutputKind::EnergyQp, table.str(), update, 0);
+        }
+        else
+            for (int spin = 0; spin < ns; ++spin)
+            {
+                std::ostringstream table;
+                write_gw_band_spin_table(table, live, mesh.kpoints, vstatic_diagonal, exx,
+                                         correlation, spin, low, n);
+                emit(OutputKind::GwBand, table.str(), update, spin);
+            }
+    };
+    collective_root_stage(comm, "QSGW entering-state QP equation", write);
 }
 
 }  // namespace
@@ -457,34 +451,9 @@ void Task::set_input(TaskInput input)
         enabled(options_.replace_w_head) &&
         (options_.option_dielect_func == 3 || options_.option_dielect_func == 4) &&
         controls_.qsgw_headwing_velocity == "current_hr";
-    collective_all_stage(
-        dataset_->comm_h, "QSGW native operator requirements",
-        [&]
-        {
-            if (dataset_->comm_h.is_root() &&
-                (controls_.qsgw_export_hamiltonian_for_pyatb || current_hr) && !input_.ao_operators)
-                throw LIBRPA_INVALID_ARGUMENT(
-                    "QSGW HR export/current-HR velocity requires native H/S/r operators on root");
-        });
-    // current-HR derivatives are evaluated collectively on every rank.
-    if (current_hr)
-    {
-        auto& comm = dataset_->comm_h;
-        int dim = comm.is_root() && input_.ao_operators ? input_.ao_operators->dimension : 0;
-        comm.bcast(&dim, 1, 0);
-        if (dim <= 0) throw LIBRPA_RUNTIME_ERROR("QSGW current-HR native operators are missing");
-        if (!input_.ao_operators) input_.ao_operators.emplace();
-        auto& operators = *input_.ao_operators;
-        operators.dimension = dim;
-        broadcast_localized(operators.overlap, comm, dim);
-        for (auto& position : operators.position) broadcast_localized(position, comm, dim);
-        int spins = operators.native_dft_hamiltonian.size();
-        comm.bcast(&spins, 1, 0);
-        operators.native_dft_hamiltonian.resize(spins);
-        const int hamiltonian_dimension = dataset_->mf.get_n_aos() * dataset_->mf.get_n_spinor();
-        for (auto& hamiltonian : operators.native_dft_hamiltonian)
-            broadcast_localized(hamiltonian, comm, hamiltonian_dimension);
-    }
+    if ((controls_.qsgw_export_hamiltonian_for_pyatb || current_hr) && !input_.native_operators)
+        throw LIBRPA_INVALID_ARGUMENT(
+            "QSGW HR export/current-HR velocity requires native H/S/r operators");
     double normalization[2]{input_.inplane_area_bohr2, input_.auxiliary_monopole_norm_squared};
     dataset_->comm_h.bcast(normalization, 2, 0);
     input_.inplane_area_bohr2 = normalization[0];
@@ -581,12 +550,24 @@ void Task::set_extension(std::shared_ptr<TaskExtension> extension)
 void Task::output_text(OutputKind kind, const std::string& text, int iteration, int spin,
                        bool append) const
 {
-    if (sink_ && !text.empty()) sink_({kind, iteration, spin, append, text, nullptr});
+    if (sink_ && !text.empty()) sink_({kind, iteration, spin, append, text});
 }
-void Task::output_hamiltonian(OutputKind kind, const LocalizedMatrix& h, int iteration,
+void Task::output_hamiltonian(OutputKind kind, const AoHamiltonian& hamiltonian,
+                              const std::vector<Vector3_Order<int>>& support, int iteration,
                               int spin) const
 {
-    if (sink_) sink_({kind, iteration, spin, false, {}, &h});
+    const int n_blocks = static_cast<int>(support.size());
+    for (int i = 0; i < n_blocks; ++i)
+    {
+        const Matz block = hamiltonian.block(spin, support[i]);
+        collective_root_stage(
+            dataset_->comm_h, "QSGW Hamiltonian output",
+            [&]
+            {
+                if (sink_)
+                    sink_({kind, iteration, spin, false, {}, &block, support[i], i, n_blocks});
+            });
+    }
 }
 void Task::prepare()
 {
@@ -600,45 +581,45 @@ void Task::prepare()
     }
 
     const auto& dataset = dataset_;
-    auto& ibz_reference = ibz_reference_;
-    auto& expanded_reference = expanded_reference_;
+    dataset->distribute_eigenvectors();
     if (dataset->pbc.kfrac_list.size() < dataset->pbc.kfrac_list_full.size() &&
         (controls_.expand_ibz || controls_.qsgw_export_hamiltonian_for_pyatb ||
          controls_.qsgw_update_hartree ||
          (update_head && controls_.qsgw_headwing_velocity == "current_hr")))
     {
-        collective_all_stage(
-            dataset->comm_h, "QSGW IBZ source expansion",
-            [&]
-            {
-                if (!enabled(opts.use_symmetry_exx) || !enabled(opts.use_symmetry_gw) ||
-                    !enabled(opts.use_symmetry_rpa))
-                    throw LIBRPA_RUNTIME_ERROR("QSGW IBZ expansion requires EXX/GW/RPA symmetry");
-                dataset->initialize_symmetry(true);
-                expanded_reference = expand_symmetry_meanfield(
-                    dataset->mf, dataset->basis_wfc, dataset->pbc, dataset->symmetry_context);
-                ibz_reference = dataset->mf;
-            });
-        const auto& full = expanded_reference->meanfield;
+        if (!all_symmetry_routes(opts))
+            throw LIBRPA_RUNTIME_ERROR("QSGW IBZ expansion requires EXX/GW/RPA symmetry");
+        collective_all_stage(dataset->comm_h, "QSGW IBZ source symmetry",
+                             [&] { dataset->initialize_symmetry(true); });
+        const MeanField& source = ibz_.emplace(dataset->comm_h.comm, dataset->mf).reference;
+        const SymmetryContext symmetry = dataset->symmetry_context;
         dataset->invalidate_compute_objects();
         dataset->mf = MeanField{};
-        dataset->initialize_scf_dimension(full.get_n_spins(), full.get_n_kpoints(),
-                                    full.get_n_bands(), full.get_n_aos(), full.get_n_spinor());
-        dataset->mf = full;
+        dataset->initialize_scf_dimension(
+            source.get_n_spins(), static_cast<int>(dataset->pbc.kfrac_list_full.size()),
+            source.get_n_bands(), source.get_n_aos(), source.get_n_spinor());
+        auto full = expand_symmetry_meanfield(
+            ibz_->grids.layout(), source,
+            StateLayout(dataset->blacs_h, dataset->scfk_blacs_ctxt, dataset->desc_wfc_kb),
+            dataset->basis_wfc, dataset->pbc, symmetry);
+        dataset->mf = std::move(full.meanfield);
+        ibz_->source_k = std::move(full.source_k);
+        ibz_->antiunitary = std::move(full.antiunitary);
+        const int nk = dataset->mf.get_n_kpoints();
         // Keep the producer's representative Coulomb grid and star weights.
         // Only the live KS grid becomes full; P0 and W may still use q stars.
         auto& pbc = dataset->pbc;
         pbc.klist = pbc.klist_full;
         pbc.kfrac_list = pbc.kfrac_list_full;
-        pbc.weight_k.assign(full.get_n_kpoints(), 1.0 / full.get_n_kpoints());
-        pbc.k_to_kfull.resize(full.get_n_kpoints());
+        pbc.weight_k.assign(nk, 1.0 / nk);
+        pbc.k_to_kfull.resize(nk);
         std::iota(pbc.k_to_kfull.begin(), pbc.k_to_kfull.end(), 0);
         pbc.kfull_to_k = pbc.k_to_kfull;
-        pbc.kfull_to_k_relation.assign(full.get_n_kpoints(), KFullToKRelation::DIRECT);
+        pbc.kfull_to_k_relation.assign(nk, KFullToKRelation::DIRECT);
         global::lib_printf_root(
             "QSGW: expanded %d paired IBZ source states to %d full-grid states; "
             "no eigenproblem was solved\n",
-            ibz_reference->get_n_kpoints(), full.get_n_kpoints());
+            source.get_n_kpoints(), nk);
     }
     if (update_head && controls_.qsgw_headwing_velocity == "current_hr")
     {
@@ -719,6 +700,7 @@ void Task::prepare()
     prepared_ = true;
 }
 
+
 void Task::run()
 {
     if (ran_) throw LIBRPA_RUNTIME_ERROR("A QSGW task can run only once");
@@ -728,20 +710,39 @@ void Task::run()
     using namespace librpa_int::global;
     const auto& dataset = dataset_;
     const auto& opts = options_;
+    const auto& comm = dataset->comm_h;
     const bool compute_band = dataset->mf_band.get_n_kpoints() > 0;
     const bool update_head = enabled(opts.replace_w_head) &&
                              (opts.option_dielect_func == 3 || opts.option_dielect_func == 4);
     const bool update_wing = update_head && opts.option_dielect_func == 3;
+    const std::string& velocity_mode = controls_.qsgw_headwing_velocity;
+    const bool live_hamiltonian_velocity = update_head && velocity_mode == "current_hr";
     const auto emit = [&](OutputKind kind, const std::string& text, int iteration, int spin)
     { output_text(kind, text, iteration, spin); };
     profiler.start("qsgw", "QSGW fixed-basis self-consistent calculation");
-    collective_root_stage(dataset->comm_h, "QSGW reference validation",
-                          [&]
-                          {
-                              prepare_qsgw_symmetry_context(*dataset, opts);
-                              validate_qsgw_reference(*dataset, compute_band, opts);
-                          });
-    const MeanField reference = dataset->mf;
+    const StateLayout grid_layout(dataset->blacs_h, dataset->scfk_blacs_ctxt, dataset->desc_wfc_kb);
+    std::optional<StateLayout> band_layout;
+    if (compute_band)
+    {
+        dataset->distribute_band_eigenvectors();
+        band_layout.emplace(dataset->blacs_h, dataset->bandk_blacs_ctxt, dataset->desc_band_wfc_kb);
+    }
+    if (dataset->pbc.kfrac_list.size() < dataset->pbc.kfrac_list_full.size() &&
+        all_symmetry_routes(opts))
+        collective_all_stage(comm, "QSGW symmetry context",
+                             [&] { dataset->initialize_symmetry(true); });
+    validate_qsgw_reference(*dataset, grid_layout, band_layout ? &*band_layout : nullptr, opts);
+
+    StateMesh grid(IterationChannel::Grid, grid_layout, dataset->mf, dataset->pbc.kfrac_list, 0);
+    std::optional<StateMesh> band;
+    std::vector<StateMesh*> meshes{&grid};
+    if (compute_band)
+    {
+        dataset->mf_band.get_efermi() = grid.reference.get_efermi();
+        band.emplace(IterationChannel::Band, *band_layout, dataset->mf_band,
+                     dataset->kfrac_band_list, grid.reference.get_n_kpoints());
+        meshes.push_back(&*band);
+    }
     // Capture the DFT density before checkpoint restoration or any live update.
     // Each matrix owns separate storage; subsequent signed differences never mutate it.
     const auto hartree_reference_density =
@@ -749,175 +750,141 @@ void Task::run()
     // Use the full SCF mesh as well as the loaded count: one IBZ representative
     // of a multi-k mesh must not enter the single-k supercell branch.
     const bool single_kpoint =
-        reference.get_n_kpoints() == 1 && dataset->pbc.get_n_cells_bvk() == 1;
+        grid.reference.get_n_kpoints() == 1 && dataset->pbc.get_n_cells_bvk() == 1;
     const std::string effective_mixer = single_kpoint ? controls_.qsgw_mixer : "none";
     const double mixing_beta = effective_mixer == "linear" ? controls_.qsgw_mixing_beta : 1.0;
-    if (dataset->comm_h.is_root())
-        lib_printf(
-            "QSGW mixing from SCF input: loaded_kpoints=%d mesh=%dx%dx%d requested=%s effective=%s "
-            "beta=%.8f\n",
-            reference.get_n_kpoints(), dataset->pbc.period.x, dataset->pbc.period.y,
-            dataset->pbc.period.z, controls_.qsgw_mixer.c_str(), effective_mixer.c_str(),
-            mixing_beta);
-    const double electron_count = physical_electron_count(reference, dataset->pbc.weight_k);
+    lib_printf_root(
+        "QSGW mixing from SCF input: loaded_kpoints=%d mesh=%dx%dx%d requested=%s effective=%s "
+        "beta=%.8f\n",
+        grid.reference.get_n_kpoints(), dataset->pbc.period.x, dataset->pbc.period.y,
+        dataset->pbc.period.z, controls_.qsgw_mixer.c_str(), effective_mixer.c_str(), mixing_beta);
+    const double electron_count = physical_electron_count(grid.reference, dataset->pbc.weight_k);
     const OccupationResult initial_occupations =
-        analyze_qsgw_occupations(reference, dataset->pbc.weight_k, electron_count);
-    const SpinKMatrixMap reference_hamiltonian = build_reference_hamiltonian(reference);
+        analyze_qsgw_occupations(grid.reference, dataset->pbc.weight_k, electron_count);
 
-    VelocityMatrix reference_velocity;
-    const auto& ao_operators = input_.ao_operators;
-    if (update_head && controls_.qsgw_headwing_velocity != "current_hr")
+    DistributedVelocity reference_velocity;
+    if (update_head && !live_hamiltonian_velocity)
     {
-        reference_velocity = dataset->velocity_matrix;
+        if (dataset->native_velocity.empty())
+            throw LIBRPA_RUNTIME_ERROR("QSGW head/wing requires the reference velocity matrix");
+        reference_velocity =
+            dataset->native_velocity.pairs.ictxt() == grid.layout.states.ictxt()
+                ? dataset->native_velocity
+                : redistribute_velocity(dataset->native_velocity, dataset->blacs_h,
+                                        &dataset->scfk_blacs_ctxt);
         if (controls_.interband_velocity)
         {
-            prepare_interband_velocity(reference_velocity, reference);
+            prepare_interband_velocity(grid.layout, reference_velocity);
             if (!dataset->p_headwing)
                 throw LIBRPA_RUNTIME_ERROR("QSGW reference velocity frame is unavailable");
-            align_distributed_velocity_to_reference_wfc(dataset->p_headwing->get_meanfield_df(),
-                                                        reference, reference_velocity,
-                                                        dataset->comm_h);
+            align_velocity_to_reference(grid.layout, dataset->p_headwing->get_meanfield_df(),
+                                        grid.reference, reference_velocity);
         }
     }
 
-    std::optional<MeanField> band_reference;
-    SpinKMatrixMap band_reference_hamiltonian;
-    if (compute_band)
+    if (ibz_)
     {
-        dataset->mf_band.get_efermi() = reference.get_efermi();
-        band_reference = dataset->mf_band;
-        band_reference_hamiltonian = build_reference_hamiltonian(*band_reference);
-    }
-
-    SpinKMatrixMap dft_vxc;
-    SpinKMatrixMap dft_vxc_band;
-    collective_root_stage(
-        dataset->comm_h, "QSGW Vxc projection",
-        [&]
-        {
-            const auto& source_reference = ibz_reference_ ? *ibz_reference_ : reference;
-            for (int spin = 0; spin < source_reference.get_n_spins(); ++spin)
-                for (int k = 0; k < source_reference.get_n_kpoints(); ++k)
-                    dft_vxc[spin][k] = prepare_vxc_in_fixed_state_basis(
-                        input_.vxc.at(spin).at(k), input_.vxc_basis, source_reference, spin, k);
-            if (expanded_reference_)
+        const auto source_layout = ibz_->grids.layout();
+        const auto source_vxc = prepare_vxc_in_fixed_state_basis(source_layout, input_.vxc,
+                                                                 input_.vxc_basis, ibz_->reference);
+        const auto& states = grid.layout.states;
+        const int n = grid.layout.n_states();
+        for (int spin = 0; spin < grid.n_spins(); ++spin)
+            for (int k = 0; k < grid.layout.n_kpoints(); ++k)
             {
-                const auto source_vxc = dft_vxc;
-                dft_vxc.clear();
-                for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-                    for (int k = 0; k < reference.get_n_kpoints(); ++k)
-                    {
-                        auto block =
-                            source_vxc.at(spin).at(expanded_reference_->source_k[k]).copy();
-                        if (expanded_reference_->antiunitary[k])
-                            for (std::size_t i = 0; i < block.size(); ++i)
-                                block.ptr()[i] = std::conj(block.ptr()[i]);
-                        dft_vxc[spin][k] = std::move(block);
-                    }
+                const int source_k = ibz_->source_k[k];
+                const bool source = source_layout.grid.owns_kpoint(source_k);
+                const bool target = grid.layout.grid.owns_kpoint(k);
+                Matz block(target ? states.m_loc() : 0, target ? states.n_loc() : 0, MAJOR::COL);
+                redistribute_matrix(n, n, source ? source_vxc.at(spin).at(source_k).ptr() : nullptr,
+                                    source ? &source_layout.states : nullptr, block.ptr(),
+                                    target ? &states : nullptr, dataset->blacs_h);
+                if (!target) continue;
+                if (ibz_->antiunitary[k])
+                    for (std::size_t i = 0; i < block.size(); ++i)
+                        block.ptr()[i] = std::conj(block.ptr()[i]);
+                grid.dft_vxc[spin][k] = std::move(block);
             }
-            if (compute_band)
-                for (int spin = 0; spin < band_reference->get_n_spins(); ++spin)
-                    for (int k = 0; k < band_reference->get_n_kpoints(); ++k)
-                        dft_vxc_band[spin][k] = prepare_vxc_in_fixed_state_basis(
-                            input_.vxc_band.at(spin).at(k), input_.vxc_basis, *band_reference, spin,
-                            k);
-        });
+    }
+    else
+        grid.dft_vxc = prepare_vxc_in_fixed_state_basis(grid.layout, input_.vxc, input_.vxc_basis,
+                                                        grid.reference);
+    if (band)
+        band->dft_vxc = prepare_vxc_in_fixed_state_basis(band->layout, input_.vxc_band,
+                                                         input_.vxc_basis, band->reference);
+    input_.vxc.clear();
+    input_.vxc_band.clear();
 
     HamiltonianCutOptions cut_options;
     cut_options.unoccupied_keep = controls_.qsgw_unoccupied_keep;
     cut_options.mode = hamiltonian_cut_mode_from_int(controls_.qsgw_cut_mode);
     cut_options.shift_ha = controls_.qsgw_cut_shift_ha;
-    const bool apply_cut = cut_options.mode != HamiltonianCutMode::Uncut;
-    SpinKMatrixMap current_hamiltonian =
-        apply_cut ? apply_hamiltonian_cut(reference_hamiltonian, reference_hamiltonian, dataset->mf,
-                                          cut_options)
-                  : reference_hamiltonian;
-    SpinKMatrixMap current_band_hamiltonian =
-        compute_band ? apply_hamiltonian_cut(band_reference_hamiltonian, band_reference_hamiltonian,
-                                             dataset->mf_band, cut_options)
-                     : band_reference_hamiltonian;
+    const auto cut = [&](const StateMesh& mesh, const SpinKMatrixMap& hamiltonian)
+    {
+        return apply_hamiltonian_cut(mesh.layout, hamiltonian, mesh.reference_hamiltonian,
+                                     mesh.live, cut_options);
+    };
+    for (auto* mesh : meshes) mesh->hamiltonian = cut(*mesh, mesh->reference_hamiltonian);
 
-    const auto hartree_remap = controls_.qsgw_update_hartree
-        ? build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc, opts.option_bvk_remap)
-        : AtomPairBvKRemap<atom_t>{};
+    const auto hartree_remap =
+        controls_.qsgw_update_hartree
+            ? build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc, opts.option_bvk_remap)
+            : AtomPairBvKRemap<atom_t>{};
+    const SpinKMatrixMap no_matrices;
     const CheckpointContext checkpoint_context{
-        reference,
-        band_reference ? &*band_reference : nullptr,
+        grid.layout,
+        grid.reference,
+        band ? &band->layout : nullptr,
+        band ? &band->reference : nullptr,
         dataset->pbc.kfrac_list,
         dataset->kfrac_band_list,
         dataset->pbc.weight_k,
-        dft_vxc,
-        dft_vxc_band,
+        grid.dft_vxc,
+        band ? band->dft_vxc : no_matrices,
         controls_.qsgw_cut_mode,
         controls_.qsgw_unoccupied_keep,
         controls_.qsgw_cut_shift_ha,
         mixing_beta,
         opts.nfreq,
         update_head ? opts.option_dielect_func : 0,
-        controls_.qsgw_headwing_velocity,
-        ao_operators ? &*ao_operators : nullptr,
+        velocity_mode,
+        input_.native_operators ? &*input_.native_operators : nullptr,
         &reference_velocity,
         &dataset->pbc.period,
         &dataset->pbc.latvec,
         controls_.qsgw_update_hartree ? &*input_.hartree_coulomb_q0 : nullptr,
         controls_.qsgw_update_hartree ? &*input_.hartree_cs_raw : nullptr,
-        opts.option_bvk_remap, controls_.qsgw_update_hartree ? &hartree_remap : nullptr};
+        opts.option_bvk_remap,
+        controls_.qsgw_update_hartree ? &hartree_remap : nullptr};
     int starting_iteration = 0;
     IterationSummary starting_summary;
-    starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
+    starting_summary.fermi_energy_ev = grid.reference.get_efermi() * HA2EV;
     starting_summary.gap_ev = initial_occupations.gap * HA2EV;
     starting_summary.electron_count = initial_occupations.electron_count;
     starting_summary.beta = mixing_beta;
+    SpinKMatrixMap no_band_hamiltonian;
     if (controls_.qsgw_restart_file != "none")
     {
-        collective_root_stage(
-            dataset->comm_h, "QSGW checkpoint restore",
-            [&]
-            {
-                starting_summary =
-                    read_qsgw_checkpoint(controls_.qsgw_restart_file, checkpoint_context,
-                                         dataset->mf, compute_band ? &dataset->mf_band : nullptr,
-                                         current_hamiltonian, current_band_hamiltonian);
-                starting_iteration = starting_summary.iteration;
-                if (starting_iteration >= controls_.qsgw_max_iter)
-                    throw std::runtime_error(
-                        "qsgw_max_iter must exceed the checkpoint's completed iteration");
-                lib_printf("QSGW restored completed iteration %d from %s\n", starting_iteration,
-                           controls_.qsgw_restart_file.c_str());
-            });
-        dataset->comm_h.bcast(&starting_iteration, 1, 0);
-        broadcast_checkpoint_meanfield(dataset->mf, dataset->comm_h);
-        broadcast_spin_k_matrix_map(current_hamiltonian, 0, dataset->comm_h);
-        if (compute_band)
-        {
-            broadcast_checkpoint_meanfield(dataset->mf_band, dataset->comm_h);
-            broadcast_spin_k_matrix_map(current_band_hamiltonian, 0, dataset->comm_h);
-            dataset->is_band_calc_done = true;
-        }
+        starting_summary = read_qsgw_checkpoint(controls_.qsgw_restart_file, checkpoint_context,
+                                                grid.live, band ? &band->live : nullptr,
+                                                grid.hamiltonian,
+                                                band ? band->hamiltonian : no_band_hamiltonian);
+        starting_iteration = starting_summary.iteration;
+        if (starting_iteration >= controls_.qsgw_max_iter)
+            throw LIBRPA_RUNTIME_ERROR(
+                "qsgw_max_iter must exceed the checkpoint's completed iteration");
+        lib_printf_root("QSGW restored completed iteration %d from %s\n", starting_iteration,
+                        controls_.qsgw_restart_file.c_str());
+        if (band) dataset->is_band_calc_done = true;
     }
+    for (auto* mesh : meshes)
+        mesh->rotation = reference_basis_rotation(mesh->layout, mesh->live, mesh->reference);
 
-    std::ostringstream qp_output;
-    SpinKMatrixMap qp_rotation, qp_band_rotation;
-    if (controls_.qsgw_output_qp)
-        collective_root_stage(dataset->comm_h, "QSGW QP frame recovery",
-                              [&]
-                              {
-                                  qp_rotation = reference_basis_rotation(dataset->mf, reference);
-                                  if (compute_band)
-                                      qp_band_rotation = reference_basis_rotation(dataset->mf_band,
-                                                                                  *band_reference);
-                              });
-
-    std::ostringstream trace;
-    std::ostringstream eigenvalue_trace;
-    std::ostringstream matrix_trace;
-    SpinKMatrixMap delta_hartree, delta_hartree_band;
     std::map<int, Matz> delta_hartree_ao;
     double density_delta_frobenius = 0.0;
-    std::vector<Vector3_Order<double>> hartree_kpoints = dataset->pbc.kfrac_list;
-    if (compute_band)
-        hartree_kpoints.insert(hartree_kpoints.end(), dataset->kfrac_band_list.begin(),
-                               dataset->kfrac_band_list.end());
+    std::vector<Vector3_Order<double>> hartree_kpoints = grid.kpoints;
+    if (band)
+        hartree_kpoints.insert(hartree_kpoints.end(), band->kpoints.begin(), band->kpoints.end());
     const auto evaluate_hartree = [&]
     {
         if (!controls_.qsgw_update_hartree) return;
@@ -932,115 +899,115 @@ void Task::run()
         density_delta_frobenius = std::sqrt(norm2);
         Cs_LRI unique_cs;
         unique_cs.use_libri = true;
-        if (dataset->comm_h.is_root()) unique_cs = *input_.hartree_cs_raw;
+        if (comm.is_root()) unique_cs = *input_.hartree_cs_raw;
         const auto& aux =
             enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
-        delta_hartree_ao =
-            compute_hartree_ao_k(dataset->basis_wfc, aux, unique_cs, *input_.hartree_coulomb_q0,
-                                 dataset->pbc, density, dataset->comm_h, &hartree_kpoints, hartree_remap,
-                                 opts.parallel_routing, opts.use_gpu == LIBRPA_SWITCH_ON);
-        collective_root_stage(
-            dataset->comm_h, "QSGW Delta Hartree projection",
-            [&]
-            {
-                const auto project = [&](const MeanField& ref, int offset, SpinKMatrixMap& result)
-                {
-                    result.clear();
-                    const int nao = ref.get_n_aos(), nspinor = ref.get_n_spinor();
-                    for (int spin = 0; spin != ref.get_n_spins(); ++spin)
-                        for (int k = 0; k != ref.get_n_kpoints(); ++k)
-                        {
-                            Matz lifted(nao * nspinor, nao * nspinor, MAJOR::ROW);
-                            const auto& spatial = delta_hartree_ao.at(offset + k);
-                            for (int i = 0; i != nao; ++i)
-                                for (int j = 0; j != nao; ++j)
-                                    for (int s = 0; s != nspinor; ++s)
-                                        lifted(i * nspinor + s, j * nspinor + s) = spatial(i, j);
-                            result[spin][k] = project_vxc_nao_to_fixed_basis(lifted, ref, spin, k);
-                        }
-                };
-                project(reference, 0, delta_hartree);
-                if (compute_band)
-                    project(*band_reference, reference.get_n_kpoints(), delta_hartree_band);
-            });
+        delta_hartree_ao = compute_hartree_ao_k(
+            dataset->basis_wfc, aux, unique_cs, *input_.hartree_coulomb_q0, dataset->pbc, density,
+            comm, &hartree_kpoints, hartree_remap, opts.parallel_routing, enabled(opts.use_gpu));
+        for (auto* mesh : meshes)
+            mesh->delta_hartree = project_spatial_operator(
+                mesh->layout,
+                [&](const int k) -> const Matz&
+                { return delta_hartree_ao.at(mesh->first_hartree_k + k); },
+                mesh->reference);
     };
+
+    MatrixTrace matrix_trace(controls_.qsgw_write_iteration_matrices);
     const auto report_hartree = [&](int state, const char* phase)
     {
         if (!controls_.qsgw_update_hartree) return;
-        collective_root_stage(
-            dataset->comm_h, "QSGW Delta Hartree output",
-            [&]
+        std::ostringstream out;
+        out << std::scientific << std::setprecision(17);
+        const double electrons = physical_electron_count(grid.live, dataset->pbc.weight_k);
+        const auto write_matrix =
+            [&](const StateMesh& mesh, const int spin, const int k, const Matz& matrix)
+        {
+            const auto& ao = delta_hartree_ao.at(mesh.first_hartree_k + k);
+            double am = 0, af = 0, km = 0, kf = 0, kd = 0;
+            for (std::size_t n = 0; n != ao.size(); ++n)
             {
-                std::ostringstream out;
-                out << std::scientific << std::setprecision(17);
-                const double electrons =
-                    physical_electron_count(dataset->mf, dataset->pbc.weight_k);
-                const auto write_channel =
-                    [&](const char* channel, int offset, const SpinKMatrixMap& matrices)
+                am = std::max(am, std::abs(ao.ptr()[n]));
+                af += std::norm(ao.ptr()[n]);
+            }
+            for (int i = 0; i != matrix.nr(); ++i)
+                for (int j = 0; j != matrix.nc(); ++j)
                 {
-                    for (const auto& [spin, by_k] : matrices)
-                        for (const auto& [k, matrix] : by_k)
-                        {
-                            const auto& ao = delta_hartree_ao.at(offset + k);
-                            double am = 0, af = 0, km = 0, kf = 0, kd = 0;
-                            for (std::size_t n = 0; n != ao.size(); ++n)
-                            {
-                                am = std::max(am, std::abs(ao.ptr()[n]));
-                                af += std::norm(ao.ptr()[n]);
-                            }
-                            for (int i = 0; i != matrix.nr(); ++i)
-                                for (int j = 0; j != matrix.nc(); ++j)
-                                {
-                                    km = std::max(km, std::abs(matrix(i, j)));
-                                    kf += std::norm(matrix(i, j));
-                                    if (i == j) kd = std::max(kd, std::abs(matrix(i, j)));
-                                }
-                            af = std::sqrt(af);
-                            kf = std::sqrt(kf);
-                            const auto row = [&, output_spin = spin + 1, output_k = k + 1](
-                                                 const char* kind, int i, int j, cplxdb z)
-                            {
-                                out << state << ',' << phase << ',' << channel << ',' << output_spin
-                                    << ',' << output_k << ',' << kind << ',' << i << ',' << j << ','
-                                    << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
-                                    << z.imag() * HA2EV << ',' << am << ',' << af << ',' << km
-                                    << ',' << kf << ',' << kd << ',' << am * HA2EV << ','
-                                    << af * HA2EV << ',' << km * HA2EV << ',' << kf * HA2EV << ','
-                                    << kd * HA2EV << ',' << electrons << ','
-                                    << density_delta_frobenius << '\n';
-                            };
-                            row("summary", 0, 0, 0.0);
-                            if (offset == 0)
-                            {
-                                for (int i = 0; i != ao.nr(); ++i)
-                                    for (int j = 0; j != ao.nc(); ++j)
-                                        row("ao", i + 1, j + 1, ao(i, j));
-                                for (int i = 0; i != matrix.nr(); ++i)
-                                    for (int j = 0; j != matrix.nc(); ++j)
-                                        row("ks", i + 1, j + 1, matrix(i, j));
-                            }
-                            else
-                                for (int i = 0; i != matrix.nr(); ++i)
-                                    row("ks_diagonal", i + 1, i + 1, matrix(i, i));
-                        }
-                };
-                write_channel("grid", 0, delta_hartree);
-                if (compute_band)
-                    write_channel("band", reference.get_n_kpoints(), delta_hartree_band);
-                output_text(OutputKind::Hartree, out.str(), state, 0, true);
-                if (controls_.qsgw_write_iteration_matrices)
-                {
-                    const std::string component = std::string("delta_vh_") + phase;
-                    write_matrix_component_trace(matrix_trace, state, IterationChannel::Grid,
-                                                 component, delta_hartree);
-                    if (compute_band)
-                        write_matrix_component_trace(matrix_trace, state, IterationChannel::Band,
-                                                     component, delta_hartree_band);
+                    km = std::max(km, std::abs(matrix(i, j)));
+                    kf += std::norm(matrix(i, j));
+                    if (i == j) kd = std::max(kd, std::abs(matrix(i, j)));
                 }
-            });
+            af = std::sqrt(af);
+            kf = std::sqrt(kf);
+            const auto row = [&](const char* kind, int i, int j, cplxdb z)
+            {
+                out << state << ',' << phase << ',' << mesh.name << ',' << spin + 1 << ',' << k + 1
+                    << ',' << kind << ',' << i << ',' << j << ',' << z.real() << ',' << z.imag()
+                    << ',' << z.real() * HA2EV << ',' << z.imag() * HA2EV << ',' << am << ',' << af
+                    << ',' << km << ',' << kf << ',' << kd << ',' << am * HA2EV << ','
+                    << af * HA2EV << ',' << km * HA2EV << ',' << kf * HA2EV << ',' << kd * HA2EV
+                    << ',' << electrons << ',' << density_delta_frobenius << '\n';
+            };
+            row("summary", 0, 0, 0.0);
+            if (mesh.channel == IterationChannel::Band)
+            {
+                for (int i = 0; i != matrix.nr(); ++i)
+                    row("ks_diagonal", i + 1, i + 1, matrix(i, i));
+                return;
+            }
+            for (int i = 0; i != ao.nr(); ++i)
+                for (int j = 0; j != ao.nc(); ++j) row("ao", i + 1, j + 1, ao(i, j));
+            for (int i = 0; i != matrix.nr(); ++i)
+                for (int j = 0; j != matrix.nc(); ++j) row("ks", i + 1, j + 1, matrix(i, j));
+        };
+        for (const auto* mesh : meshes)
+            for (int spin = 0; spin < mesh->n_spins(); ++spin)
+                for (int k = 0; k < mesh->layout.n_kpoints(); ++k)
+                {
+                    const Matz matrix = mesh->layout.gather(mesh->delta_hartree, spin, k);
+                    if (comm.is_root()) write_matrix(*mesh, spin, k, matrix);
+                }
+        collective_root_stage(comm, "QSGW Delta Hartree output",
+                              [&] { output_text(OutputKind::Hartree, out.str(), state, 0, true); });
+        for (const auto* mesh : meshes)
+            matrix_trace.matrices(*mesh, state, std::string("delta_vh_") + phase,
+                                  mesh->delta_hartree);
     };
+
+    // Text of rank 0.
+    std::ostringstream trace, eigenvalue_trace, qp_output;
+    const auto write_eigenvalues = [&](int iteration)
+    {
+        for (const auto* mesh : meshes)
+            write_eigenvalue_trace(eigenvalue_trace, iteration, mesh->channel, mesh->live,
+                                   mesh->kpoints);
+    };
+    const auto flush_traces = [&](bool append)
+    {
+        output_text(OutputKind::Iterations, trace.str(), 0, 0, append);
+        output_text(OutputKind::Eigenvalues, eigenvalue_trace.str(), 0, 0, append);
+        output_text(OutputKind::Matrices, matrix_trace.text.str(), 0, 0, append);
+        if (controls_.qsgw_output_qp)
+            output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, append);
+        trace.str("");
+        eigenvalue_trace.str("");
+        matrix_trace.text.str("");
+        qp_output.str("");
+    };
+    for (const auto* mesh : meshes)
+    {
+        matrix_trace.matrices(*mesh, 0, "h0", mesh->reference_hamiltonian);
+        matrix_trace.matrices(*mesh, 0, "vxc_dft", mesh->dft_vxc);
+        matrix_trace.states(*mesh, 0, mesh->reference);
+    }
+    if (starting_iteration > 0)
+        for (const auto* mesh : meshes)
+        {
+            matrix_trace.matrices(*mesh, starting_iteration, "mixed_h", mesh->hamiltonian);
+            matrix_trace.states(*mesh, starting_iteration, mesh->live);
+        }
     collective_root_stage(
-        dataset->comm_h, "QSGW trace setup",
+        comm, "QSGW initial output",
         [&]
         {
             if (controls_.qsgw_update_hartree)
@@ -1050,106 +1017,48 @@ void Task::run()
                     "ao_max_Ha,ao_frobenius_Ha,ks_max_Ha,ks_frobenius_Ha,ks_max_diagonal_Ha,"
                     "ao_max_eV,ao_frobenius_eV,ks_max_eV,ks_frobenius_eV,ks_max_diagonal_eV,"
                     "electrons,density_delta_frobenius\n");
-            if (controls_.qsgw_output_qp)
-            {
-                qp_output << "state_index,gw_update,channel,spin,kpoint,kx,ky,kz,band,occupation,"
-                             "e0_eV,vstatic_eV,sigma_x_eV,re_sigma_c_effective_eV,im_sigma_c_eV,"
-                             "eqp_eV,solver_info\n"
-                          << std::scientific << std::setprecision(17);
-            }
+            qp_output << "state_index,gw_update,channel,spin,kpoint,kx,ky,kz,band,occupation,"
+                         "e0_eV,vstatic_eV,sigma_x_eV,re_sigma_c_effective_eV,im_sigma_c_eV,"
+                         "eqp_eV,solver_info\n"
+                      << std::scientific << std::setprecision(17);
             write_iteration_summary_header(trace);
             write_eigenvalue_trace_header(eigenvalue_trace);
-            if (controls_.qsgw_write_iteration_matrices)
-            {
-                write_matrix_trace_header(matrix_trace);
-                write_matrix_component_trace(matrix_trace, 0, IterationChannel::Grid, "h0",
-                                             reference_hamiltonian);
-                write_matrix_component_trace(matrix_trace, 0, IterationChannel::Grid, "vxc_dft",
-                                             dft_vxc);
-                write_wavefunction_trace(matrix_trace, 0, IterationChannel::Grid, reference);
-                write_occupation_trace(matrix_trace, 0, IterationChannel::Grid, reference);
-                if (compute_band)
-                {
-                    write_matrix_component_trace(matrix_trace, 0, IterationChannel::Band, "h0",
-                                                 band_reference_hamiltonian);
-                    write_matrix_component_trace(matrix_trace, 0, IterationChannel::Band, "vxc_dft",
-                                                 dft_vxc_band);
-                    write_wavefunction_trace(matrix_trace, 0, IterationChannel::Band,
-                                             *band_reference);
-                    write_occupation_trace(matrix_trace, 0, IterationChannel::Band,
-                                           *band_reference);
-                }
-                if (starting_iteration > 0)
-                {
-                    write_matrix_component_trace(matrix_trace, starting_iteration,
-                                                 IterationChannel::Grid, "mixed_h",
-                                                 current_hamiltonian);
-                    write_wavefunction_trace(matrix_trace, starting_iteration,
-                                             IterationChannel::Grid, dataset->mf);
-                    write_occupation_trace(matrix_trace, starting_iteration, IterationChannel::Grid,
-                                           dataset->mf);
-                    if (compute_band)
-                    {
-                        write_matrix_component_trace(matrix_trace, starting_iteration,
-                                                     IterationChannel::Band, "mixed_h",
-                                                     current_band_hamiltonian);
-                        write_wavefunction_trace(matrix_trace, starting_iteration,
-                                                 IterationChannel::Band, dataset->mf_band);
-                        write_occupation_trace(matrix_trace, starting_iteration,
-                                               IterationChannel::Band, dataset->mf_band);
-                    }
-                }
-            }
             write_iteration_summary(trace, starting_summary);
-            write_eigenvalue_trace(eigenvalue_trace, starting_iteration, IterationChannel::Grid,
-                                   dataset->mf, dataset->pbc.kfrac_list);
-            if (compute_band)
-            {
-                write_eigenvalue_trace(eigenvalue_trace, starting_iteration, IterationChannel::Band,
-                                       dataset->mf_band, dataset->kfrac_band_list);
-            }
+            write_eigenvalues(starting_iteration);
+            flush_traces(false);
         });
-    const auto flush_traces = [&](bool append)
-    {
-        output_text(OutputKind::Iterations, trace.str(), 0, 0, append);
-        output_text(OutputKind::Eigenvalues, eigenvalue_trace.str(), 0, 0, append);
-        if (controls_.qsgw_write_iteration_matrices)
-            output_text(OutputKind::Matrices, matrix_trace.str(), 0, 0, append);
-        if (controls_.qsgw_output_qp)
-            output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, append);
-        trace.str("");
-        eigenvalue_trace.str("");
-        matrix_trace.str("");
-        qp_output.str("");
-    };
-    collective_root_stage(dataset->comm_h, "QSGW initial output", [&] { flush_traces(false); });
 
     bool converged = false;
     int completed_iterations = starting_iteration;
-    const auto export_hamiltonian = [&](const int iteration, const SpinKMatrixMap& hamiltonian)
+    std::optional<AoHamiltonian> ao_hamiltonian;
+    if (controls_.qsgw_export_hamiltonian_for_pyatb || live_hamiltonian_velocity)
+        ao_hamiltonian.emplace(grid.layout, grid.reference, *input_.native_operators, dataset->pbc);
+    // Real-space form of the Hamiltonian of a completed state, for the export and
+    // for the velocity of the next update.
+    const auto update_ao_hamiltonian = [&](const int state)
     {
+        if (!ao_hamiltonian) return;
+        ao_hamiltonian->set(grid.entering_hamiltonian(state));
         if (!controls_.qsgw_export_hamiltonian_for_pyatb) return;
-        collective_root_stage(
-            dataset->comm_h, "QSGW complete Hamiltonian HR export",
-            [&]
-            {
-                const auto exported = reconstruct_qsgw_hamiltonian(
-                    reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
-                    dataset->pbc.period, dataset->pbc.latvec);
-                for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-                {
-                    output_hamiltonian(OutputKind::Hamiltonian, exported.hamiltonian.at(spin),
-                                       iteration, spin);
-                }
-                lib_printf("QSGW HR iteration %d: full complex Ry, metric %.8e FT_Ha %.8e\n",
-                           iteration, exported.reference_metric_residual,
-                           exported.fourier_roundtrip_residual_ha);
-            });
+        for (int spin = 0; spin < grid.n_spins(); ++spin)
+        {
+            // PyATB needs one list of R for H, S and r.
+            const auto& operators = *input_.native_operators;
+            const auto hamiltonian_support = ao_hamiltonian->support(spin);
+            std::set<Vector3_Order<int>> support(hamiltonian_support.begin(),
+                                                 hamiltonian_support.end());
+            for (const auto* other : {&operators.overlap, &operators.position[0],
+                                      &operators.position[1], &operators.position[2]})
+                support.insert(other->translations.begin(), other->translations.end());
+            output_hamiltonian(OutputKind::Hamiltonian, *ao_hamiltonian,
+                               {support.begin(), support.end()}, state, spin);
+        }
+        lib_printf_root("QSGW HR iteration %d: full complex Ry, metric %.8e FT_Ha %.8e\n", state,
+                        ao_hamiltonian->reference_metric, ao_hamiltonian->fourier_roundtrip_ha);
     };
     // Validate export inputs before the first GW build and retain the actual
     // entering state. Fresh iteration 0 is PBE; a restart keeps its saved index.
-    export_hamiltonian(starting_iteration,
-                       starting_iteration == 0 ? reference_hamiltonian : current_hamiltonian);
+    update_ao_hamiltonian(starting_iteration);
     if (extension_)
     {
         if (opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
@@ -1158,143 +1067,90 @@ void Task::run()
         if (starting_iteration > 0)
             extension_->read_checkpoint(*dataset, controls_.qsgw_restart_file, starting_iteration);
     }
-    // The final response-only state also needs its velocity in the existing
-    // numerical trace, so a frozen-state standalone calculation can reproduce U.
-    const auto write_live_velocity_trace = [&](int update_index)
+    const auto set_live_velocity = [&](const int iteration)
     {
-        if (!controls_.qsgw_write_iteration_matrices ||
-            controls_.qsgw_headwing_velocity == "reference")
-            return;
-        for (int a = 0; a < 3; ++a)
+        if (!live_hamiltonian_velocity)
         {
-            SpinKMatrixMap velocities;
-            for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
-                for (int ik = 0; ik < dataset->mf.get_n_kpoints(); ++ik)
-                {
-                    const auto& v = dataset->velocity_matrix[spin][ik][a];
-                    Matz matrix(v.nr, v.nc, MAJOR::ROW);
-                    for (int i = 0; i < v.nr; ++i)
-                        for (int j = 0; j < v.nc; ++j) matrix(i, j) = v(i, j);
-                    velocities[spin][ik] = std::move(matrix);
-                }
-            write_matrix_component_trace(matrix_trace, update_index, IterationChannel::Grid,
-                                         "head_velocity_" + std::to_string(a), velocities);
+            dataset->native_velocity = reference_velocity;
+            if (velocity_mode == "rotate_reference")
+                rotate_velocity(grid.layout, grid.rotation, dataset->native_velocity);
+            return;
         }
+        auto result =
+            ao_hamiltonian->velocity(grid.live, controls_.qsgw_write_iteration_matrices);
+        dataset->native_velocity = std::move(result.velocity);
+        lib_printf_root(
+            "QSGW update %d current-HR velocity: metric %.8e live_metric %.8e "
+            "frame_Ha %.8e FT_Ha %.8e\n",
+            iteration, ao_hamiltonian->reference_metric, result.residuals[0], result.residuals[1],
+            ao_hamiltonian->fourier_roundtrip_ha);
     };
-    const auto prepare_optical_state =
-        [&](int iteration, bool write_numerical_trace, bool rebuild_full_optical = true)
+    // The final response-only state needs its velocity in the numerical trace, so
+    // a frozen-state standalone calculation can reproduce U. It has no W.
+    const auto prepare_optical_state = [&](const int iteration, const bool response_only)
     {
         if (enabled(opts.use_symmetry_exx) || enabled(opts.use_symmetry_gw) ||
             enabled(opts.use_symmetry_rpa))
-            collective_all_stage(dataset->comm_h, "QSGW live magnetic covariance",
-                                 [&]
-                                 {
-                                     dataset->initialize_symmetry(true);
-                                     validate_live_symmetry_state(
-                                         dataset->mf, dataset->basis_wfc, dataset->pbc,
-                                         dataset->symmetry_context, expanded_reference_.has_value());
-                                 });
-        if (update_head)
         {
-            std::optional<LiveVelocityResult> live_velocity;
-            collective_all_stage(
-                dataset->comm_h, "QSGW live head/wing velocity",
-                [&]
-                {
-                    if (controls_.qsgw_headwing_velocity == "current_hr")
-                    {
-                        auto velocity = compute_live_headwing_velocity(
-                            reference, dataset->mf,
-                            // The initial cut H is a residual reference; update 1
-                            // still screens with the actual entering PBE eigenpairs.
-                            starting_iteration == 0 && iteration == 1 ? reference_hamiltonian
-                                                                      : current_hamiltonian,
-                            *ao_operators, dataset->pbc.kfrac_list, dataset->pbc.period,
-                            dataset->pbc.latvec);
-                        dataset->velocity_matrix = std::move(velocity.velocity);
-                        if (dataset->comm_h.is_root())
-                            lib_printf(
-                                "QSGW update %d current-HR velocity: metric %.8e live_metric %.8e "
-                                "frame_Ha %.8e FT_Ha %.8e\n",
-                                iteration, velocity.reference_metric_residual,
-                                velocity.live_metric_residual,
-                                velocity.hamiltonian_frame_residual_ha,
-                                velocity.fourier_roundtrip_residual_ha);
-                        live_velocity = std::move(velocity);
-                    }
-                    else
-                    {
-                        dataset->velocity_matrix = reference_velocity;
-                        if (controls_.qsgw_headwing_velocity == "rotate_reference")
-                            align_velocity_to_reference_wfc(reference, dataset->mf,
-                                                            dataset->velocity_matrix);
-                    }
-                });
-            dataset->p_headwing.reset();
-            if (!rebuild_full_optical)
-            {
-                collective_root_stage(dataset->comm_h, "QSGW final cRPA velocity trace",
-                                      [&] { write_live_velocity_trace(iteration); });
-                return;
-            }
+            collective_all_stage(comm, "QSGW live symmetry context",
+                                 [&] { dataset->initialize_symmetry(true); });
+            validate_live_symmetry_state(grid.layout, grid.live, dataset->basis_wfc, dataset->pbc,
+                                         dataset->symmetry_context, ibz_.has_value());
+        }
+        if (!update_head) return;
+        set_live_velocity(iteration);
+        dataset->p_headwing.reset();
+        if (!response_only)
+        {
             dataset->initialize_tfgrids(opts);
-            // Optical preparation runs before the temporary k-BLACS decomposition.
-            auto optical_opts = opts;
-            optical_opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
             // Legacy option-4 head reused the first k-point occupation row.
             // Preserve it only for the unchanged reference-entries map.
-            if (controls_.qsgw_headwing_velocity == "reference")
+            if (velocity_mode == "reference")
             {
                 ScopedLegacyHeadOccupations legacy_head_occupations(dataset->mf);
-                dataset->initialize_headwing(optical_opts, false);
+                dataset->initialize_headwing(opts, false);
             }
             else
-            {
-                dataset->initialize_headwing(optical_opts, update_wing);
-            }
+                dataset->initialize_headwing(opts, update_wing);
             // The analytic object is replaced every update. Reapply the fixed producer
             // normalization while retaining its live eigenpairs, velocity and frequencies.
-            collective_all_stage(dataset->comm_h, "QSGW head/wing Coulomb normalization",
+            collective_all_stage(comm, "QSGW head/wing Coulomb normalization",
                                  [&] { configure_coulomb_head(*dataset, opts, input_); });
             if (update_wing && (!dataset->p_headwing || !dataset->p_headwing->has_wing()))
                 throw LIBRPA_RUNTIME_ERROR("QSGW analytic wing was not rebuilt for the live state");
-            collective_root_stage(
-                dataset->comm_h, "QSGW head/wing numerical trace",
-                [&]
-                {
-                    if (!write_numerical_trace || !controls_.qsgw_write_iteration_matrices ||
-                        controls_.qsgw_headwing_velocity == "reference")
-                        return;
-                    if (live_velocity)
-                        for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
-                            output_hamiltonian(OutputKind::HeadHamiltonian,
-                                               live_velocity->hamiltonian.at(spin), iteration,
-                                               spin);
-                    write_live_velocity_trace(iteration);
-                    const auto& frequencies = dataset->p_headwing->get_frequency_nodes();
-                    for (const auto& [name, tensors] :
-                         std::vector<std::pair<std::string, const std::vector<Matz>*>>{
-                             {"head_tensor", &dataset->p_headwing->get_head_tensors()},
-                             {"wing_auxiliary", &dataset->p_headwing->get_wing_auxiliary()}})
-                    {
-                        SpinKFrequencyMatrixMap matrices;
-                        for (std::size_t i = 0; i < tensors->size(); ++i)
-                            matrices[0][0][frequencies.at(i)] = tensors->at(i);
-                        write_frequency_matrix_component_trace(
-                            matrix_trace, iteration, IterationChannel::Grid, name, matrices);
-                    }
-                });
         }
+        if (!controls_.qsgw_write_iteration_matrices || velocity_mode == "reference") return;
+        if (live_hamiltonian_velocity && !response_only)
+            for (int spin = 0; spin < grid.n_spins(); ++spin)
+                output_hamiltonian(OutputKind::HeadHamiltonian, *ao_hamiltonian,
+                                   ao_hamiltonian->support(spin), iteration, spin);
+        matrix_trace.velocity(grid, iteration, dataset->native_velocity);
+        if (response_only) return;
+        const auto& frequencies = dataset->p_headwing->get_frequency_nodes();
+        for (const auto& [name, tensors] :
+             std::vector<std::pair<std::string, const std::vector<Matz>*>>{
+                 {"head_tensor", &dataset->p_headwing->get_head_tensors()},
+                 {"wing_auxiliary", &dataset->p_headwing->get_wing_auxiliary()}})
+            matrix_trace.write(comm,
+                               [&, &name = name, tensors = tensors]
+                               {
+                                   SpinKFrequencyMatrixMap matrices;
+                                   for (std::size_t i = 0; i < tensors->size(); ++i)
+                                       matrices[0][0][frequencies.at(i)] = tensors->at(i);
+                                   write_frequency_matrix_component_trace(
+                                       matrix_trace.text, iteration, IterationChannel::Grid, name,
+                                       matrices);
+                               });
     };
     evaluate_hartree();
     for (int iteration = starting_iteration + 1; iteration <= controls_.qsgw_max_iter; ++iteration)
     {
         completed_iterations = iteration;
-        const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
-        report_hartree(iteration - 1, "entering");
-        dataset->invalidate_compute_objects();
-        prepare_optical_state(iteration, true);
         const int entering_state = iteration - 1;
+        const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
+        report_hartree(entering_state, "entering");
+        dataset->invalidate_compute_objects();
+        prepare_optical_state(iteration, false);
         ResponseObserver response;
         if (extension_ && extension_->wants_response(entering_state))
             response = [&](const Chi0QMap& p0)
@@ -1312,179 +1168,79 @@ void Task::run()
             // scope so QSGW does not change the user-facing output setting.
             ScopedSigmaMatrixRetention retain_sigma_matrices(
                 dataset->p_g0w0->output_sigc_ks_mat_kf);
-            ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, reference);
-            dataset->p_exx->build_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
-            dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+            ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, grid.reference);
+            dataset->p_exx->build_KS_kgrid_blacs(dataset->blacs_h, enabled(opts.use_gpu));
+            dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(dataset->blacs_h,
+                                                              enabled(opts.use_gpu));
         }
-        const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
-        const SigmaMatrixMap sigma =
-            collect_sigma_root(*dataset->p_g0w0, reference, frequencies, dataset->comm_h);
-
-        SpinKMatrixMap exchange;
-        collective_root_stage(dataset->comm_h, "QSGW EXX collection",
-                              [&] { exchange = copy_exx_root(*dataset->p_exx, reference); });
-
-        SigmaMatrixMap sigma_band;
-        SpinKMatrixMap exchange_band;
-        if (compute_band)
+        grid.take_self_energy(*dataset->p_exx, *dataset->p_g0w0);
+        if (band)
         {
             dataset->p_exx->reset_kspace();
             dataset->p_g0w0->reset_kspace();
-            const auto bvk_remap = build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc,
-                                                                    opts.option_bvk_remap);
-            {
-                ScopedSigmaMatrixRetention retain_sigma_matrices(
-                    dataset->p_g0w0->output_sigc_ks_mat_kf);
-                dataset->p_exx->build_KS_band_blacs(
-                    band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
-                dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
-                    band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
-            }
-            sigma_band =
-                collect_sigma_root(*dataset->p_g0w0, *band_reference, frequencies, dataset->comm_h);
-            collective_root_stage(
-                dataset->comm_h, "QSGW band EXX collection",
-                [&] { exchange_band = copy_exx_root(*dataset->p_exx, *band_reference); });
+            const auto bvk_remap =
+                build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc, opts.option_bvk_remap);
+            ScopedSigmaMatrixRetention retain_sigma_matrices(
+                dataset->p_g0w0->output_sigc_ks_mat_kf);
+            dataset->p_exx->build_KS_band_blacs(band->reference.get_eigenvectors(),
+                                                dataset->kfrac_band_list, bvk_remap,
+                                                dataset->blacs_h, enabled(opts.use_gpu));
+            dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
+                band->reference.get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
+                dataset->blacs_h, enabled(opts.use_gpu));
+            band->take_self_energy(*dataset->p_exx, *dataset->p_g0w0);
         }
 
         if (controls_.qsgw_output_qp)
-            collective_root_stage(
-                dataset->comm_h, "QSGW entering-state QP equation",
-                [&]
-                {
-                    write_qsgw_qp_state(
-                        qp_output, entering_state, iteration, "grid", dataset->mf,
-                        dataset->pbc.kfrac_list, qp_rotation,
-                        entering_state == 0 ? reference_hamiltonian : current_hamiltonian,
-                        reference_hamiltonian, dft_vxc,
-                        controls_.qsgw_update_hartree ? &delta_hartree : nullptr, exchange, sigma,
-                        dataset->tfg, dataset->pbc.weight_k, opts, controls_, emit);
-                    if (compute_band)
-                        write_qsgw_qp_state(
-                            qp_output, entering_state, iteration, "band", dataset->mf_band,
-                            dataset->kfrac_band_list, qp_band_rotation,
-                            entering_state == 0 ? band_reference_hamiltonian
-                                                : current_band_hamiltonian,
-                            band_reference_hamiltonian, dft_vxc_band,
-                            controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr,
-                            exchange_band, sigma_band, dataset->tfg, {}, opts, controls_, emit);
-                    output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, true);
-                    qp_output.str("");
-                });
-
-        SpinKMatrixMap mixed_hamiltonian;
-        SpinKMatrixMap mixed_band_hamiltonian;
-        SpinKMatrixMap band_exchange_output;
-        double residual_l2 = 0.0;
-        double residual_max = 0.0;
-        std::string matrix_rows;
-        collective_root_stage(
-            dataset->comm_h, "QSGW Hamiltonian update",
-            [&]
-            {
-                const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts);
-                SpinKMatrixMap correlation_band;
-                if (compute_band)
-                {
-                    correlation_band =
-                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts);
-                }
-                const SpinKMatrixMap raw_uncut = assemble_effective_hamiltonian(
-                    reference_hamiltonian, dft_vxc, exchange, correlation,
-                    controls_.qsgw_update_hartree ? &delta_hartree : nullptr);
-                const SpinKMatrixMap raw =
-                    apply_cut ? apply_hamiltonian_cut(raw_uncut, reference_hamiltonian, dataset->mf,
-                                                      cut_options)
-                              : raw_uncut;
-                SpinKMatrixMap raw_band;
-                if (compute_band)
-                {
-                    band_exchange_output = exchange_band;
-                    const SpinKMatrixMap raw_band_uncut = assemble_effective_hamiltonian(
-                        band_reference_hamiltonian, dft_vxc_band, exchange_band, correlation_band,
-                        controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr);
-                    raw_band = apply_hamiltonian_cut(raw_band_uncut, band_reference_hamiltonian,
-                                                     dataset->mf_band, cut_options);
-                }
-                const auto residual = measure_spin_k_hamiltonian_residual(raw, current_hamiltonian);
-                residual_l2 = residual.l2;
-                residual_max = residual.maximum;
-                mixed_hamiltonian = mix_spin_k_hamiltonian(current_hamiltonian, raw, mixing_beta);
-                if (compute_band)
-                    mixed_band_hamiltonian =
-                        mix_spin_k_hamiltonian(current_band_hamiltonian, raw_band, mixing_beta);
-                if (apply_cut)
-                {
-                    mixed_hamiltonian = apply_hamiltonian_cut(
-                        mixed_hamiltonian, reference_hamiltonian, dataset->mf, cut_options);
-                    if (compute_band)
-                        mixed_band_hamiltonian = apply_hamiltonian_cut(
-                            mixed_band_hamiltonian, band_reference_hamiltonian, dataset->mf_band,
-                            cut_options);
-                }
-                if (controls_.qsgw_write_iteration_matrices)
-                {
-                    std::ostringstream rows;
-                    write_frequency_matrix_component_trace(rows, iteration, IterationChannel::Grid,
-                                                           "sigma_c_iw", sigma);
-                    write_matrix_component_trace(rows, iteration, IterationChannel::Grid, "exx",
-                                                 exchange);
-                    write_matrix_component_trace(rows, iteration, IterationChannel::Grid, "vc",
-                                                 correlation);
-                    write_matrix_component_trace(rows, iteration, IterationChannel::Grid, "raw_h",
-                                                 raw);
-                    write_matrix_component_trace(rows, iteration, IterationChannel::Grid, "mixed_h",
-                                                 mixed_hamiltonian);
-                    if (compute_band)
-                    {
-                        write_matrix_component_trace(rows, iteration, IterationChannel::Band, "exx",
-                                                     exchange_band);
-                        write_matrix_component_trace(rows, iteration, IterationChannel::Band, "vc",
-                                                     correlation_band);
-                        write_matrix_component_trace(rows, iteration, IterationChannel::Band,
-                                                     "raw_h", raw_band);
-                        write_matrix_component_trace(rows, iteration, IterationChannel::Band,
-                                                     "mixed_h", mixed_band_hamiltonian);
-                    }
-                    matrix_rows = rows.str();
-                }
-            });
-
-        broadcast_spin_k_matrix_map(mixed_hamiltonian, 0, dataset->comm_h);
-        if (compute_band)
         {
-            broadcast_spin_k_matrix_map(mixed_band_hamiltonian, 0, dataset->comm_h);
+            for (const auto* mesh : meshes)
+                write_qsgw_qp_state(qp_output, entering_state, iteration, *mesh, dataset->tfg,
+                                    dataset->pbc.weight_k, opts, controls_, emit);
+            collective_root_stage(
+                comm, "QSGW quasiparticle output",
+                [&] { output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, true); });
+            qp_output.str("");
         }
-        // The next velocity is evaluated on every rank. Its Hamiltonian must
-        // advance with the live eigenpairs, not remain a root-only residual map.
-        current_hamiltonian = mixed_hamiltonian;
-        if (compute_band) current_band_hamiltonian = mixed_band_hamiltonian;
+
+        const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
+        SpinKHamiltonianResidual residual;
+        for (auto* mesh : meshes)
+        {
+            const SpinKMatrixMap correlation = build_qsgw_correlation_potential(
+                mesh->layout, mesh->live, frequencies, mesh->sigma, correlation_settings(opts));
+            const SpinKMatrixMap raw =
+                cut(*mesh, assemble_effective_hamiltonian(
+                               mesh->layout, mesh->reference_hamiltonian, mesh->dft_vxc,
+                               mesh->exchange, correlation,
+                               controls_.qsgw_update_hartree ? &mesh->delta_hartree : nullptr));
+            if (mesh == &grid)
+            {
+                residual = measure_spin_k_hamiltonian_residual(comm, raw, mesh->hamiltonian);
+                matrix_trace.sigma(*mesh, iteration, frequencies);
+            }
+            mesh->sigma.clear();
+            mesh->hamiltonian =
+                cut(*mesh, mix_spin_k_hamiltonian(mesh->hamiltonian, raw, mixing_beta));
+            matrix_trace.matrices(*mesh, iteration, "exx", mesh->exchange);
+            matrix_trace.matrices(*mesh, iteration, "vc", correlation);
+            matrix_trace.matrices(*mesh, iteration, "raw_h", raw);
+            matrix_trace.matrices(*mesh, iteration, "mixed_h", mesh->hamiltonian);
+        }
         // Export the exact mixed/post-cut operator about to be diagonalized.
         // AO reconstruction uses the immutable initial coefficients, so the
         // eigenpairs produced below are not needed for this output.
-        export_hamiltonian(iteration, current_hamiltonian);
-        const FixedBasisDiagonalizationResult diagonalization =
-            diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian);
-        std::optional<FixedBasisDiagonalizationResult> band_diagonalization;
-        if (compute_band)
+        update_ao_hamiltonian(iteration);
+        for (auto* mesh : meshes)
+            mesh->rotation = diagonalize_in_reference_basis(
+                mesh->layout, mesh->live, mesh->reference, mesh->hamiltonian,
+                opts.eigensolver_method);
+        const OccupationResult occupations = update_qsgw_occupations(
+            dataset->mf, grid.reference, dataset->pbc.weight_k, electron_count);
+        if (band)
         {
-            band_diagonalization = diagonalize_in_reference_basis(dataset->mf_band, *band_reference,
-                                                                  mixed_band_hamiltonian);
             dataset->is_band_calc_done = true;
+            dataset->mf_band.get_efermi() = occupations.chemical_potential;
         }
-        const OccupationResult occupations =
-            update_qsgw_occupations(dataset->mf, reference, dataset->pbc.weight_k, electron_count);
-        if (controls_.qsgw_output_qp && dataset->comm_h.is_root())
-        {
-            qp_rotation = diagonalization.unitary;
-            if (compute_band) qp_band_rotation = band_diagonalization->unitary;
-        }
-        if (compute_band) dataset->mf_band.get_efermi() = occupations.chemical_potential;
         // Evaluate the density-induced operator even on the last requested update.
         // This is a Hartree contraction only; it does not perform another GW build.
         evaluate_hartree();
@@ -1492,102 +1248,81 @@ void Task::run()
         // Tracking is cheap and independent of the requested U-output interval.
         // The saved parent belongs to this updated state, also on restart.
         if (extension_) extension_->state_updated(*dataset, iteration);
-        const double maximum_change_ev = max_eigenvalue_change(dataset->mf, previous) * HA2EV;
 
-        int converged_flag = 0;
+        IterationSummary summary;
+        summary.iteration = iteration;
+        summary.maximum_eigenvalue_change_ev = max_eigenvalue_change(dataset->mf, previous) * HA2EV;
+        summary.residual_l2_ha = residual.l2;
+        summary.residual_max_ha = residual.maximum;
+        summary.fermi_energy_ev = occupations.chemical_potential * HA2EV;
+        summary.gap_ev = occupations.gap * HA2EV;
+        summary.electron_count = occupations.electron_count;
+        int converged_flag = qsgw_iteration_converged(iteration, controls_.qsgw_min_iter,
+                                                      summary.maximum_eigenvalue_change_ev,
+                                                      controls_.qsgw_convergence_tolerance_ev);
+        comm.bcast(&converged_flag, 1, 0);
+        converged = summary.converged = converged_flag != 0;
+        summary.beta = mixing_beta;
+        if (controls_.qsgw_checkpoint_file != "none")
+        {
+            const auto checkpoint_file =
+                resolve_input_path(opts.output_dir, controls_.qsgw_checkpoint_file);
+            write_qsgw_checkpoint(checkpoint_file, checkpoint_context, summary, grid.live,
+                                  band ? &band->live : nullptr, grid.hamiltonian,
+                                  band ? band->hamiltonian : no_band_hamiltonian);
+            if (extension_)
+                collective_root_stage(
+                    comm, "QSGW companion checkpoint",
+                    [&] { extension_->write_checkpoint(*dataset, checkpoint_file, iteration); });
+        }
+        std::vector<matrix> band_h0, band_vxc, band_exchange;
+        if (band)
+        {
+            band_h0 = band->layout.real_diagonals(band->reference_hamiltonian, band->n_spins());
+            band_vxc = band->layout.real_diagonals(band->dft_vxc, band->n_spins());
+            band_exchange = band->layout.real_diagonals(band->exchange, band->n_spins());
+        }
+        for (const auto* mesh : meshes)
+        {
+            matrix_trace.matrices(*mesh, iteration, "rotation_u", mesh->rotation);
+            matrix_trace.states(*mesh, iteration, mesh->live);
+        }
         collective_root_stage(
-            dataset->comm_h, "QSGW reporting",
+            comm, "QSGW reporting",
             [&]
             {
-                converged_flag =
-                    qsgw_iteration_converged(iteration, controls_.qsgw_min_iter, maximum_change_ev,
-                                             controls_.qsgw_convergence_tolerance_ev)
-                        ? 1
-                        : 0;
-                IterationSummary summary;
-                summary.iteration = iteration;
-                summary.maximum_eigenvalue_change_ev = maximum_change_ev;
-                summary.residual_l2_ha = residual_l2;
-                summary.residual_max_ha = residual_max;
-                summary.fermi_energy_ev = occupations.chemical_potential * HA2EV;
-                summary.gap_ev = occupations.gap * HA2EV;
-                summary.electron_count = occupations.electron_count;
-                summary.converged = converged_flag != 0;
-                summary.beta = mixing_beta;
-                if (controls_.qsgw_checkpoint_file != "none")
-                {
-                    const auto checkpoint_file =
-                        resolve_input_path(opts.output_dir, controls_.qsgw_checkpoint_file);
-                    write_qsgw_checkpoint(checkpoint_file, checkpoint_context, summary, dataset->mf,
-                                          compute_band ? &dataset->mf_band : nullptr,
-                                          current_hamiltonian, current_band_hamiltonian);
-                    if (extension_)
-                        extension_->write_checkpoint(*dataset, checkpoint_file, iteration);
-                }
                 write_iteration_summary(trace, summary);
-                write_eigenvalue_trace(eigenvalue_trace, iteration, IterationChannel::Grid,
-                                       dataset->mf, dataset->pbc.kfrac_list);
-                if (compute_band)
+                write_eigenvalues(iteration);
+                for (int spin = 0; band && spin < band->n_spins(); ++spin)
                 {
-                    write_eigenvalue_trace(eigenvalue_trace, iteration, IterationChannel::Band,
-                                           dataset->mf_band, dataset->kfrac_band_list);
-                    for (int spin = 0; spin < dataset->mf_band.get_n_spins(); ++spin)
-                    {
-                        std::ostringstream ks_output, exx_output, qsgw_output;
-                        write_qsgw_band_spin_tables(
-                            ks_output, exx_output, qsgw_output, dataset->mf_band, *band_reference,
-                            dataset->kfrac_band_list, band_reference_hamiltonian, dft_vxc_band,
-                            band_exchange_output, spin, occupations.chemical_potential);
-                        output_text(OutputKind::KsBand, ks_output.str(), iteration, spin);
-                        output_text(OutputKind::ExxBand, exx_output.str(), iteration, spin);
-                        output_text(OutputKind::QsgwBand, qsgw_output.str(), iteration, spin);
-                    }
-                }
-                if (controls_.qsgw_write_iteration_matrices)
-                {
-                    matrix_trace << matrix_rows;
-                    write_matrix_component_trace(matrix_trace, iteration, IterationChannel::Grid,
-                                                 "rotation_u", diagonalization.unitary);
-                    write_wavefunction_trace(matrix_trace, iteration, IterationChannel::Grid,
-                                             dataset->mf);
-                    write_occupation_trace(matrix_trace, iteration, IterationChannel::Grid,
-                                           dataset->mf);
-                    if (compute_band)
-                    {
-                        write_matrix_component_trace(matrix_trace, iteration,
-                                                     IterationChannel::Band, "rotation_u",
-                                                     band_diagonalization->unitary);
-                        write_wavefunction_trace(matrix_trace, iteration, IterationChannel::Band,
-                                                 dataset->mf_band);
-                        write_occupation_trace(matrix_trace, iteration, IterationChannel::Band,
-                                               dataset->mf_band);
-                    }
+                    std::ostringstream ks_output, exx_output, qsgw_output;
+                    write_qsgw_band_spin_tables(ks_output, exx_output, qsgw_output, band->live,
+                                                band->reference, band->kpoints, band_h0, band_vxc,
+                                                band_exchange, spin,
+                                                occupations.chemical_potential);
+                    output_text(OutputKind::KsBand, ks_output.str(), iteration, spin);
+                    output_text(OutputKind::ExxBand, exx_output.str(), iteration, spin);
+                    output_text(OutputKind::QsgwBand, qsgw_output.str(), iteration, spin);
                 }
                 flush_traces(true);
                 lib_printf("QSGW iteration %d: max_delta=% .8e eV gap=% .8f eV mixer=%s%s\n",
-                           iteration, maximum_change_ev, occupations.gap * HA2EV,
-                           effective_mixer.c_str(), converged_flag ? ", converged" : "");
+                           iteration, summary.maximum_eigenvalue_change_ev, summary.gap_ev,
+                           effective_mixer.c_str(), converged ? ", converged" : "");
             });
-        dataset->comm_h.bcast(&converged_flag, 1, 0);
-        converged = converged_flag != 0;
         if (converged) break;
     }
 
     if (extension_)
     {
-        prepare_optical_state(completed_iterations + 1, false, false);
+        prepare_optical_state(completed_iterations + 1, true);
         extension_->evaluate_final(*dataset, opts, completed_iterations);
-        collective_root_stage(dataset->comm_h, "QSGW final numerical trace",
-                              [&] { flush_traces(true); });
+        collective_root_stage(comm, "QSGW final numerical trace", [&] { flush_traces(true); });
     }
 
-    if (dataset->comm_h.is_root())
-    {
-        if (!converged)
-            lib_printf(LIBRPA_VERBOSE_WARN, "QSGW reached qsgw_max_iter=%d without convergence\n",
-                       controls_.qsgw_max_iter);
-        lib_printf("QSGW completed iterations: %d\n", completed_iterations);
-    }
+    if (!converged && comm.is_root())
+        lib_printf(LIBRPA_VERBOSE_WARN, "QSGW reached qsgw_max_iter=%d without convergence\n",
+                   controls_.qsgw_max_iter);
+    lib_printf_root("QSGW completed iterations: %d\n", completed_iterations);
     profiler.stop("qsgw");
 }
 }  // namespace librpa_int::qsgw

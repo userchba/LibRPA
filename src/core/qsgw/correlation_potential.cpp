@@ -1,9 +1,12 @@
 #include "correlation_potential.h"
 
 #include <cmath>
+#include <exception>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
+#include "../../mpi/collective_stage.h"
 #include "../analycont.h"
 
 namespace librpa_int
@@ -30,37 +33,31 @@ void validate_parameter_count(const int count,
     }
 }
 
-void validate_contract(
+void validate_settings(
+    const StateLayout& layout,
     const MeanField& meanfield,
     const std::vector<double>& source_frequencies,
-    const std::map<double, Matz>& sigma,
-    const int spin,
-    const int kpoint,
     const CorrelationPotentialSettings& settings)
 {
-    if (!meanfield.initialized() || spin < 0 ||
-        spin >= meanfield.get_n_spins() || kpoint < 0 ||
-        kpoint >= meanfield.get_n_kpoints())
+    if (!meanfield.initialized() ||
+        meanfield.get_n_kpoints() != layout.n_kpoints() ||
+        meanfield.get_n_bands() != layout.n_states())
     {
         throw std::invalid_argument(
-            "QSGW correlation potential received an invalid mean-field index");
+            "QSGW correlation potential mean field differs from its state layout");
     }
     if (!std::isfinite(meanfield.get_efermi()))
     {
         throw std::invalid_argument(
             "QSGW correlation potential Fermi energy is non-finite");
     }
-    for (int band = 0; band < meanfield.get_n_bands(); ++band)
-    {
-        if (!std::isfinite(meanfield.get_eigenvals()[spin](kpoint, band)))
-        {
-            throw std::invalid_argument(
-                "QSGW correlation potential eigenvalue is non-finite");
-        }
-    }
+    for (const auto& eigenvalues : meanfield.get_eigenvals())
+        for (std::size_t i = 0; i < eigenvalues.size; ++i)
+            if (!std::isfinite(eigenvalues.c[i]))
+                throw std::invalid_argument(
+                    "QSGW correlation potential eigenvalue is non-finite");
 
-    if (source_frequencies.size() < 2 ||
-        sigma.size() != source_frequencies.size())
+    if (source_frequencies.size() < 2)
     {
         throw std::invalid_argument(
             "QSGW correlation potential requires matching multi-point frequency data");
@@ -75,30 +72,6 @@ void validate_contract(
                 "QSGW imaginary frequencies must be finite, positive, and strictly increasing");
         }
         previous = frequency;
-        const auto sigma_it = sigma.find(frequency);
-        if (sigma_it == sigma.end())
-        {
-            throw std::invalid_argument(
-                "QSGW self-energy map is missing a requested frequency");
-        }
-        const Matz& matrix = sigma_it->second;
-        if (matrix.nr() != meanfield.get_n_bands() ||
-            matrix.nc() != meanfield.get_n_bands())
-        {
-            throw std::invalid_argument(
-                "QSGW self-energy matrix has an invalid shape");
-        }
-        for (int row = 0; row < matrix.nr(); ++row)
-        {
-            for (int column = 0; column < matrix.nc(); ++column)
-            {
-                if (!finite_complex(matrix(row, column)))
-                {
-                    throw std::invalid_argument(
-                        "QSGW self-energy matrix contains non-finite data");
-                }
-            }
-        }
     }
 
     validate_parameter_count(settings.n_params_anacon,
@@ -130,6 +103,28 @@ void validate_contract(
     {
         throw std::invalid_argument(
             "QSGW correlation potential mode is invalid");
+    }
+}
+
+void validate_sigma(const StateLayout& layout,
+                    const std::vector<double>& source_frequencies,
+                    const std::map<double, Matz>& sigma)
+{
+    if (sigma.size() != source_frequencies.size())
+        throw std::invalid_argument(
+            "QSGW correlation potential requires matching multi-point frequency data");
+    for (const double frequency : source_frequencies)
+    {
+        const auto sigma_it = sigma.find(frequency);
+        if (sigma_it == sigma.end())
+            throw std::invalid_argument(
+                "QSGW self-energy map is missing a requested frequency");
+        const Matz& matrix = sigma_it->second;
+        if (matrix.nr() != layout.states.m_loc() || matrix.nc() != layout.states.n_loc())
+            throw std::invalid_argument("QSGW self-energy matrix has an invalid shape");
+        for (std::size_t i = 0; i < matrix.size(); ++i)
+            if (!finite_complex(matrix.ptr()[i]))
+                throw std::invalid_argument("QSGW self-energy matrix contains non-finite data");
     }
 }
 
@@ -183,21 +178,20 @@ cplxdb evaluate_element(const AnalyCont& pade, const double target_energy)
     return result;
 }
 
-}  // namespace
-
-Matz build_qsgw_correlation_potential(
-    const MeanField& meanfield,
-    const std::vector<double>& source_frequencies,
-    const std::map<double, Matz>& sigma_imaginary_axis,
-    const int spin,
-    const int kpoint,
-    const CorrelationPotentialSettings& settings)
+// Fitted elements F_ij(E) at E = E_i and at E = E_j. Mode B evaluates off-diagonal
+// elements at the Fermi level, so both are equal there and on the diagonal.
+struct FittedElements
 {
-    validate_contract(meanfield, source_frequencies, sigma_imaginary_axis,
-                      spin, kpoint, settings);
-    const int dimension = meanfield.get_n_bands();
-    const double fermi_energy = meanfield.get_efermi();
+    Matz at_row_energy, at_column_energy;
+};
 
+FittedElements fit_local_elements(const StateLayout& layout, const MeanField& meanfield,
+                                  const int spin, const int kpoint,
+                                  const std::vector<double>& source_frequencies,
+                                  const std::map<double, Matz>& sigma,
+                                  const CorrelationPotentialSettings& settings)
+{
+    validate_sigma(layout, source_frequencies, sigma);
     std::vector<cplxdb> source_points;
     std::vector<const Matz*> source_matrices;
     source_points.reserve(source_frequencies.size());
@@ -205,43 +199,89 @@ Matz build_qsgw_correlation_potential(
     for (const double frequency : source_frequencies)
     {
         source_points.emplace_back(0.0, frequency);
-        source_matrices.push_back(&sigma_imaginary_axis.at(frequency));
+        source_matrices.push_back(&sigma.at(frequency));
     }
+    const ArrayDesc& states = layout.states;
+    const auto energy = [&](const int band)
+    { return meanfield.get_eigenvals()[spin](kpoint, band) - meanfield.get_efermi(); };
+    const bool mode_a = settings.mode == CorrelationPotentialMode::ModeA;
+    const int rows = states.m_loc(), columns = states.n_loc();
+    FittedElements result{Matz(rows, columns, MAJOR::COL), {}};
+    result.at_column_energy = mode_a ? Matz(rows, columns, MAJOR::COL) : result.at_row_energy;
 
-    Matz result(dimension, dimension, MAJOR::ROW);
-    for (int row = 0; row < dimension; ++row)
+    std::exception_ptr error;
+#pragma omp parallel for schedule(dynamic)
+    for (int column = 0; column < columns; ++column)
     {
-        const double row_energy = meanfield.get_eigenvals()[spin](kpoint, row) - fermi_energy;
-        const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
-        const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
-        result(row, row) = 0.5 * (diagonal + std::conj(diagonal));
-
-        for (int column = row + 1; column < dimension; ++column)
+        try
         {
-            // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
-            // Reuse each fit only at the energies required by the static potential.
-            const auto forward_pade =
-                fit_element(source_points, source_matrices, row, column, settings);
-            const auto reverse_pade =
-                fit_element(source_points, source_matrices, column, row, settings);
-            if (settings.mode == CorrelationPotentialMode::ModeB)
+            const int j = states.indx_l2g_c(column);
+            for (int row = 0; row < rows; ++row)
             {
-                result(row, column) = 0.5 * (evaluate_element(*forward_pade, 0.0) +
-                                             std::conj(evaluate_element(*reverse_pade, 0.0)));
+                // Sigma(i omega) need not be Hermitian: fit both ordered elements.
+                const int i = states.indx_l2g_r(row);
+                const auto fit = fit_element(source_points, source_matrices, row, column, settings);
+                const bool at_fermi_level = !mode_a && i != j;
+                result.at_row_energy(row, column) =
+                    evaluate_element(*fit, at_fermi_level ? 0.0 : energy(i));
+                if (mode_a)
+                    result.at_column_energy(row, column) = evaluate_element(*fit, energy(j));
             }
-            else
-            {
-                const double column_energy =
-                    meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
-                const cplxdb at_row_energy =
-                    0.5 * (evaluate_element(*forward_pade, row_energy) +
-                           std::conj(evaluate_element(*reverse_pade, row_energy)));
-                const cplxdb at_column_energy =
-                    0.5 * (evaluate_element(*forward_pade, column_energy) +
-                           std::conj(evaluate_element(*reverse_pade, column_energy)));
-                result(row, column) = 0.5 * (at_row_energy + at_column_energy);
-            }
-            result(column, row) = std::conj(result(row, column));
+        }
+        catch (...)
+        {
+#pragma omp critical(librpa_qsgw_correlation_error)
+            if (!error) error = std::current_exception();
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    return result;
+}
+
+}  // namespace
+
+SpinKMatrixMap build_qsgw_correlation_potential(
+    const StateLayout& layout,
+    const MeanField& meanfield,
+    const std::vector<double>& source_frequencies,
+    const SpinKFrequencyMatrixMap& sigma_imaginary_axis,
+    const CorrelationPotentialSettings& settings)
+{
+    validate_settings(layout, meanfield, source_frequencies, settings);
+    std::map<int, std::map<int, FittedElements>> fitted;
+    collective_all_stage(
+        layout.comm(), "QSGW correlation potential",
+        [&]
+        {
+            for (int spin = 0; spin < meanfield.get_n_spins(); ++spin)
+                for (const int kpoint : layout.grid.kpoints_local())
+                {
+                    const auto by_k = sigma_imaginary_axis.find(spin);
+                    if (by_k == sigma_imaginary_axis.end() || by_k->second.count(kpoint) == 0)
+                        throw std::invalid_argument("QSGW self-energy map is incomplete");
+                    fitted[spin][kpoint] =
+                        fit_local_elements(layout, meanfield, spin, kpoint, source_frequencies,
+                                           by_k->second.at(kpoint), settings);
+                }
+        });
+
+    SpinKMatrixMap result;
+    for (int spin = 0; spin < meanfield.get_n_spins(); ++spin)
+    {
+        result[spin];
+        for (const int kpoint : layout.grid.kpoints_local())
+        {
+            // V_ij = [F_ij(E_i) + F_ji(E_i)^* + F_ij(E_j) + F_ji(E_j)^*] / 4.
+            const auto& [row_energy, column_energy] = fitted[spin][kpoint];
+            const Matz row_adjoint = layout.adjoint(row_energy);
+            const bool shared = settings.mode == CorrelationPotentialMode::ModeB;
+            const Matz column_adjoint = shared ? row_adjoint : layout.adjoint(column_energy);
+            Matz potential(row_energy.nr(), row_energy.nc(), MAJOR::COL);
+            for (std::size_t i = 0; i < potential.size(); ++i)
+                potential.ptr()[i] =
+                    0.5 * (0.5 * (row_energy.ptr()[i] + column_adjoint.ptr()[i]) +
+                           0.5 * (column_energy.ptr()[i] + row_adjoint.ptr()[i]));
+            result[spin][kpoint] = std::move(potential);
         }
     }
     return result;

@@ -13,12 +13,12 @@
 
 #include "../core/qsgw/checkpoint.h"
 #include "../core/qsgw/effective_hamiltonian.h"
+#include "distributed_states.h"
 
 using librpa_int::cplxdb;
 using librpa_int::Matz;
-using librpa_int::qsgw::assemble_effective_hamiltonian;
-using librpa_int::qsgw::build_reference_hamiltonian;
-using librpa_int::qsgw::SpinKMatrixMap;
+using librpa_int::SpinKMatrixMap;
+using librpa_test::DistributedStates;
 
 namespace
 {
@@ -54,6 +54,35 @@ SpinKMatrixMap one_block(const Matz& value)
     SpinKMatrixMap result;
     result[0][0] = value.copy();
     return result;
+}
+
+DistributedStates states_of(const SpinKMatrixMap& full)
+{
+    const auto& by_k = full.at(0);
+    const int n = by_k.at(0).nr();
+    return {static_cast<int>(by_k.size()), n, n};
+}
+
+SpinKMatrixMap assemble_effective_hamiltonian(const SpinKMatrixMap& h0, const SpinKMatrixMap& vxc,
+                                              const SpinKMatrixMap& exchange,
+                                              const SpinKMatrixMap& correlation,
+                                              const SpinKMatrixMap* hartree = nullptr)
+{
+    const auto states = states_of(h0);
+    const auto dh = hartree ? states.distribute(*hartree) : SpinKMatrixMap{};
+    return states.collect(librpa_int::qsgw::assemble_effective_hamiltonian(
+        states.layout, states.distribute(h0), states.distribute(vxc), states.distribute(exchange),
+        states.distribute(correlation), hartree ? &dh : nullptr));
+}
+
+SpinKMatrixMap build_qp_static_subtraction(const SpinKMatrixMap& entering, const SpinKMatrixMap& h0,
+                                           const SpinKMatrixMap& vxc, const SpinKMatrixMap& hartree)
+{
+    const auto states = states_of(h0);
+    const auto dh = states.distribute(hartree);
+    return states.collect(librpa_int::qsgw::build_qp_static_subtraction(
+        states.layout, states.distribute(entering), states.distribute(h0), states.distribute(vxc),
+        &dh));
 }
 
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-13)
@@ -114,7 +143,7 @@ void test_nonhermitian_components_use_the_legacy_upper_triangle()
 
 void test_reference_hamiltonian_is_the_initial_eigenvalue_diagonal()
 {
-    librpa_int::MeanField reference(1, 2, 3, 1, 1);
+    librpa_int::MeanField reference(1, 2, 3, 3, 1);
     for (int kpoint = 0; kpoint < 2; ++kpoint)
     {
         for (int band = 0; band < 3; ++band)
@@ -122,7 +151,9 @@ void test_reference_hamiltonian_is_the_initial_eigenvalue_diagonal()
             reference.get_eigenvals()[0](kpoint, band) = 10.0 * kpoint + band + 0.25;
         }
     }
-    const auto result = build_reference_hamiltonian(reference);
+    const DistributedStates states(reference);
+    const auto result = states.collect(
+        librpa_int::qsgw::build_reference_hamiltonian(states.layout, reference));
     for (int kpoint = 0; kpoint < 2; ++kpoint)
     {
         for (int row = 0; row < 3; ++row)
@@ -146,7 +177,7 @@ void test_nonzero_hartree_feedback_and_qp_subtraction()
     const auto dh = one_block(hermitian(0.17, -0.09, {0.07, 0.13}, librpa_int::MAJOR::COL));
     const auto initial_dh = dh.at(0).at(0).copy();
     const auto updated = assemble_effective_hamiltonian(h0, vxc, sx, sc, &dh);
-    const auto subtract = librpa_int::qsgw::build_qp_static_subtraction(updated, h0, vxc, &dh);
+    const auto subtract = build_qp_static_subtraction(updated, h0, vxc, dh);
     for (int i = 0; i != 2; ++i)
         for (int j = 0; j != 2; ++j)
         {
@@ -160,7 +191,7 @@ void test_nonzero_hartree_feedback_and_qp_subtraction()
     // Mixing/cuts can change the entering H independently. Subtract the actual
     // entering static part, rather than reconstructing it from the latest GW build.
     auto entering = one_block(hermitian(-0.51, 0.72, {-0.02, 0.11}));
-    const auto actual = librpa_int::qsgw::build_qp_static_subtraction(entering, h0, vxc, &dh);
+    const auto actual = build_qp_static_subtraction(entering, h0, vxc, dh);
     for (int i = 0; i != 2; ++i)
         for (int j = 0; j != 2; ++j)
             assert_close(actual.at(0).at(0)(i, j),
@@ -204,27 +235,35 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     c(0, 0, 1) = -0.11;
     c(0, 1, 1) = 0.21;
     raw.data_libri[0][{0, {3, 0, 0}}] = c;
-    CheckpointContext context{reference, nullptr, points, no_points, weights, vxc, empty,
-                              0,         2,       0.0,    1.0,       8,       0};
+    const DistributedStates states(reference);
+    const auto& comm = states.layout.comm();
+    const auto local_reference = states.distribute(reference);
+    const auto local_live = states.distribute(live);
+    const auto local_vxc = states.distribute(vxc);
+    CheckpointContext context{
+        states.layout, local_reference, nullptr, nullptr, points, no_points, weights, local_vxc,
+        empty,         0,               2,       0.0,     1.0,    8,         0};
     context.hartree_coulomb_q0 = &metric;
     context.hartree_cs_raw = &raw;
     IterationSummary summary;
     summary.iteration = 2;
     summary.electron_count = 2.0;
-    const auto path =
-        std::filesystem::temp_directory_path() /
-        ("librpa-qsgw-hartree-control-" +
-         std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()) +
-         ".bin");
-    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
-    MeanField restored = reference;
-    SpinKMatrixMap restored_h, unused;
+    long long stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    MPI_Bcast(&stamp, 1, MPI_LONG_LONG, 0, comm.comm);
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("librpa-qsgw-hartree-control-" + std::to_string(stamp) + ".bin");
+    write_qsgw_checkpoint(path.string(), context, summary, local_live, nullptr,
+                          states.distribute(entering), empty);
+    MeanField local_restored = local_reference;
+    SpinKMatrixMap local_h, unused;
     const auto restored_summary =
-        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
-    std::filesystem::remove(path);
+        read_qsgw_checkpoint(path.string(), context, local_restored, nullptr, local_h, unused);
+    if (comm.is_root()) std::filesystem::remove(path);
+    const auto restored = states.collect(local_restored);
+    const auto restored_h = states.collect(local_h);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);
-    assert_close(reference.get_eigenvectors().at(0).at(0).at(0)(0, 1), 0.0);
+    assert_close(states.collect(local_reference).get_eigenvectors().at(0).at(0).at(0)(0, 1), 0.0);
     for (int i = 0; i != 2; ++i)
     {
         assert_close(restored.get_weight()[0](0, i), live.get_weight()[0](0, i));
@@ -240,13 +279,16 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    test_qsgw_formula();
-    test_nonhermitian_components_use_the_legacy_upper_triangle();
-    test_reference_hamiltonian_is_the_initial_eigenvalue_diagonal();
-    test_nonzero_hartree_feedback_and_qp_subtraction();
-    test_hartree_restart_preserves_dft_reference_and_live_operator();
-    std::cout << "test_qsgw_effective_hamiltonian: all tests passed\n";
-    return 0;
+    return librpa_test::run_mpi_test(
+        argc, argv,
+        []
+        {
+            test_qsgw_formula();
+            test_nonhermitian_components_use_the_legacy_upper_triangle();
+            test_reference_hamiltonian_is_the_initial_eigenvalue_diagonal();
+            test_nonzero_hartree_feedback_and_qp_subtraction();
+            test_hartree_restart_preserves_dft_reference_and_live_operator();
+        });
 }

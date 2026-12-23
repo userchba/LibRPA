@@ -35,5 +35,10 @@ struct CrpaTaskContext
     std::function<std::unique_ptr<diele_func>(const LibrpaOptions&, bool,
                                               const HeadwingBandSelection*)>
         make_headwing;
+    //! Run a task with the complete eigenvectors on every rank and restore the
+    //! k-BLACS blocks afterwards. The task receives options for complete states.
+    //! Collective.
+    std::function<void(const LibrpaOptions&, const std::function<void(const LibrpaOptions&)>&)>
+        with_complete_states;
 };
 }  // namespace librpa_int

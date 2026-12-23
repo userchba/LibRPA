@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check k-parallel QSGW against replicated GW builds and across MPI restarts."""
+"""Compare QSGW on one rank with QSGW on k-point process groups, and across MPI restarts."""
 import argparse
 import json
 from pathlib import Path
@@ -29,12 +29,11 @@ def main():
         with tarfile.open(cases / case / "dataset.tar.gz") as archive:
             archive.extractall(home, filter="data")
 
-        def execute(name, kpara, ranks, end=2, restart="none"):
+        def execute(name, ranks, end=2, restart="none"):
             directory = home / name
             controls = dict(output_dir="librpa.d", parallel_routing="libri",
                             libri_option=args.backend, use_gpu="false",
                             use_symmetry="false" if "band_" in case else "true",
-                            use_kpara_scf_eigvec="true" if kpara else "false",
                             qsgw_output_qp="true", qsgw_write_iteration_matrices="true",
                             qsgw_min_iter=end, qsgw_max_iter=end,
                             qsgw_checkpoint_file="qsgw_checkpoint.bin",
@@ -44,23 +43,19 @@ def main():
             run(args.binary.resolve(), args.mpiexec, ranks, directory)
             log = (directory / "run.log").read_text()
             assert "libRPA finished successfully" in log
+            assert "g0w0_build_gf_libri_kblacs_para" in log
             # Fewer k points than ranks may form a single BLACS group.
-            if "Si_k333" in case:
-                assert ("W q parallelism:" in log) == kpara
-            if kpara:
-                assert "g0w0_build_gf_libri_kblacs_para" in log
-                for rank in range(ranks):
-                    trace = directory / f"librpa_para_nprocs_{ranks}_myid_{rank}.out"
-                    assert "QSGW k-BLACS GW build" in trace.read_text()
+            if "Si_k333" in case and ranks > 1:
+                assert "W q parallelism:" in log
             return directory
 
-        reference = execute("replicated", False, args.ranks)
-        parallel = execute("parallel", True, args.ranks)
+        reference = execute("serial", 1)
+        parallel = execute("parallel", args.ranks)
         report[case] = {"trajectory": compare(reference, parallel, 1, 2)}
         if "Si_k333" in case:
-            initial = execute("initial", True, args.ranks, end=1)
+            initial = execute("initial", args.ranks, end=1)
             checkpoint = initial / "librpa.d/qsgw_checkpoint.bin"
-            resumed = execute("resumed", True, args.ranks - 1, restart=checkpoint)
+            resumed = execute("resumed", args.ranks - 1, restart=checkpoint)
             report[case]["boundary"] = compare(initial, resumed, 1, 1, exact_boundary=True)
             report[case]["continued"] = compare(reference, resumed, 2, 2)
         print(json.dumps(report[case]), flush=True)

@@ -155,10 +155,10 @@ list(APPEND lib_sources
         api/hartree_input.cpp
         core/geometry.cpp
         core/gw.cpp
-        core/headwing_velocity.cpp
         core/meanfield.cpp
         core/meanfield_mpi.cpp
         core/minimax_gx.cpp
+        core/bloch_operator.cpp
         core/native_velocity.cpp
         core/pbc.cpp
         core/pair_density_vertex.cpp
@@ -166,7 +166,6 @@ list(APPEND lib_sources
         core/qpe_solver.cpp
         core/qsgw/convergence.cpp
         core/qsgw/correlation_potential.cpp
-        core/qsgw/distributed_matrix.cpp
         core/qsgw/effective_hamiltonian.cpp
         core/qsgw/fixed_basis.cpp
         core/qsgw/headwing_velocity.cpp
@@ -176,6 +175,7 @@ list(APPEND lib_sources
         core/qsgw/projection_target.cpp
         core/qsgw/vxc_projection.cpp
         core/ri.cpp
+  core/state_layout.cpp
   core/sternheimer_rpa.cpp
   core/sternheimer_symmetry.cpp
         core/timefreq.cpp
@@ -196,7 +196,6 @@ list(APPEND lib_sources
         math/fitting.cpp
         math/interpolate.cpp
         math/lebedev_laikov.cpp
-        math/localized_operator.cpp
         math/mathtools.cpp
         math/matrix.cpp
         math/matrix3.cpp

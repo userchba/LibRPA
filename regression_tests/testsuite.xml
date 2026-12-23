@@ -853,6 +853,30 @@
       />
     </testcase>
 
+    <testcase name="Four-state SOC model (SciPy), two QSGW updates with current H(R) velocity" directory="qsgw_scipy_fourstate_soc_current_hr">
+      <build require_libri="true"/>
+      <validate name="QSGW energies (eV), residuals (Ha) and electron count"
+                file="librpa/librpa.d/qsgw_iterations.dat"
+                regex="^(\d+(?:\s+\S+){6})\s"
+                comparison="cmp_table.abs_diff(1e-9)"/>
+      <validate name="QSGW eigenvalue trajectory (eV)"
+                file="librpa/librpa.d/qsgw_eigenvalues.dat"
+                regex="^(\d+\s+.*)$"
+                comparison="cmp_table.abs_diff(1e-9)"/>
+      <validate name="Complete complex head of both updates"
+                file="librpa/librpa.d/qsgw_matrices.dat"
+                regex="^(\d+) \d+ head_tensor (.*)$"
+                comparison="cmp_table.abs_diff(1e-10)"/>
+      <validate name="Complete complex auxiliary wing of both updates"
+                file="librpa/librpa.d/qsgw_matrices.dat"
+                regex="^(\d+) \d+ wing_auxiliary (.*)$"
+                comparison="cmp_table.abs_diff(1e-10)"/>
+      <validate name="Complete complex spinor H(R) after the second update (Ry)"
+                file="librpa/librpa.d/hrs1_nao_qsgw_iter_0002.csr"
+                regex="^\(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\) \(([^,()]+),([^,()]+)\)"
+                comparison="cmp_table.abs_diff(1e-10)"/>
+    </testcase>
+
     <testcase name="Bulk silicon k333, two QSGW iterations, head-only (aims input)" directory="qsgw_aims_Si_k333_headonly_libri">
       <build require_libri="true"
       />

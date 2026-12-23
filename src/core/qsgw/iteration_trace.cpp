@@ -253,48 +253,5 @@ void write_occupation_trace(std::ostream& output, const int iteration,
     write_matrix_component_trace(output, iteration, channel, "occupation", matrices);
 }
 
-void write_wavefunction_trace(std::ostream& output, const int iteration,
-                              const IterationChannel channel, const MeanField& meanfield,
-                              const std::string& component_prefix)
-{
-    if (component_prefix.empty())
-    {
-        throw std::invalid_argument("QSGW wavefunction trace component prefix is empty");
-    }
-    if (!meanfield.initialized())
-    {
-        throw std::invalid_argument("QSGW wavefunction trace mean field is not initialized");
-    }
-    for (int spinor = 0; spinor < meanfield.get_n_spinor(); ++spinor)
-    {
-        SpinKMatrixMap matrices;
-        for (int spin = 0; spin < meanfield.get_n_spins(); ++spin)
-        {
-            for (int kpoint = 0; kpoint < meanfield.get_n_kpoints(); ++kpoint)
-            {
-                const ComplexMatrix* block = meanfield.find_wfc(spin, spinor, kpoint);
-                if (block == nullptr || block->nr != meanfield.get_n_bands() ||
-                    block->nc != meanfield.get_n_aos())
-                {
-                    throw std::invalid_argument(
-                        "QSGW wavefunction trace map is incomplete or has an invalid shape");
-                }
-                Matz matrix(block->nr, block->nc, MAJOR::ROW);
-                for (int row = 0; row < block->nr; ++row)
-                {
-                    for (int column = 0; column < block->nc; ++column)
-                    {
-                        matrix(row, column) = (*block)(row, column);
-                    }
-                }
-                matrices[spin][kpoint] = std::move(matrix);
-            }
-        }
-        write_matrix_component_trace(output, iteration, channel,
-                                     component_prefix + "_spinor" + std::to_string(spinor),
-                                     matrices);
-    }
-}
-
 }  // namespace qsgw
 }  // namespace librpa_int

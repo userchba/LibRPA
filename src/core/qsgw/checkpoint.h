@@ -1,15 +1,20 @@
 #pragma once
 #include <string>
 
+#include "../bloch_operator.h"
+#include "../dielecmodel.h"
 #include "../ri.h"
-#include "distributed_matrix.h"
-#include "headwing_velocity.h"
+#include "../state_layout.h"
 #include "iteration_trace.h"
 namespace librpa_int::qsgw
 {
+//! The immutable input of a run. States, matrices, operators and velocity are distributed.
 struct CheckpointContext
 {
+    const StateLayout& layout;
     const MeanField& reference;
+    // Null together without a band path.
+    const StateLayout* band_layout;
     const MeanField* band_reference;
     const std::vector<Vector3_Order<double>>& kpoints;
     const std::vector<Vector3_Order<double>>& band_kpoints;
@@ -23,8 +28,8 @@ struct CheckpointContext
     int nfreq;
     int head_mode;
     std::string velocity_mode = "reference";
-    const HeadwingAoOperators* ao_operators = nullptr;
-    const VelocityMatrix* reference_velocity = nullptr;
+    const NativeOperators* native_operators = nullptr;
+    const DistributedVelocity* reference_velocity = nullptr;
     const Vector3_Order<int>* velocity_period = nullptr;
     const Matrix3* velocity_lattice = nullptr;
     // Non-null together enables fixed-DFT-density Hartree feedback. Bind the
@@ -35,10 +40,11 @@ struct CheckpointContext
     const AtomPairBvKRemap<atom_t>* hartree_remap = nullptr;
 };
 
+// Collective in the world grid of the layout. Rank 0 does all file access and
+// holds one complete matrix at a time. The live mean fields keep their layout.
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,
                                       MeanField*, SpinKMatrixMap&, SpinKMatrixMap&);
 void write_qsgw_checkpoint(const std::string&, const CheckpointContext&, const IterationSummary&,
                            const MeanField&, const MeanField*, const SpinKMatrixMap&,
                            const SpinKMatrixMap&);
-void broadcast_checkpoint_meanfield(MeanField&, const MpiCommHandler&);
 }  // namespace librpa_int::qsgw

@@ -348,8 +348,11 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
                     auto &block = replicated.get_eigenvectors()[ispin][ispinor][ik];
                     broadcast_ComplexMatrix(block, owner, comm.comm);
                 }
-        const auto expanded =
-            expand_symmetry_meanfield(replicated, ds->basis_wfc, ds->pbc, *symmetry);
+        const int n_aos = replicated.get_n_aos(), n_states = replicated.get_n_states();
+        const StateGrids ibz(MPI_COMM_SELF, replicated.get_n_kpoints(), n_aos, n_states);
+        const StateGrids full(MPI_COMM_SELF, ds->pbc.get_n_cells_bvk(), n_aos, n_states);
+        const auto expanded = expand_symmetry_meanfield(
+            ibz.layout(), replicated, full.layout(), ds->basis_wfc, ds->pbc, *symmetry);
         headwing_meanfield = expanded.meanfield;
         headwing_pbc = ds->pbc;
         headwing_pbc.klist = headwing_pbc.klist_full;

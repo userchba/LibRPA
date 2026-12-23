@@ -26,6 +26,12 @@
 - Changed the real-space EXX and Sigma_c output to one indexed binary layout. EXX writes one `ExxR_ispin_SS_s_BK_myid_NNNNN.bin` file per MPI rank and spin/spinor channel instead of one file per (I,J,R) block, and keeps its real or complex storage. Sigma_c changes its extension from `.dat` to `.bin` and stores its frequency in the header. Every file starts with a header that holds a magic string, a byte-order marker, the layout version, the kind, the number of ranks, the rank, the scalar type, the block count, and a run identifier shared by all files of one output. A reader takes the file set from the file of rank 0 (its rank count and run identifier), uses ranks `0..nprocs-1` of that run, and ignores files of higher ranks, which an earlier run with more ranks leaves in the directory. The Sigma_c restart does this and stops on a missing file or a file of another run. External readers and filename patterns must be updated ([#65](https://github.com/AESM-Group/LibRPA/pull/65)).
 - Removed automatic loading of `cmake.inc` and the `LIBRPA_USE_CMAKE_INC` build option. Use CMake `-C` initial cache files or `-D` arguments instead ([#85](https://github.com/AESM-Group/LibRPA/issues/85)).
 
+- QSGW distributes its wavefunctions and matrices over the k-point process groups in
+  every run, and requires `parallel_routing = libri`. `librpa_set_qsgw_input` now
+  reads Vxc and `native_operators` from every rank instead of rank zero, with
+  `native_operators` as `LibrpaDistributedVelocityInput`. `LibrpaQsgwOutput` gives a
+  Hamiltonian one R block for each callback. Recompile library clients.
+
 ### Added
 
 - Distributed the native G0W0/cRPA velocity (`option_velocity = native`): every rank

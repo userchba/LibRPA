@@ -2,10 +2,10 @@
 #include <cmath>
 #include <memory>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "../core/meanfield_mpi.h"
 #include "../mpi/collective_stage.h"
 #include "instance_manager.h"
 #include "dataset_helper.h"
@@ -26,65 +26,21 @@ namespace
 using namespace librpa_int;
 using namespace librpa_int::qsgw;
 
-// QSGW keeps complete, mutable eigenvectors for the iteration. The GW kernels
-// share the same MeanField by reference, but expect only their local blocks.
-// Extract those blocks directly from each replica, with no all-to-all transfer.
-class ScopedQsgwKBlocks
+//! The API accepts complete eigenvectors on several ranks. Keep those of the lowest rank.
+void drop_duplicate_eigenvectors(MeanField& mf, const MpiCommHandler& comm)
 {
-    Dataset& ds;
-    std::decay_t<decltype(ds.mf.get_eigenvectors())> saved;
-
-public:
-    explicit ScopedQsgwKBlocks(Dataset& dataset) : ds(dataset)
-    {
-        const auto& mf = ds.mf;
-        const auto& grid = ds.scfk_blacs_ctxt;
-        const auto& desc = ds.desc_wfc_kb;
-        collective_all_stage(ds.comm_h, "QSGW local wavefunction blocks", [&]
+    for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+        for (int component = 0; component < mf.get_n_spinor(); ++component)
         {
-            if (ds.eigvecs_kpara_ready() || !grid.is_initialized() || !desc.is_initialized() ||
-                grid.n_kpoints() != mf.get_n_kpoints() || desc.ictxt() != grid.blacs_h.ictxt ||
-                desc.m() != mf.get_n_aos() || desc.n() != mf.get_n_states())
-                throw LIBRPA_RUNTIME_ERROR("QSGW has an inconsistent SCF k-BLACS layout");
-            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-                for (int component = 0; component < mf.get_n_spinor(); ++component)
-                    for (int k : grid.kpoints_local())
-                    {
-                        const auto* src = mf.find_wfc(spin, component, k);
-                        if (!src || !src->c || src->nr != desc.n() || src->nc != desc.m())
-                            throw LIBRPA_RUNTIME_ERROR("QSGW requires complete live eigenvectors");
-                        auto& block = saved[spin][component][k];
-                        if (grid.comm_blacs_h.nprocs == 1)
-                        {
-                            block = *src;
-                            continue;
-                        }
-                        // Row-major [state, AO] is column-major [AO, state] for BLACS.
-                        block.create(desc.n_loc(), desc.m_loc(), false);
-                        for (int i = 0; i < desc.n_loc(); ++i)
-                            for (int j = 0; j < desc.m_loc(); ++j)
-                                block(i, j) = (*src)(desc.indx_l2g_c(i), desc.indx_l2g_r(j));
-                    }
-            global::ofs_myid << "QSGW k-BLACS GW build: " << grid.kpoints_local().size()
-                              << "/" << mf.get_n_kpoints() << " local k points, group size "
-                              << grid.comm_blacs_h.nprocs << std::endl;
-        });
-        ds.mf.get_eigenvectors().swap(saved);
-        ds.mark_eigvecs_kpara_2d_ready();
-    }
-
-    ScopedQsgwKBlocks(const ScopedQsgwKBlocks&) = delete;
-    ScopedQsgwKBlocks& operator=(const ScopedQsgwKBlocks&) = delete;
-    ~ScopedQsgwKBlocks()
-    {
-        ds.mf.get_eigenvectors().swap(saved);
-        ds.reset_scf_eigvecs_kpara_state();
-        ds.p_chi0.reset();
-        // Fixed-reference projection and collection use the world BLACS grid.
-        if (ds.p_exx) ds.p_exx->use_replicated_eigenvectors();
-        if (ds.p_g0w0) ds.p_g0w0->use_replicated_eigenvectors();
-    }
-};
+            std::vector<int> owner(mf.get_n_kpoints(), comm.nprocs);
+            for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                if (mf.find_wfc(spin, component, k)) owner[k] = comm.myid;
+            comm.allreduce(MPI_IN_PLACE, owner.data(), mf.get_n_kpoints(), MPI_MIN);
+            for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                if (owner[k] != comm.myid && mf.find_wfc(spin, component, k))
+                    mf.get_eigenvectors()[spin][component].erase(k);
+        }
+}
 
 std::string copied(const char* text, const char* fallback) { return text ? text : fallback; }
 Matz decode_matrix(const LibrpaQsgwMatrix& source)
@@ -108,22 +64,6 @@ SpinKMatrixMap decode_matrices(int count, const LibrpaQsgwMatrix* source)
         if (block.spin < 0 || block.kpoint < 0 ||
             !result[block.spin].emplace(block.kpoint, decode_matrix(block)).second)
             throw LIBRPA_INVALID_ARGUMENT("QSGW matrix repeats or has an invalid state index");
-    }
-    return result;
-}
-LocalizedMatrix decode_localized(const LibrpaLocalizedOperator& source, int dimension)
-{
-    if (source.dimension != dimension || source.n_blocks <= 0 || !source.blocks)
-        throw LIBRPA_INVALID_ARGUMENT("QSGW native operator dimensions/blocks are incomplete");
-    LocalizedMatrix result;
-    for (int i = 0; i < source.n_blocks; ++i)
-    {
-        const auto& block = source.blocks[i];
-        const LibrpaQsgwMatrix view{0, 0, dimension, block.row_major, block.values_ri};
-        const Vector3_Order<int> r{block.translation[0], block.translation[1],
-                                   block.translation[2]};
-        if (!result.emplace(r, decode_matrix(view)).second)
-            throw LIBRPA_INVALID_ARGUMENT("QSGW native operator repeats a lattice translation");
     }
     return result;
 }
@@ -231,8 +171,6 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         {
             if (!options || !controls)
                 throw LIBRPA_INVALID_ARGUMENT("Missing QSGW options/controls");
-            if (ds->eigvecs_kpara_ready() || ds->band_eigvecs_kpara_2d_ready())
-                throw LIBRPA_INVALID_ARGUMENT("QSGW requires replicated input eigenvectors");
             input.qsgw_min_iter = controls->min_iterations;
             input.qsgw_max_iter = controls->max_iterations;
             input.qsgw_unoccupied_keep = controls->unoccupied_keep;
@@ -272,18 +210,31 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                     "Invalid QSGW iteration, mixing or velocity controls");
         });
     auto normalized = resolve_linear_algebra_options(*options);
-    if (normalized.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON &&
-        normalized.parallel_routing == LIBRPA_ROUTING_AUTO)
+    // The states and the Hamiltonian have k-BLACS blocks, which need this routing.
+    normalized.use_kpara_scf_eigvec = LIBRPA_SWITCH_ON;
+    if (normalized.parallel_routing == LIBRPA_ROUTING_AUTO)
         normalized.parallel_routing = LIBRPA_ROUTING_LIBRI;
     auto result = std::make_unique<LibrpaQsgwTask>();
     result->dataset = ds;
     auto context = std::make_shared<TaskContext>(TaskContext{
         ds->atoms, ds->basis_wfc, ds->blacs_h, ds->comm_h, ds->is_band_calc_done, ds->kfrac_band_list,
         ds->mf, ds->mf_band, ds->p_exx, ds->p_g0w0, ds->p_headwing, ds->pbc,
-        ds->symmetry_context, ds->tfg, ds->velocity_matrix,
+        ds->symmetry_context, ds->tfg, ds->scfk_blacs_ctxt, ds->desc_wfc_kb,
+        ds->bandk_blacs_ctxt, ds->desc_band_wfc_kb, ds->native_velocity,
         ds->basis_aux, ds->basis_aux_shrink, ds->basis_convention,
         [ds] { return build_hartree_density_k(*ds); },
         [ds] { ds->invalidate_compute_objects(); },
+        [ds]
+        {
+            if (!ds->eigvecs_kpara_ready()) drop_duplicate_eigenvectors(ds->mf, ds->comm_h);
+            ds->redistribute_eigvecs_kpara_2d();
+        },
+        [ds]
+        {
+            if (!ds->band_eigvecs_kpara_2d_ready())
+                drop_duplicate_eigenvectors(ds->mf_band, ds->comm_h);
+            ds->redistribute_band_eigvecs_kpara_2d();
+        },
         [ds](int spins, int kpoints, int bands, int aos, int spinor)
         {
             ds->mf.set(spins, kpoints, bands, aos, spinor, 0, bands, 0, aos);
@@ -299,23 +250,20 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                                                                context.blacs_h);
             ds->desc_wfc_kb = context.create_array_desc(aos, bands, ao_block, band_block);
             ds->desc_wfc_kb_full = context.create_array_desc(aos, bands, aos, bands);
+            ds->mark_eigvecs_kpara_2d_ready();
         },
         [ds](const LibrpaOptions& opts) { initialize_ds_tfgrids(*ds, opts); },
-        [ds](const LibrpaOptions& opts, bool wing) { initialize_ds_headwing(*ds, opts, wing); },
+        [ds](const LibrpaOptions& opts, bool wing)
+        {
+            initialize_ds_headwing(*ds, opts, wing);
+        },
         [ds](bool rotations)
         {
             reject_spinor_symmetry_speedup(*ds, "QSGW state");
             initialize_symmetry_context(*ds, rotations);
         },
         [ds](const LibrpaOptions& opts, const ResponseObserver& response)
-        {
-            if (opts.use_kpara_scf_eigvec != LIBRPA_SWITCH_ON)
-                return api::build_gw_sigma_for_task(*ds, opts, response);
-            if (response)
-                throw LIBRPA_INVALID_ARGUMENT("QSGW/cRPA requires replicated KS states");
-            ScopedQsgwKBlocks local(*ds);
-            api::build_gw_sigma_for_task(*ds, opts, response);
-        }});
+        { api::build_gw_sigma_for_task(*ds, opts, response); }});
     result->task = std::make_unique<Task>(std::move(context), normalized, std::move(input));
     return result.release();
 }
@@ -323,48 +271,68 @@ void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {
     librpa_int::api::qsgw_task_instance(task).prepare();
 }
-void librpa_set_qsgw_input(LibrpaQsgwTask* task, const LibrpaQsgwInput* root_input)
+void librpa_set_qsgw_input(LibrpaQsgwTask* task, const LibrpaQsgwInput* local_input)
 {
     using namespace librpa_int;
     using namespace librpa_int::qsgw;
     auto& engine = api::qsgw_task_instance(task);
+    const auto& comm = task->dataset->comm_h;
     TaskInput input;
+    // Vxc basis, then presence, dimension and spin count of the native operators.
+    std::array<int, 4> shape{};
     collective_all_stage(
-        task->dataset->comm_h, "QSGW numeric input",
+        comm, "QSGW numeric input",
         [&]
         {
-            if (!task->dataset->comm_h.is_root()) return;
-            if (!root_input) throw LIBRPA_INVALID_ARGUMENT("Missing QSGW numeric input on root");
-            input.vxc = decode_matrices(root_input->n_vxc, root_input->vxc);
-            input.vxc_band = decode_matrices(root_input->n_vxc_band, root_input->vxc_band);
-            input.vxc_basis = root_input->vxc_in_ao_basis ? VxcBasis::Nao : VxcBasis::State;
-            input.inplane_area_bohr2 = root_input->inplane_area_bohr2;
-            input.auxiliary_monopole_norm_squared = root_input->auxiliary_monopole_norm_squared;
-            if (root_input->hartree_n_aux < 0 ||
-                (root_input->hartree_n_aux > 0 && !root_input->hartree_coulomb_q0_ri) ||
-                (root_input->hartree_n_aux == 0 && root_input->hartree_coulomb_q0_ri))
-                throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree auxiliary metric is incomplete");
-            if (root_input->hartree_n_aux > 0)
-                input.hartree_coulomb_q0 = decode_matrix(
-                    {0, 0, root_input->hartree_n_aux, 1, root_input->hartree_coulomb_q0_ri});
-            if (root_input->n_hartree_lri_blocks != 0 || root_input->hartree_lri_blocks)
-                input.hartree_cs_raw = decode_hartree_lri(*root_input, task->dataset->basis_wfc);
-            if (const auto* source = root_input->native_operators)
+            if (!local_input) throw LIBRPA_INVALID_ARGUMENT("Missing QSGW numeric input");
+            input.vxc = decode_matrices(local_input->n_vxc, local_input->vxc);
+            input.vxc_band = decode_matrices(local_input->n_vxc_band, local_input->vxc_band);
+            input.vxc_basis = local_input->vxc_in_ao_basis ? VxcBasis::Nao : VxcBasis::State;
+            shape[0] = local_input->vxc_in_ao_basis != 0;
+            if (const auto* source = local_input->native_operators)
             {
-                auto& operators = input.ao_operators.emplace();
-                operators.dimension = source->overlap.dimension;
-                operators.overlap = decode_localized(source->overlap, operators.dimension);
-                for (int axis = 0; axis < 3; ++axis)
-                    operators.position[axis] =
-                        decode_localized(source->position[axis], operators.dimension);
+                shape = {shape[0], 1, source->dimension, source->n_spins};
                 if (source->n_spins <= 0 || !source->hamiltonian)
                     throw LIBRPA_INVALID_ARGUMENT("QSGW native Hamiltonians are incomplete");
                 for (int spin = 0; spin < source->n_spins; ++spin)
-                    operators.native_dft_hamiltonian.push_back(decode_localized(
-                        source->hamiltonian[spin],
-                        task->dataset->mf.get_n_aos() * task->dataset->mf.get_n_spinor()));
+                    check_entries(source->hamiltonian[spin], source->dimension);
+                check_entries(source->overlap, source->dimension);
+                for (const auto& position : source->position)
+                    check_entries(position, source->dimension);
             }
+            if (!comm.is_root()) return;
+            input.inplane_area_bohr2 = local_input->inplane_area_bohr2;
+            input.auxiliary_monopole_norm_squared = local_input->auxiliary_monopole_norm_squared;
+            if (local_input->hartree_n_aux < 0 ||
+                (local_input->hartree_n_aux > 0 && !local_input->hartree_coulomb_q0_ri) ||
+                (local_input->hartree_n_aux == 0 && local_input->hartree_coulomb_q0_ri))
+                throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree auxiliary metric is incomplete");
+            if (local_input->hartree_n_aux > 0)
+                input.hartree_coulomb_q0 = decode_matrix(
+                    {0, 0, local_input->hartree_n_aux, 1, local_input->hartree_coulomb_q0_ri});
+            if (local_input->n_hartree_lri_blocks != 0 || local_input->hartree_lri_blocks)
+                input.hartree_cs_raw = decode_hartree_lri(*local_input, task->dataset->basis_wfc);
         });
+    auto root_shape = shape;
+    comm.bcast(root_shape.data(), 4, 0);
+    collective_all_stage(comm, "QSGW input shape",
+                         [&]
+                         {
+                             if (shape != root_shape)
+                                 throw LIBRPA_INVALID_ARGUMENT(
+                                     "QSGW Vxc basis or native operators differ between the ranks");
+                         });
+    if (shape[1])
+    {
+        const auto& source = *local_input->native_operators;
+        auto& operators = input.native_operators.emplace();
+        operators.dimension = source.dimension;
+        operators.overlap = SparseOperator(source.overlap, comm);
+        for (int axis = 0; axis < 3; ++axis)
+            operators.position[axis] = SparseOperator(source.position[axis], comm);
+        for (int spin = 0; spin < source.n_spins; ++spin)
+            operators.hamiltonian.emplace_back(source.hamiltonian[spin], comm);
+    }
     engine.set_input(std::move(input));
 }
 void librpa_set_qsgw_output_sink(LibrpaQsgwTask* task, LibrpaQsgwOutputSink sink, void* user_data)
@@ -374,18 +342,13 @@ void librpa_set_qsgw_output_sink(LibrpaQsgwTask* task, LibrpaQsgwOutputSink sink
         [sink, user_data](const qsgw::TaskOutput& event)
         {
             if (!sink) return;
-            std::vector<LibrpaLocalizedBlock> blocks;
-            LibrpaLocalizedOperator op{};
-            if (event.hamiltonian)
+            LibrpaLocalizedBlock block{};
+            if (event.block)
             {
-                for (const auto& [r, matrix] : *event.hamiltonian)
-                    blocks.push_back({{r.x, r.y, r.z},
-                                      reinterpret_cast<const double*>(matrix.ptr()),
-                                      matrix.major() == MAJOR::ROW});
-                op.dimension =
-                    event.hamiltonian->empty() ? 0 : event.hamiltonian->begin()->second.nr();
-                op.n_blocks = blocks.size();
-                op.blocks = blocks.data();
+                const auto& r = event.translation;
+                block = {{r.x, r.y, r.z},
+                         reinterpret_cast<const double*>(event.block->ptr()),
+                         event.block->major() == MAJOR::ROW};
             }
             const LibrpaQsgwOutput output{static_cast<LibrpaQsgwOutputKind>(event.kind),
                                           event.iteration,
@@ -393,7 +356,10 @@ void librpa_set_qsgw_output_sink(LibrpaQsgwTask* task, LibrpaQsgwOutputSink sink
                                           event.append,
                                           event.text.c_str(),
                                           event.text.size(),
-                                          event.hamiltonian ? &op : nullptr};
+                                          event.block ? &block : nullptr,
+                                          event.block ? event.block->nr() : 0,
+                                          event.block_index,
+                                          event.n_blocks};
             if (sink(&output, user_data) != 0)
                 throw LIBRPA_RUNTIME_ERROR("QSGW output sink failed");
         });

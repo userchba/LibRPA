@@ -322,13 +322,13 @@ void csr_marker(TextCursor& input, const std::string& expected)
     throw std::runtime_error("Missing " + expected + " in QSGW AO CSR input");
 }
 
-Matz matrix(TextCursor& input, const int n, const int nnz, const bool empty_has_pointers,
-            const bool upper_only, const CsrFormat format, const double scale)
+Matz matrix(TextCursor& input, const int n, const int nnz, const CsrFormat format,
+            const double scale)
 {
     if (nnz < 0 || static_cast<long long>(nnz) > static_cast<long long>(n) * n)
         throw std::runtime_error("Invalid QSGW AO CSR nonzero count");
     Matz result(n, n, MAJOR::ROW);  // zero-filled
-    if (nnz == 0 && !empty_has_pointers && format != CsrFormat::Modern) return result;
+    if (nnz == 0 && format != CsrFormat::Modern) return result;
     std::vector<cplxdb> values(nnz);
     std::vector<int> columns(nnz), pointers(n + 1);
     if (format == CsrFormat::Modern) csr_marker(input, "# CSR values");
@@ -357,7 +357,7 @@ Matz matrix(TextCursor& input, const int n, const int nnz, const bool empty_has_
             if (columns[j] <= previous)
                 throw std::runtime_error("QSGW AO CSR columns are not unique and ordered");
             previous = columns[j];
-            if (!upper_only || columns[j] >= row) result(row, columns[j]) = values[j];
+            result(row, columns[j]) = values[j];
         }
     }
     return result;
@@ -369,7 +369,6 @@ struct CsrBlock
     TextCursor start;
     std::size_t end;
     int n, nnz;
-    bool empty_has_pointers, upper_only;
     CsrFormat format;
     double scale;
     bool parsed = false;
@@ -385,9 +384,8 @@ bool skip_body(TextCursor& input, const CsrBlock& block)
         if (block.nnz < 0 ||
             static_cast<long long>(block.nnz) > static_cast<long long>(block.n) * block.n)
             return false;
-        if (block.nnz == 0 && !block.empty_has_pointers && block.format != CsrFormat::Modern)
-            return true;
         const bool modern = block.format == CsrFormat::Modern;
+        if (block.nnz == 0 && !modern) return true;
         if (modern) csr_marker(input, "# CSR values");
         for (int j = 0; j < block.nnz; ++j)
             if (!input.skip_value()) return false;
@@ -417,8 +415,7 @@ void parse_blocks(std::vector<CsrBlock>& blocks)
         try
         {
             TextCursor input = block.start;
-            block.value = matrix(input, block.n, block.nnz, block.empty_has_pointers,
-                                 block.upper_only, block.format, block.scale);
+            block.value = matrix(input, block.n, block.nnz, block.format, block.scale);
             if (input.position() != block.end)
                 throw std::logic_error("QSGW AO CSR skim and parse disagree");
             block.parsed = true;
@@ -445,149 +442,14 @@ void add_block(TextCursor& input, std::vector<CsrBlock>& blocks, CsrBlock block)
     }
     parse_blocks(blocks);
     input = block.start;
-    block.value = matrix(input, block.n, block.nnz, block.empty_has_pointers, block.upper_only,
-                         block.format, block.scale);
+    block.value = matrix(input, block.n, block.nnz, block.format, block.scale);
     block.end = input.position();
     block.parsed = true;
     blocks.push_back(std::move(block));
 }
-
-std::set<Vector3_Order<int>> csr_support(const librpa_int::LocalizedMatrix& blocks, const int n,
-                                         const double scale)
-{
-    if (n <= 0 || n > std::numeric_limits<int>::max() / n)
-        throw std::runtime_error("Invalid QSGW Hamiltonian CSR dimension");
-    std::set<Vector3_Order<int>> support;
-    for (const auto& [r, block] : blocks)
-    {
-        if (block.nr() != n || block.nc() != n)
-            throw std::runtime_error("Invalid QSGW Hamiltonian CSR shape");
-        for (std::size_t j = 0; j < block.size(); ++j)
-        {
-            const auto value = block.ptr()[j] * scale;
-            if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
-                throw std::runtime_error("Non-finite QSGW Hamiltonian CSR value");
-        }
-        support.insert(r);
-    }
-    return support;
-}
-
-void write_full_hamiltonian_csr(std::ostream& output, const librpa_int::LocalizedMatrix& blocks,
-                                const std::set<Vector3_Order<int>>& support, const int n,
-                                const double scale, const int iteration, const int precision,
-                                const bool modern = false, const int spin_directions = 1,
-                                const int spin_index = 1)
-{
-    if (modern)
-    {
-        output << " --- Ionic Step " << iteration << " ---\n"
-               << " # print H matrix in real space H(R)\n"
-               << ' ' << spin_directions << " # number of spin directions\n " << spin_index
-               << " # spin index\n " << n << " # number of localized basis\n " << support.size()
-               << " # number of Bravais lattice vector R\n\n # CSR Format\n";
-    }
-    else
-    {
-        output << "STEP: " << iteration << "\nMatrix Dimension of H(R): " << n
-               << "\nMatrix number of H(R): " << support.size() << '\n';
-    }
-    output << std::setprecision(precision) << std::scientific;
-    for (const auto& r : support)
-    {
-        const auto found = blocks.find(r);
-        // Explicit full CSR also represents all-zero padded blocks, avoiding
-        // the consumers' different zero-nnz payload conventions.
-        output << r.x << ' ' << r.y << ' ' << r.z << ' ' << n * n << '\n';
-        if (modern) output << " # CSR values\n";
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j)
-                output << (found == blocks.end() ? cplxdb{} : found->second(i, j) * scale) << ' ';
-        output << '\n';
-        if (modern) output << " # CSR column indices\n";
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j) output << j << ' ';
-        output << '\n';
-        if (modern) output << " # CSR row pointers\n";
-        for (int i = 0; i <= n; ++i) output << i * n << ' ';
-        output << '\n';
-    }
-}
 }  // namespace
 
 std::tuple<int, int, CsrFormat> read_csr_header(std::istream& input) { return header(input); }
-
-librpa_int::LocalizedAoOperators read_headwing_ao_operators(const std::string& overlap_file,
-                                                            const std::string& position_file,
-                                                            const double position_scale_bohr)
-{
-    if (!(position_scale_bohr > 0.0) || !std::isfinite(position_scale_bohr))
-        throw std::runtime_error("Invalid head/wing position-unit conversion");
-    const TextFile s_file(overlap_file), r_file(position_file);
-    if (!s_file || !r_file)
-        throw std::runtime_error("Cannot open QSGW head/wing S(R) or r(R) CSR input");
-    TextCursor s(s_file), r(r_file);
-    const auto [n, ns, format_s] = header(s);
-    const auto [nr, nr_blocks, format_r] = header(r);
-    if (n != nr) throw std::runtime_error("QSGW head/wing S(R) and r(R) dimensions differ");
-    // Blocks: S(R) in file order, then r_x, r_y, r_z for each R.
-    std::vector<CsrBlock> blocks;
-    std::vector<Vector3_Order<int>> cells;
-    try
-    {
-        std::set<Vector3_Order<int>> seen_s, seen_r;
-        for (int i = 0; i < ns; ++i)
-        {
-            int x, y, z, nnz;
-            skip_comment_lines(s);
-            if (!s.read_int(x) || !s.read_int(y) || !s.read_int(z) || !s.read_int(nnz))
-                throw std::runtime_error("Incomplete QSGW overlap R block");
-            add_block(s, blocks, {s, 0, n, nnz, false, true, format_s, 1.0});
-            cells.emplace_back(x, y, z);
-            if (!seen_s.insert(cells.back()).second)
-                throw std::runtime_error("Duplicate QSGW overlap R block");
-        }
-        for (int i = 0; i < nr_blocks; ++i)
-        {
-            int x, y, z;
-            skip_comment_lines(r);
-            if (!r.read_int(x) || !r.read_int(y) || !r.read_int(z))
-                throw std::runtime_error("Incomplete QSGW position R block");
-            for (int a = 0; a < 3; ++a)
-            {
-                int nnz;
-                if (!r.read_int(nnz))
-                    throw std::runtime_error("Incomplete QSGW position nonzero count");
-                add_block(r, blocks,
-                          {r, 0, n, nnz, format_r == CsrFormat::Compact, true, format_r,
-                           position_scale_bohr});
-                cells.emplace_back(x, y, z);
-                if (a == 0 && !seen_r.insert(cells.back()).second)
-                    throw std::runtime_error("Duplicate QSGW position R block");
-            }
-        }
-        std::string trailing;
-        skip_comment_lines(s);
-        skip_comment_lines(r);
-        if (s.read_token(trailing) || r.read_token(trailing))
-            throw std::runtime_error("Trailing QSGW AO CSR data");
-    }
-    catch (...)
-    {
-        parse_blocks(blocks);
-        throw;
-    }
-    parse_blocks(blocks);
-    librpa_int::LocalizedAoOperators result;
-    result.dimension = n;
-    for (std::size_t i = 0; i < blocks.size(); ++i)
-    {
-        const auto ir = static_cast<std::ptrdiff_t>(i) - ns;
-        auto& target = ir < 0 ? result.overlap : result.position[ir % 3];
-        target.emplace(cells[i], std::move(blocks[i].value));
-    }
-    return result;
-}
 
 librpa_int::LocalizedMatrix read_headwing_hamiltonian_csr(const std::string& filename,
                                                           const double energy_scale_ha)
@@ -610,7 +472,7 @@ librpa_int::LocalizedMatrix read_headwing_hamiltonian_csr(const std::string& fil
             if (!input.read_int(x) || !input.read_int(y) || !input.read_int(z) ||
                 !input.read_int(nnz))
                 throw std::runtime_error("Incomplete head/wing Hamiltonian R block");
-            add_block(input, blocks, {input, 0, n, nnz, false, false, format, energy_scale_ha});
+            add_block(input, blocks, {input, 0, n, nnz, format, energy_scale_ha});
             cells.emplace_back(x, y, z);
             if (!seen.insert(cells.back()).second)
                 throw std::runtime_error("Duplicate head/wing Hamiltonian R block");
@@ -631,62 +493,80 @@ librpa_int::LocalizedMatrix read_headwing_hamiltonian_csr(const std::string& fil
         result.emplace(cells[i], std::move(blocks[i].value));
     return result;
 }
-void write_headwing_hamiltonian_csr(const std::string& filename,
-                                    const librpa_int::LocalizedMatrix& blocks)
+
+HamiltonianCsrWriter::HamiltonianCsrWriter(const std::string& filename, const CsrFormat format,
+                                           const int dimension, const int n_blocks,
+                                           const int iteration, const int spin_directions,
+                                           const int spin_index)
+    : filename_(filename),
+      temporary_(filename + ".tmp"),
+      modern_(format == CsrFormat::Modern),
+      dimension_(dimension),
+      remaining_(n_blocks),
+      scale_(modern_ ? 2.0 : librpa_int::HA2EV)
 {
-    if (blocks.empty()) throw std::runtime_error("Empty QSGW head/wing Hamiltonian");
-    const int n = blocks.begin()->second.nr();
-    const auto support = csr_support(blocks, n, librpa_int::HA2EV);
-    std::ofstream output(filename);
-    if (!output) throw std::runtime_error("Cannot write QSGW head/wing Hamiltonian: " + filename);
-    write_full_hamiltonian_csr(output, blocks, support, n, librpa_int::HA2EV, 0, 17);
-    output.flush();
-    if (!output) throw std::runtime_error("Cannot flush QSGW head/wing Hamiltonian: " + filename);
+    if (dimension <= 0 || dimension > std::numeric_limits<int>::max() / dimension ||
+        n_blocks <= 0 || iteration < 0 || spin_index < 1 || spin_index > spin_directions)
+        throw std::runtime_error("Invalid Hamiltonian for the CSR file " + filename);
+    output_.open(temporary_);
+    if (!output_) throw std::runtime_error("Cannot write Hamiltonian: " + temporary_);
+    output_.imbue(std::locale::classic());
+    if (modern_)
+        output_ << " --- Ionic Step " << iteration << " ---\n"
+                << " # print H matrix in real space H(R)\n"
+                << ' ' << spin_directions << " # number of spin directions\n " << spin_index
+                << " # spin index\n " << dimension << " # number of localized basis\n " << n_blocks
+                << " # number of Bravais lattice vector R\n\n # CSR Format\n";
+    else
+        output_ << "STEP: " << iteration << "\nMatrix Dimension of H(R): " << dimension
+                << "\nMatrix number of H(R): " << n_blocks << '\n';
+    // Scientific precision 16 gives 17 significant decimal digits.
+    output_ << std::setprecision(modern_ ? 16 : 17) << std::scientific;
 }
 
-void write_qsgw_hamiltonian_csr(const std::string& filename,
-                                const librpa_int::LocalizedMatrix& blocks,
-                                const librpa_int::LocalizedAoOperators& operators,
-                                const int iteration, const int spin_directions,
-                                const int spin_index)
+HamiltonianCsrWriter::~HamiltonianCsrWriter()
 {
-    if (blocks.empty()) throw std::runtime_error("Empty QSGW Hamiltonian for export");
-    if (iteration < 0) throw std::runtime_error("Invalid QSGW Hamiltonian export iteration");
-    if ((spin_directions != 1 && spin_directions != 2) || spin_index < 1 ||
-        spin_index > spin_directions)
-        throw std::runtime_error("Invalid QSGW Hamiltonian export spin channel");
-    const int n = blocks.begin()->second.nr();
-    if (operators.dimension != n || operators.overlap.empty())
-        throw std::runtime_error("QSGW Hamiltonian export AO operators differ from H(R)");
-    auto support = csr_support(blocks, n, 2.0);
-    const auto add_support = [&](const librpa_int::LocalizedMatrix& localized)
-    {
-        const auto extra = csr_support(localized, n, 1.0);
-        support.insert(extra.begin(), extra.end());
-    };
-    add_support(operators.overlap);
-    for (const auto& component : operators.position) add_support(component);
+    if (remaining_ == 0) return;
+    output_.close();
+    std::error_code ignored;
+    std::filesystem::remove(temporary_, ignored);
+}
 
-    const std::string temporary = filename + ".tmp";
-    try
+void HamiltonianCsrWriter::write(const LibrpaLocalizedBlock& block)
+{
+    if (remaining_ == 0) throw std::runtime_error("Too many R blocks for " + filename_);
+    const int n = dimension_;
+    // Explicit full CSR also represents all-zero padded blocks, avoiding
+    // the consumers' different zero-nnz payload conventions.
+    output_ << block.translation[0] << ' ' << block.translation[1] << ' ' << block.translation[2]
+            << ' ' << n * n << '\n';
+    if (modern_) output_ << " # CSR values\n";
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+        {
+            const std::size_t index =
+                block.row_major ? static_cast<std::size_t>(i) * n + j
+                                : static_cast<std::size_t>(j) * n + i;
+            const cplxdb value(block.values_ri[2 * index] * scale_,
+                               block.values_ri[2 * index + 1] * scale_);
+            if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
+                throw std::runtime_error("Non-finite Hamiltonian value for " + filename_);
+            output_ << value << ' ';
+        }
+    output_ << '\n';
+    if (modern_) output_ << " # CSR column indices\n";
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j) output_ << j << ' ';
+    output_ << '\n';
+    if (modern_) output_ << " # CSR row pointers\n";
+    for (int i = 0; i <= n; ++i) output_ << i * n << ' ';
+    output_ << '\n';
+    if (remaining_ == 1)
     {
-        std::ofstream output(temporary);
-        if (!output) throw std::runtime_error("Cannot write QSGW Hamiltonian: " + temporary);
-        output.imbue(std::locale::classic());
-        // Scientific precision 16 gives 17 significant decimal digits.
-        write_full_hamiltonian_csr(output, blocks, support, n, 2.0, iteration, 16, true,
-                                   spin_directions, spin_index);
-        output.flush();
-        if (!output) throw std::runtime_error("Cannot flush QSGW Hamiltonian: " + temporary);
-        output.close();
-        if (!output) throw std::runtime_error("Cannot close QSGW Hamiltonian: " + temporary);
-        std::filesystem::rename(temporary, filename);
+        output_.close();
+        if (output_) std::filesystem::rename(temporary_, filename_);
     }
-    catch (...)
-    {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        throw;
-    }
+    if (!output_) throw std::runtime_error("Cannot write Hamiltonian: " + temporary_);
+    --remaining_;
 }
 }  // namespace librpa::reader

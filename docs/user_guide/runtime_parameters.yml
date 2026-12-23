@@ -392,7 +392,7 @@ blocks:
       option 4 (head only) are both supported; option 3/4 with `reference` or
       `rotate_reference` keeps its existing behavior.
       This is an experimental full, unshifted mesh path with complete square
-      AO-spinor/state frames and replicated wavefunctions. SOC uses one physical
+      AO-spinor/state frames. SOC uses one physical
       channel and two components with full-dimension S/r. Explicit magnetic
       operations and paired IBZ source E/C/f and Vxc can be expanded internally
       to the full mesh when all three symmetry switches are enabled. Live-state

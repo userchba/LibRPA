@@ -13,6 +13,7 @@
 #include "../driver.h"
 #include "../qsgw/vxc_io.h"
 #include "../read_data.h"
+#include "../reader/distributed_csr.h"
 #include "../reader/localized_operator_io.h"
 #include "../reader_2d_coulomb_head.h"
 #include "../task.h"
@@ -27,16 +28,6 @@ std::string input_path(const std::string& base, const std::string& filename)
 {
     return is_absolute_path(filename) ? filename : join_path(base, filename);
 }
-template <class Function>
-void root_stage(const std::string& label, Function&& operation)
-{
-    const auto& comm = global::mpi_comm_global_h;
-    collective_all_stage(comm, label,
-                         [&]
-                         {
-                             if (comm.is_root()) operation();
-                         });
-}
 std::vector<LibrpaQsgwMatrix> matrix_views(const librpa::reader::VxcMatrices& matrices)
 {
     std::vector<LibrpaQsgwMatrix> result;
@@ -49,50 +40,37 @@ std::vector<LibrpaQsgwMatrix> matrix_views(const librpa::reader::VxcMatrices& ma
         }
     return result;
 }
-struct NativeViews
-{
-    std::vector<std::vector<LibrpaLocalizedBlock>> blocks;
-    std::vector<LibrpaLocalizedOperator> operators;
-    std::vector<int> dimensions;
-    std::vector<LibrpaLocalizedOperator> hamiltonians;
-    LibrpaNativeVelocityInput input{};
-    explicit NativeViews(const LocalizedAoOperators& source)
-    {
-        const auto append = [&](const LocalizedMatrix& matrices)
-        {
-            const int dimension = matrices.empty() ? 0 : matrices.begin()->second.nr();
-            std::vector<LibrpaLocalizedBlock> list;
-            for (const auto& [r, matrix] : matrices)
-            {
-                if (matrix.nr() != dimension || matrix.nc() != dimension)
-                    throw std::runtime_error(
-                        "Native QSGW operator blocks must be square and equal-sized");
-                list.push_back({{r.x, r.y, r.z},
-                                reinterpret_cast<const double*>(matrix.ptr()),
-                                matrix.major() == MAJOR::ROW});
-            }
-            dimensions.push_back(dimension);
-            blocks.push_back(std::move(list));
-        };
-        append(source.overlap);
-        for (const auto& position : source.position) append(position);
-        for (const auto& h : source.native_dft_hamiltonian) append(h);
-        for (std::size_t i = 0; i < blocks.size(); ++i)
-            operators.push_back(
-                {dimensions[i], static_cast<int>(blocks[i].size()), blocks[i].data()});
-        for (std::size_t i = 4; i < operators.size(); ++i) hamiltonians.push_back(operators[i]);
-        input.n_spins = hamiltonians.size();
-        input.hamiltonian = hamiltonians.data();
-        input.overlap = operators[0];
-        for (int axis = 0; axis < 3; ++axis) input.position[axis] = operators[axis + 1];
-    }
-};
 struct OutputFiles
 {
     std::string directory;
-    const LocalizedAoOperators* native = nullptr;
     int nspins = 0;
-    std::exception_ptr error;
+    std::optional<librpa::reader::HamiltonianCsrWriter> hamiltonian{};
+    std::exception_ptr error{};
+    void write_hamiltonian(const LibrpaQsgwOutput& event)
+    {
+        using librpa::reader::CsrFormat;
+        if (event.block_index == 0)
+        {
+            std::ostringstream name;
+            if (event.kind == LIBRPA_QSGW_HAMILTONIAN)
+            {
+                name << "hrs" << event.spin + 1 << "_nao_qsgw_iter_" << std::setfill('0')
+                     << std::setw(4) << event.iteration << ".csr";
+                hamiltonian.emplace(join_path(directory, name.str()), CsrFormat::Modern,
+                                    event.dimension, event.n_blocks, event.iteration, nspins,
+                                    event.spin + 1);
+            }
+            else
+            {
+                name << "qsgw_head_HR_update" << event.iteration << "_spin" << event.spin
+                     << ".eV.csr";
+                hamiltonian.emplace(join_path(directory, name.str()), CsrFormat::Legacy,
+                                    event.dimension, event.n_blocks);
+            }
+        }
+        hamiltonian.value().write(*event.block);
+        if (hamiltonian->complete()) hamiltonian.reset();
+    }
     int write(const LibrpaQsgwOutput& event)
     {
         try
@@ -133,39 +111,8 @@ struct OutputFiles
                     break;
                 case LIBRPA_QSGW_HAMILTONIAN:
                 case LIBRPA_QSGW_HEAD_HAMILTONIAN:
-                {
-                    if (!event.hamiltonian)
-                        throw std::runtime_error("Missing QSGW output operator");
-                    LocalizedMatrix matrices;
-                    const auto& op = *event.hamiltonian;
-                    for (int i = 0; i < op.n_blocks; ++i)
-                    {
-                        const auto& b = op.blocks[i];
-                        Matz matrix(op.dimension, op.dimension,
-                                    b.row_major ? MAJOR::ROW : MAJOR::COL);
-                        for (std::size_t j = 0; j < matrix.size(); ++j)
-                            matrix.ptr()[j] = {b.values_ri[2 * j], b.values_ri[2 * j + 1]};
-                        matrices[{b.translation[0], b.translation[1], b.translation[2]}] =
-                            std::move(matrix);
-                    }
-                    if (event.kind == LIBRPA_QSGW_HAMILTONIAN)
-                    {
-                        if (!native) throw std::runtime_error("Missing QSGW output geometry");
-                        name << "hrs" << event.spin + 1 << "_nao_qsgw_iter_" << std::setfill('0')
-                             << std::setw(4) << event.iteration << ".csr";
-                        librpa::reader::write_qsgw_hamiltonian_csr(
-                            join_path(directory, name.str()), matrices, *native, event.iteration,
-                            nspins, event.spin + 1);
-                    }
-                    else
-                    {
-                        name << "qsgw_head_HR_update" << event.iteration << "_spin" << event.spin
-                             << ".eV.csr";
-                        librpa::reader::write_headwing_hamiltonian_csr(
-                            join_path(directory, name.str()), matrices);
-                    }
+                    write_hamiltonian(event);
                     return 0;
-                }
             }
             if (filename.empty())
             {
@@ -221,7 +168,7 @@ void driver::task_qsgw()
     std::optional<librpa::reader::HartreeCoulombQ0> hartree_metric;
     std::vector<librpa::reader::HartreeLriBlock> hartree_lri;
     if (controls.update_hartree)
-        root_stage("QSGW dedicated Hartree metric input",
+        collective_root_stage(mpi_comm_global_h, "QSGW dedicated Hartree metric input",
                    [&]
                    {
                        hartree_metric = read_hartree_coulomb_q0(
@@ -237,7 +184,7 @@ void driver::task_qsgw()
 
     const auto band_path = input_path(driver_params.input_dir, driver_params.fn_band_kpath_info);
     int has_band = 0;
-    root_stage("QSGW band-path discovery",
+    collective_root_stage(mpi_comm_global_h, "QSGW band-path discovery",
                [&]
                {
                    has_band =
@@ -262,28 +209,41 @@ void driver::task_qsgw()
     const bool update_head = get_bool(opts.replace_w_head) &&
                              (opts.option_dielect_func == 3 || opts.option_dielect_func == 4);
     if (update_head && driver_params.qsgw_headwing_velocity != "current_hr")
-        read_headwing_input(driver_params.input_dir, false);
+        read_headwing_input(driver_params.input_dir, false, nullptr, true);
 
-    std::optional<LocalizedAoOperators> native;
-    std::optional<NativeViews> native_views;
+    std::optional<librpa::reader::NativeOperatorFiles> native;
+    if (driver_params.qsgw_export_hamiltonian_for_pyatb ||
+        (update_head && driver_params.qsgw_headwing_velocity == "current_hr"))
+    {
+        std::vector<std::string> hamiltonians;
+        for (int spin = 0; spin < ns; ++spin)
+            hamiltonians.push_back(input_path(driver_params.input_dir,
+                                              "hrs" + std::to_string(spin + 1) + "_nao.csr"));
+        native.emplace(mpi_comm_global_h,
+                       input_path(driver_params.input_dir, driver_params.qsgw_fn_sr),
+                       input_path(driver_params.input_dir, driver_params.qsgw_fn_rr), 1.0,
+                       hamiltonians, 0.5);
+    }
     librpa::reader::VxcMatrices vxc, vxc_band;
     std::vector<LibrpaQsgwMatrix> vxc_views, band_views;
     std::vector<LibrpaQsgwLriBlock> hartree_lri_views;
     LibrpaQsgwInput input{};
-    root_stage(
-        "QSGW host numerical input",
+    collective_all_stage(
+        mpi_comm_global_h, "QSGW host numerical input",
         [&]
         {
             const bool aims = driver_params.constants_choice == "aims";
-            vxc =
-                librpa::reader::read_qsgw_vxc(driver_params.input_dir, driver_params.prefix_vxc_scf,
-                                              ns, source_nk, nspinor, aims, false);
+            const auto& comm = mpi_comm_global_h;
+            vxc = librpa::reader::read_qsgw_vxc(driver_params.input_dir,
+                                                driver_params.prefix_vxc_scf, ns, source_nk,
+                                                nspinor, aims, false, comm.nprocs, comm.myid);
             if (has_band)
             {
                 int bs, bk, bn, ba, bc;
                 librpa_get_meanfield_dimensions(handler, 1, &bs, &bk, &bn, &ba, &bc);
                 vxc_band = librpa::reader::read_qsgw_vxc(
-                    driver_params.input_dir, driver_params.prefix_vxc_band, bs, bk, bc, aims, true);
+                    driver_params.input_dir, driver_params.prefix_vxc_band, bs, bk, bc, aims, true,
+                    comm.nprocs, comm.myid);
             }
             vxc_views = matrix_views(vxc);
             band_views = matrix_views(vxc_band);
@@ -292,6 +252,7 @@ void driver::task_qsgw()
             input.n_vxc_band = band_views.size();
             input.vxc_band = band_views.data();
             input.vxc_in_ao_basis = driver_params.qsgw_vxc_basis == "nao";
+            if (native) input.native_operators = &native->input();
             if (hartree_metric)
             {
                 input.hartree_n_aux = hartree_metric->dimension;
@@ -309,22 +270,7 @@ void driver::task_qsgw()
                 input.n_hartree_lri_blocks = static_cast<int>(hartree_lri_views.size());
                 input.hartree_lri_blocks = hartree_lri_views.data();
             }
-            if (driver_params.qsgw_export_hamiltonian_for_pyatb ||
-                (update_head && driver_params.qsgw_headwing_velocity == "current_hr"))
-            {
-                native = librpa::reader::read_headwing_ao_operators(
-                    input_path(driver_params.input_dir, driver_params.qsgw_fn_sr),
-                    input_path(driver_params.input_dir, driver_params.qsgw_fn_rr));
-                for (int spin = 0; spin < ns; ++spin)
-                    native->native_dft_hamiltonian.push_back(
-                        librpa::reader::read_headwing_hamiltonian_csr(
-                            input_path(driver_params.input_dir,
-                                       "hrs" + std::to_string(spin + 1) + "_nao.csr"),
-                            0.5));
-                native_views.emplace(*native);
-                input.native_operators = &native_views->input;
-            }
-            if (update_head && get_bool(opts.use_2d_dielectric))
+            if (comm.is_root() && update_head && get_bool(opts.use_2d_dielectric))
             {
                 const auto metadata = read_strict_2d_coulomb_head_metadata(
                     join_path(driver_params.input_dir, "librpa_2d_coulomb_head.txt"));
@@ -332,8 +278,8 @@ void driver::task_qsgw()
                 input.auxiliary_monopole_norm_squared = metadata.auxiliary_monopole_norm_squared;
             }
         });
-    librpa_set_qsgw_input(task.get(), mpi_comm_global_h.is_root() ? &input : nullptr);
-    OutputFiles outputs{opts.output_dir, native ? &*native : nullptr, ns, {}};
+    librpa_set_qsgw_input(task.get(), &input);
+    OutputFiles outputs{opts.output_dir, ns};
     librpa_set_qsgw_output_sink(
         task.get(), [](const LibrpaQsgwOutput* event, void* context)
         { return static_cast<OutputFiles*>(context)->write(*event); }, &outputs);

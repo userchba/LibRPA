@@ -3,6 +3,7 @@
 #include <string>
 
 #include "meanfield.h"
+#include "state_layout.h"
 
 #include "../math/matrix_m.h"
 #include "../mpi/base_mpi.h"
@@ -34,7 +35,11 @@ struct SymmetryExpandedMeanField
 
 // Expand paired source-gauge IBZ states without a new eigensolve. Returned
 // band-space operators copy their source block, conjugating antiunitary routes.
-SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
+// source and the result have the blocks of layout and of full_layout, which use
+// the same ranks. Collective in their world grid.
+SymmetryExpandedMeanField expand_symmetry_meanfield(const StateLayout &layout,
+                                                    const MeanField &source,
+                                                    const StateLayout &full_layout,
                                                     const AtomicBasis &basis,
                                                     const PeriodicBoundaryData &pbc,
                                                     const SymmetryContext &context);
@@ -44,9 +49,10 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
 // Includes all active operations, including little-group stabilizers.
 // Retained rectangular frames must span a symmetry-invariant subspace. With no
 // endpoint weights, an IBZ state is temporarily expanded only for validation.
+// Collective in the world grid of layout.
 void validate_symmetry_band_weights(
-    const MeanField &mf, const AtomicBasis &basis, const PeriodicBoundaryData &pbc,
-    const SymmetryContext &symmetry,
+    const StateLayout &layout, const MeanField &mf, const AtomicBasis &basis,
+    const PeriodicBoundaryData &pbc, const SymmetryContext &symmetry,
     const std::vector<std::vector<std::vector<double>>> &weights = {});
 
 //! Shared block-size cap for permanent k-BLACS WFC layouts and their GEMM workspaces.

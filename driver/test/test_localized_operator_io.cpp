@@ -8,11 +8,14 @@
 #include <functional>
 #include <random>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "../../src/utils/constants.h"
 #include "../reader/localized_operator_io.h"
 
 namespace
@@ -63,9 +66,8 @@ void write_block(std::ostream &out, const Block &b, bool markers)
 }
 
 // Reference: each token through operator>> for std::complex<double>.
-Z expected(const Block &b, int row, int col, bool upper_only, double scale)
+Z expected(const Block &b, int row, int col, double scale)
 {
-    if (upper_only && col < row) return {};
     for (int j = b.pointers[row]; j < b.pointers[row + 1]; ++j)
         if (b.columns[j] == col)
         {
@@ -76,12 +78,11 @@ Z expected(const Block &b, int row, int col, bool upper_only, double scale)
     return {};
 }
 
-void check(const librpa_int::Matz &m, const Block &b, bool upper_only, double scale,
-           const std::string &what)
+void check(const librpa_int::Matz &m, const Block &b, double scale, const std::string &what)
 {
     for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j)
-            if (m(i, j) != expected(b, i, j, upper_only, scale))
+            if (m(i, j) != expected(b, i, j, scale))
                 throw std::runtime_error(what + " differs at (" + std::to_string(i) + "," +
                                          std::to_string(j) + ")");
 }
@@ -123,6 +124,64 @@ void expect_failure(const fs::path &dir, const std::vector<std::string> &blocks,
     }
     throw std::runtime_error("accepted bad input, expected " + message);
 }
+// Written blocks must be read back exactly, in either storage order. The file must
+// not exist before its last block.
+void check_writer(const fs::path &dir, const librpa_int::LocalizedMatrix &h)
+{
+    using librpa::reader::CsrFormat;
+    using librpa::reader::HamiltonianCsrWriter;
+    const auto path = dir / "written.csr";
+    const auto view = [](const librpa_int::Vector3_Order<int> &r, const librpa_int::Matz &m)
+    {
+        return LibrpaLocalizedBlock{{r.x, r.y, r.z},
+                                    reinterpret_cast<const double *>(m.ptr()),
+                                    m.major() == librpa_int::MAJOR::ROW};
+    };
+    for (const auto format : {CsrFormat::Modern, CsrFormat::Legacy})
+    {
+        const bool modern = format == CsrFormat::Modern;
+        const auto open = [&]
+        {
+            return std::make_unique<HamiltonianCsrWriter>(path.string(), format, n,
+                                                          static_cast<int>(h.size()), 3, 2, 2);
+        };
+        auto writer = open();
+        bool column_major = false;
+        for (const auto &[r, block] : h)
+        {
+            if (fs::exists(path) || writer->complete())
+                throw std::runtime_error("an incomplete Hamiltonian file is visible");
+            auto stored = block.copy();
+            if (column_major) stored.swap_to_col_major();
+            column_major = !column_major;
+            writer->write(view(r, stored));
+        }
+        if (!writer->complete()) throw std::runtime_error("the Hamiltonian file is incomplete");
+        std::ifstream file(path);
+        const std::string text((std::istreambuf_iterator<char>(file)), {});
+        const std::string header =
+            modern ? " --- Ionic Step 3 ---\n # print H matrix in real space H(R)\n"
+                     " 2 # number of spin directions\n 2 # spin index\n"
+                     " 3 # number of localized basis\n 5 # number of Bravais lattice vector R\n\n"
+                     " # CSR Format\n"
+                   : "STEP: 3\nMatrix Dimension of H(R): 3\nMatrix number of H(R): 5\n";
+        if (text.rfind(header, 0) != 0) throw std::runtime_error("wrong Hamiltonian file header");
+        const auto back = librpa::reader::read_headwing_hamiltonian_csr(path.string(), 1.0);
+        const double scale = modern ? 2.0 : librpa_int::HA2EV;
+        for (const auto &[r, block] : h)
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < n; ++j)
+                    if (back.at(r)(i, j) != block(i, j) * scale)
+                        throw std::runtime_error("a written Hamiltonian block differs");
+        fs::remove(path);
+
+        writer = open();
+        writer->write(view(h.begin()->first, h.begin()->second));
+        writer.reset();
+        if (fs::exists(path) || fs::exists(path.string() + ".tmp"))
+            throw std::runtime_error("an incomplete Hamiltonian file remains");
+    }
+}
 }  // namespace
 
 int main()
@@ -136,14 +195,12 @@ int main()
             {0, 0, 0}, {-1, 0, 2}, {1, 0, 0}, {0, -1, 0}, {2, 1, -1}};
         const int nc = static_cast<int>(cells.size());
         std::vector<Block> s_blocks, h_blocks;
-        std::vector<std::array<Block, 3>> r_blocks;
         for (int c = 0; c < nc; ++c)
         {
             s_blocks.push_back(block(c));
             h_blocks.push_back(block(c + 3));
-            r_blocks.push_back({block(c + 5), block(c + 6), block(c + 7)});
         }
-        // Modern overlap with comments, compact position, legacy Hamiltonian.
+        // Modern overlap with comments, legacy Hamiltonian.
         write(dir / "s.csr", [&](std::ostream &out)
               {
                   out << " --- Ionic Step 1 ---\n # print S matrix in real space S(R)\n"
@@ -158,19 +215,6 @@ int main()
                       write_block(out, s_blocks[c], true);
                   }
               });
-        write(dir / "r.csr", [&](std::ostream &out)
-              {
-                  out << n << '\n' << nc << '\n';
-                  for (int c = 0; c < nc; ++c)
-                  {
-                      out << cells[c][0] << ' ' << cells[c][1] << ' ' << cells[c][2] << '\n';
-                      for (int a = 0; a < 3; ++a)
-                      {
-                          out << r_blocks[c][a].values.size() << '\n';
-                          write_block(out, r_blocks[c][a], false);
-                      }
-                  }
-              });
         write(dir / "h.csr", [&](std::ostream &out)
               {
                   out << "STEP: 0\nMatrix Dimension of H(R): " << n
@@ -182,21 +226,19 @@ int main()
                       write_block(out, h_blocks[c], false);
                   }
               });
-        const double length = 1.8897261246257702, energy = 0.5;
-        const auto ops = librpa::reader::read_headwing_ao_operators(
-            (dir / "s.csr").string(), (dir / "r.csr").string(), length);
+        const auto overlap =
+            librpa::reader::read_headwing_hamiltonian_csr((dir / "s.csr").string(), 1.0);
         const auto h =
-            librpa::reader::read_headwing_hamiltonian_csr((dir / "h.csr").string(), energy);
-        if (ops.dimension != n || ops.overlap.size() != cells.size() || h.size() != cells.size())
+            librpa::reader::read_headwing_hamiltonian_csr((dir / "h.csr").string(), 0.5);
+        if (overlap.size() != cells.size() || h.size() != cells.size())
             throw std::runtime_error("block counts differ");
         for (int c = 0; c < nc; ++c)
         {
             const librpa_int::Vector3_Order<int> cell(cells[c][0], cells[c][1], cells[c][2]);
-            check(ops.overlap.at(cell), s_blocks[c], true, 1.0, "S");
-            check(h.at(cell), h_blocks[c], false, energy, "H");
-            for (int a = 0; a < 3; ++a)
-                check(ops.position[a].at(cell), r_blocks[c][a], true, length, "r");
+            check(overlap.at(cell), s_blocks[c], 1.0, "S");
+            check(h.at(cell), h_blocks[c], 0.5, "H");
         }
+        check_writer(dir, h);
         const std::string bad_value = "Invalid QSGW AO CSR value",
                           bad_column = "Invalid QSGW AO CSR column";
         // The reader must fail where the stream extraction of the same text fails.

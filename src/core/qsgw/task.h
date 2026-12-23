@@ -3,9 +3,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "task_context.h"
-#include "../meanfield_mpi.h"
 #include "../ri.h"
 #include "headwing_velocity.h"
 #include "librpa_options.h"
@@ -53,13 +53,18 @@ struct TaskOutput
     int iteration = 0, spin = 0;
     bool append = false;
     std::string text;
-    const LocalizedMatrix* hamiltonian = nullptr;
+    // One H(R) block of n_blocks, in the order of R.
+    const Matz* block = nullptr;
+    Vector3_Order<int> translation{0, 0, 0};
+    int block_index = 0, n_blocks = 0;
 };
 struct TaskInput
 {
+    // The complete matrix of each spin and k point is on exactly one rank.
     SpinKMatrixMap vxc, vxc_band;
     VxcBasis vxc_basis = VxcBasis::State;
-    std::optional<HeadwingAoOperators> ao_operators;
+    std::optional<NativeOperators> native_operators;
+    // Rank 0 gives the next members.
     std::optional<Matz> hartree_coulomb_q0;
     std::optional<Cs_LRI> hartree_cs_raw;
     double inplane_area_bohr2 = 0.0, auxiliary_monopole_norm_squared = 0.0;
@@ -78,15 +83,32 @@ public:
 private:
     void output_text(OutputKind, const std::string&, int iteration = 0, int spin = 0,
                      bool append = false) const;
-    void output_hamiltonian(OutputKind, const LocalizedMatrix&, int iteration, int spin) const;
+    //! Collective. The sink gets the blocks of the listed R one at a time on rank 0.
+    void output_hamiltonian(OutputKind, const AoHamiltonian&,
+                            const std::vector<Vector3_Order<int>>& support, int iteration,
+                            int spin) const;
     std::shared_ptr<TaskContext> dataset_;
     LibrpaOptions options_;
     TaskControls controls_;
     TaskInput input_;
     std::function<void(const TaskOutput&)> sink_;
     std::shared_ptr<TaskExtension> extension_;
-    std::optional<MeanField> ibz_reference_;
-    std::optional<SymmetryExpandedMeanField> expanded_reference_;
+    //! States of a symmetry-reduced input, before the expansion to the full mesh.
+    struct IbzSource
+    {
+        // The same process grids as the dataset before the expansion.
+        StateGrids grids;
+        MeanField reference;
+        // Source and complex conjugation of each full-mesh k point.
+        std::vector<int> source_k;
+        std::vector<bool> antiunitary;
+
+        IbzSource(MPI_Comm comm, const MeanField& mf)
+            : grids(comm, mf.get_n_kpoints(), mf.get_n_aos(), mf.get_n_bands()), reference(mf)
+        {
+        }
+    };
+    std::optional<IbzSource> ibz_;
     bool prepared_ = false, input_set_ = false, ran_ = false;
 };
 }  // namespace librpa_int::qsgw

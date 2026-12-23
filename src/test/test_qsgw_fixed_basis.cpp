@@ -10,16 +10,16 @@
 #include <stdexcept>
 
 #include "../core/qsgw/fixed_basis.h"
+#include "distributed_states.h"
 
 using librpa_int::ComplexMatrix;
 using librpa_int::cplxdb;
 using librpa_int::Matz;
 using librpa_int::MeanField;
-using librpa_int::qsgw::align_velocity_to_reference_wfc;
-using librpa_int::qsgw::diagonalize_in_reference_basis;
+using librpa_int::SpinKMatrixMap;
 using librpa_int::qsgw::ScopedReferenceEigenvectors;
-using librpa_int::qsgw::SpinKMatrixMap;
-using librpa_int::qsgw::VelocityMatrix;
+using librpa_test::DistributedStates;
+using VelocityMatrix = librpa_int::velocity_matrix_t;
 
 namespace
 {
@@ -27,6 +27,51 @@ namespace
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-12)
 {
     assert(std::abs(actual - expected) < tolerance);
+}
+
+// The next functions distribute complete input and collect the result.
+SpinKMatrixMap diagonalize_in_reference_basis(MeanField& live, const MeanField& reference,
+                                              const SpinKMatrixMap& hamiltonian,
+                                              const std::string& eigensolver = "scalapack")
+{
+    const DistributedStates states(reference);
+    MeanField local = states.distribute(live);
+    const auto unitary = librpa_int::qsgw::diagonalize_in_reference_basis(
+        states.layout, local, states.distribute(reference), states.distribute(hamiltonian),
+        eigensolver);
+    live = states.collect(local);
+    return states.collect(unitary);
+}
+
+SpinKMatrixMap reference_basis_rotation(const MeanField& live, const MeanField& reference)
+{
+    const DistributedStates states(reference);
+    return states.collect(librpa_int::qsgw::reference_basis_rotation(
+        states.layout, states.distribute(live), states.distribute(reference)));
+}
+
+void align_velocity_to_reference(const MeanField& source, const MeanField& reference,
+                                 VelocityMatrix& velocity)
+{
+    const DistributedStates states(reference);
+    auto local = states.distribute(velocity);
+    librpa_int::qsgw::align_velocity_to_reference(states.layout, states.distribute(source),
+                                                  states.distribute(reference), local);
+    velocity = states.collect(local);
+}
+
+template <typename Function>
+bool throws(const Function& function)
+{
+    try
+    {
+        function();
+    }
+    catch (const std::exception&)
+    {
+        return true;
+    }
+    return false;
 }
 
 void assert_meanfield_equal(const MeanField& actual, const MeanField& expected)
@@ -95,23 +140,10 @@ void assert_velocity_equal(const VelocityMatrix& actual, const VelocityMatrix& e
     }
 }
 
-void initialize_velocity_matrix(VelocityMatrix& velocity, const int spins, const int kpoints,
-                                const int states)
-{
-    velocity.assign(spins, {});
-    for (int spin = 0; spin < spins; ++spin)
-    {
-        velocity[spin].assign(kpoints, {});
-        for (int kpoint = 0; kpoint < kpoints; ++kpoint)
-        {
-            velocity[spin][kpoint].assign(3, ComplexMatrix(states, states));
-        }
-    }
-}
-
 Matz collect_wfc_rows(const MeanField& meanfield)
 {
-    Matz output(meanfield.get_n_bands(), meanfield.get_n_aos() * meanfield.get_n_spinor());
+    Matz output(meanfield.get_n_bands(), meanfield.get_n_aos() * meanfield.get_n_spinor(),
+                librpa_int::MAJOR::COL);
     for (int band = 0; band < meanfield.get_n_bands(); ++band)
     {
         for (int spinor = 0; spinor < meanfield.get_n_spinor(); ++spinor)
@@ -186,14 +218,15 @@ void test_fixed_reference_updates_live_wfc_from_mf0_each_iteration()
 
     MeanField live = reference;
     SpinKMatrixMap hamiltonian;
-    hamiltonian[0][0] = Matz(2, 2);
+    hamiltonian[0][0] = Matz(2, 2, librpa_int::MAJOR::COL);
     hamiltonian[0][0](0, 0) = 1.0;
     hamiltonian[0][0](0, 1) = cplxdb(0.0, 0.4);
     hamiltonian[0][0](1, 0) = cplxdb(0.0, -0.4);
     hamiltonian[0][0](1, 1) = 2.0;
 
-    const auto result = diagonalize_in_reference_basis(live, reference, hamiltonian);
-    const Matz& unitary = result.unitary.at(0).at(0);
+    // The grids have no DDLA handle, so this option must not select DDLA.
+    const auto result = diagonalize_in_reference_basis(live, reference, hamiltonian, "ddla");
+    const Matz& unitary = result.at(0).at(0);
     const Matz unitary_transpose = transpose(unitary, false);
     const Matz unitary_dagger = transpose(unitary, true);
 
@@ -235,7 +268,7 @@ void test_fixed_reference_updates_live_wfc_from_mf0_each_iteration()
     auto& phased_wfc = phased_live.get_eigenvectors()[0][0][0];
     for (int row = 0; row < 2; ++row)
         for (int column = 0; column < 2; ++column) phased_wfc(row, column) *= phases[row];
-    const auto recovered = librpa_int::qsgw::reference_basis_rotation(phased_live, reference);
+    const auto recovered = reference_basis_rotation(phased_live, reference);
     for (int row = 0; row < 2; ++row)
         for (int column = 0; column < 2; ++column)
             assert_close(recovered.at(0).at(0)(row, column), unitary(row, column) * phases[column]);
@@ -252,7 +285,7 @@ void test_fixed_reference_updates_live_wfc_from_mf0_each_iteration()
     hamiltonian[0][0](1, 1) = 0.5;
 
     const auto second_result = diagonalize_in_reference_basis(live, reference, hamiltonian);
-    const Matz& second_unitary = second_result.unitary.at(0).at(0);
+    const Matz& second_unitary = second_result.at(0).at(0);
     const Matz second_unitary_transpose = transpose(second_unitary, false);
     const Matz second_unitary_dagger = transpose(second_unitary, true);
     const Matz second_expected_wfc = second_unitary_transpose * collect_wfc_rows(reference);
@@ -326,12 +359,7 @@ void test_velocity_basis_unitary_is_aligned_to_fixed_reference()
         }
     }
 
-    const auto alignment =
-        align_velocity_to_reference_wfc(source_basis, reference, source_velocity);
-    assert(alignment.maximum_relative_wfc_residual < 1.0e-14);
-    assert(alignment.maximum_unitarity_residual < 1.0e-14);
-    assert(alignment.maximum_basis_inverse_residual < 1.0e-14);
-    assert(alignment.maximum_transform_deviation_from_identity > 1.0);
+    align_velocity_to_reference(source_basis, reference, source_velocity);
     assert_velocity_equal(source_velocity, reference_velocity);
 
     MeanField mixed_basis = reference;
@@ -353,25 +381,134 @@ void test_velocity_basis_unitary_is_aligned_to_fixed_reference()
                                           reference_velocity[0][0][direction] *
                                           transpose(transform, false);
     }
-    const auto mixed_alignment =
-        align_velocity_to_reference_wfc(mixed_basis, reference, mixed_velocity);
-    assert(mixed_alignment.maximum_relative_wfc_residual < 1.0e-14);
-    assert(mixed_alignment.maximum_unitarity_residual < 1.0e-14);
-    assert(mixed_alignment.maximum_transform_deviation_from_identity > 0.7);
+    align_velocity_to_reference(mixed_basis, reference, mixed_velocity);
     assert_velocity_equal(mixed_velocity, reference_velocity);
 
     MeanField rounded_basis = reference;
     rounded_basis.get_eigenvectors()[0][0][0](0, 0) = 1.0 + 2.0e-10;
     rounded_basis.get_eigenvectors()[0][0][0](1, 1) = 1.0 - 1.0e-10;
     VelocityMatrix rounded_velocity = reference_velocity;
-    const auto rounded_alignment =
-        align_velocity_to_reference_wfc(rounded_basis, reference, rounded_velocity);
-    assert(rounded_alignment.maximum_relative_wfc_residual > 1.0e-11);
-    assert(rounded_alignment.maximum_relative_wfc_residual < 1.0e-8);
-    assert(rounded_alignment.maximum_unitarity_residual < 1.0e-14);
-    assert(rounded_alignment.maximum_raw_unitarity_residual > 1.0e-10);
-    assert(rounded_alignment.maximum_unitary_projection_correction > 1.0e-11);
+    align_velocity_to_reference(rounded_basis, reference, rounded_velocity);
     assert_velocity_equal(rounded_velocity, reference_velocity);
+
+    // States outside the reference subspace have no rotation to it.
+    MeanField other_subspace(1, 1, 1, 2, 1), one_state = other_subspace;
+    ComplexMatrix first(1, 2), second(1, 2);
+    first(0, 0) = 1.0;
+    second(0, 1) = 1.0;
+    one_state.get_eigenvectors()[0][0][0] = first;
+    other_subspace.get_eigenvectors()[0][0][0] = second;
+    assert(throws([&] { reference_basis_rotation(other_subspace, one_state); }));
+}
+
+// Bands, AO blocks and k points are larger than the process grid, so every rank
+// has a part of a matrix that spans several blocks.
+void test_distributed_diagonalization_and_velocity_rotation()
+{
+    constexpr int spins = 2, kpoints = 5, bands = 37, aos = 41;
+    MeanField reference(spins, kpoints, bands, aos, 1);
+    SpinKMatrixMap hamiltonian;
+    VelocityMatrix velocity;
+    initialize_velocity_matrix(velocity, spins, kpoints, bands);
+    const auto number = [](const int a, const int b, const int c)
+    { return std::sin(1.7 * a + 0.9 * b * b + 2.3 * c + 0.4 * a * b); };
+    for (int spin = 0; spin < spins; ++spin)
+        for (int k = 0; k < kpoints; ++k)
+        {
+            const int id = spin * kpoints + k;
+            ComplexMatrix wfc(bands, aos);
+            for (int band = 0; band < bands; ++band)
+                for (int ao = 0; ao < aos; ++ao)
+                    wfc(band, ao) = cplxdb(number(band, ao, id), number(ao, band, id + 11)) * 0.05 +
+                                    (band == ao ? 1.0 : 0.0);
+            reference.get_eigenvectors()[spin][0][k] = wfc;
+            Matz h(bands, bands, librpa_int::MAJOR::COL);
+            for (int i = 0; i < bands; ++i)
+                for (int j = 0; j <= i; ++j)
+                {
+                    h(i, j) = i == j ? cplxdb(0.3 * i + number(i, j, id), 0.0)
+                                     : cplxdb(number(i, j, id + 5), number(j, i, id + 7)) * 0.2;
+                    h(j, i) = std::conj(h(i, j));
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        auto& v = velocity[spin][k][axis];
+                        v(i, j) = i == j ? cplxdb(number(i, j, id + axis), 0.0)
+                                         : cplxdb(number(i, j, id + axis), number(j, i, axis));
+                        v(j, i) = std::conj(v(i, j));
+                    }
+                }
+            hamiltonian[spin][k] = h;
+        }
+
+    MeanField live = reference;
+    const auto unitary = diagonalize_in_reference_basis(live, reference, hamiltonian);
+    const auto recovered = reference_basis_rotation(live, reference);
+    // The velocity between the live states goes back to the reference states.
+    VelocityMatrix rotated = velocity;
+    align_velocity_to_reference(reference, live, rotated);
+    VelocityMatrix restored = rotated;
+    align_velocity_to_reference(live, reference, restored);
+    assert_velocity_equal(restored, velocity);
+    for (int spin = 0; spin < spins; ++spin)
+        for (int k = 0; k < kpoints; ++k)
+        {
+            const Matz& u = unitary.at(spin).at(k);
+            const Matz diagonal = transpose(u, true) * hamiltonian.at(spin).at(k) * u;
+            const Matz identity = transpose(u, true) * u;
+            Matz v(bands, bands, librpa_int::MAJOR::COL);
+            for (int i = 0; i < bands; ++i)
+                for (int j = 0; j < bands; ++j) v(i, j) = velocity[spin][k][1](i, j);
+            const Matz expected = transpose(u, true) * v * u;
+            for (int i = 0; i < bands; ++i)
+            {
+                if (i > 0)
+                    assert(live.get_eigenvals()[spin](k, i - 1) <= live.get_eigenvals()[spin](k, i));
+                for (int j = 0; j < bands; ++j)
+                {
+                    assert_close(identity(i, j), i == j ? 1.0 : 0.0);
+                    assert_close(diagonal(i, j), i == j ? live.get_eigenvals()[spin](k, i) : 0.0,
+                                 1.0e-11);
+                    assert_close(recovered.at(spin).at(k)(i, j), u(i, j));
+                    assert_close(rotated[spin][k][1](i, j), expected(i, j), 1.0e-11);
+                }
+            }
+        }
+
+    // A non-Hermitian element on one rank stops all ranks.
+    hamiltonian[1][4](30, 2) += 1.0e-3;
+    assert(throws([&] { diagonalize_in_reference_basis(live, reference, hamiltonian); }));
+    // So does a missing block.
+    const DistributedStates states(reference);
+    MeanField missing = states.distribute(reference);
+    if (states.layout.grid.owns_kpoint(3)) missing.get_eigenvectors()[1][0].erase(3);
+    auto local = states.distribute(velocity);
+    assert(throws(
+        [&]
+        {
+            librpa_int::qsgw::align_velocity_to_reference(
+                states.layout, missing, states.distribute(reference), local);
+        }));
+}
+
+// Zero diagonal, and an error for a velocity that is not Hermitian.
+void test_interband_preparation()
+{
+    const DistributedStates states(3, 5, 5);
+    VelocityMatrix velocity;
+    initialize_velocity_matrix(velocity, 1, 3, 5);
+    for (auto& by_axis : velocity[0])
+        for (auto& v : by_axis)
+            for (int i = 0; i < 5; ++i)
+                for (int j = 0; j < 5; ++j) v(i, j) = cplxdb(1.0 + i + j, 0.5 * (i - j));
+    auto local = states.distribute(velocity);
+    librpa_int::qsgw::prepare_interband_velocity(states.layout, local);
+    for (auto& by_axis : velocity[0])
+        for (auto& v : by_axis)
+            for (int i = 0; i < 5; ++i) v(i, i) = 0.0;
+    assert_velocity_equal(states.collect(local), velocity);
+    velocity[0][2][1](4, 0) += 1.0e-3;
+    local = states.distribute(velocity);
+    assert(throws([&] { librpa_int::qsgw::prepare_interband_velocity(states.layout, local); }));
 }
 
 void test_rectangular_reference_frame_preserves_saved_rotation()
@@ -382,7 +519,7 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
         const int components = aos * spinors;
         MeanField reference(1, 1, 2, aos, spinors);
         // Full row rank without assuming orthonormal AO coordinates.
-        Matz rows(2, components, librpa_int::MAJOR::ROW);
+        Matz rows(2, components, librpa_int::MAJOR::COL);
         rows(0, 0) = 1.2;
         rows(0, 1) = cplxdb(0.2, 0.3);
         rows(1, 0) = cplxdb(-0.1, 0.4);
@@ -397,12 +534,12 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
             reference.get_eigenvectors()[0][spinor][0] = block;
         }
         const MeanField before = reference;
-        const auto initial = librpa_int::qsgw::reference_basis_rotation(reference, reference);
+        const auto initial = reference_basis_rotation(reference, reference);
         for (int i = 0; i < 2; ++i)
             for (int j = 0; j < 2; ++j) assert_close(initial.at(0).at(0)(i, j), i == j ? 1.0 : 0.0);
 
         SpinKMatrixMap hamiltonian;
-        Matz h(2, 2, librpa_int::MAJOR::ROW);
+        Matz h(2, 2, librpa_int::MAJOR::COL);
         h(0, 0) = -0.5;
         h(1, 1) = 0.7;
         h(0, 1) = cplxdb(0.2, -0.3);
@@ -418,11 +555,11 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
                 for (int ao = 0; ao < aos; ++ao) block(band, ao) *= phases[band];
         }
         const auto saved = live;
-        const auto rotation = librpa_int::qsgw::reference_basis_rotation(live, reference);
+        const auto rotation = reference_basis_rotation(live, reference);
         const auto& u = rotation.at(0).at(0);
         for (int i = 0; i < 2; ++i)
             for (int j = 0; j < 2; ++j)
-                assert_close(u(i, j), diagonalization.unitary.at(0).at(0)(i, j) * phases[j]);
+                assert_close(u(i, j), diagonalization.at(0).at(0)(i, j) * phases[j]);
         const auto reconstructed = transpose(u, false) * rows;
         const auto actual = collect_wfc_rows(live);
         for (int i = 0; i < 2; ++i)
@@ -439,12 +576,17 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    test_scoped_reference_eigenvectors_restores_live_state();
-    test_fixed_reference_updates_live_wfc_from_mf0_each_iteration();
-    test_rectangular_reference_frame_preserves_saved_rotation();
-    test_velocity_basis_unitary_is_aligned_to_fixed_reference();
-    std::cout << "test_qsgw_fixed_basis: all tests passed\n";
-    return 0;
+    return librpa_test::run_mpi_test(
+        argc, argv,
+        []
+        {
+            test_scoped_reference_eigenvectors_restores_live_state();
+            test_fixed_reference_updates_live_wfc_from_mf0_each_iteration();
+            test_rectangular_reference_frame_preserves_saved_rotation();
+            test_velocity_basis_unitary_is_aligned_to_fixed_reference();
+            test_distributed_diagonalization_and_velocity_rotation();
+            test_interband_preparation();
+        });
 }

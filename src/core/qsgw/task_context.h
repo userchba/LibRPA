@@ -39,7 +39,12 @@ struct TaskContext
     PeriodicBoundaryData& pbc;
     SymmetryContext& symmetry_context;
     TFGrids& tfg;
-    velocity_matrix_t& velocity_matrix;
+    // k-point groups and AO x state layouts of mf and mf_band.
+    KPointBlacsParallelContext& scfk_blacs_ctxt;
+    ArrayDesc& desc_wfc_kb;
+    KPointBlacsParallelContext& bandk_blacs_ctxt;
+    ArrayDesc& desc_band_wfc_kb;
+    DistributedVelocity& native_velocity;
 
     const AtomicBasis& basis_aux;
     const AtomicBasis& basis_aux_shrink;
@@ -48,6 +53,9 @@ struct TaskContext
     std::function<std::vector<Matz>()> build_hartree_density;
 
     std::function<void()> invalidate_compute_objects;
+    // Move the wave functions of mf and mf_band to their k-point groups.
+    std::function<void()> distribute_eigenvectors, distribute_band_eigenvectors;
+    // Set the size of mf and its layout. The caller stores the local blocks.
     std::function<void(int, int, int, int, int)> initialize_scf_dimension;
     std::function<void(const LibrpaOptions&)> initialize_tfgrids;
     std::function<void(const LibrpaOptions&, bool)> initialize_headwing;

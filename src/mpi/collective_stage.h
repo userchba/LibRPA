@@ -41,4 +41,16 @@ void collective_all_stage(const MpiCommHandler &comm, const std::string &label,
     }
 }
 
+// The same for an operation of the root rank.
+template <typename Function>
+void collective_root_stage(const MpiCommHandler &comm, const std::string &label,
+                           Function &&operation)
+{
+    collective_all_stage(comm, label,
+                         [&]
+                         {
+                             if (comm.is_root()) operation();
+                         });
+}
+
 }  // namespace librpa_int

@@ -603,7 +603,7 @@ void librpa_reset_band_data(LibrpaHandler* h);
 /** QSGW Vxc and native-operator input. Complex values are interleaved
  * [real,imag]; square matrix storage follows row_major (zero: column major,
  * one: row major). Spin and k-point indices are zero based; energies are Hartree.
- * Buffers are supplied on handler rank zero and copied by librpa_set_qsgw_input.
+ * librpa_set_qsgw_input copies all buffers.
  */
 typedef struct
 {
@@ -622,10 +622,17 @@ typedef struct
 } LibrpaQsgwLriBlock;
 typedef struct
 {
+    /** The Vxc matrices of this rank. Each spin and k point is on exactly one
+     * rank, and any rank can supply it. */
     int n_vxc, n_vxc_band;
     const LibrpaQsgwMatrix *vxc, *vxc_band;
     int vxc_in_ao_basis;
-    const LibrpaNativeVelocityInput* native_operators;
+    /** This rank's share of S, r and the DFT H, for the current-HR velocity and
+     * the Hamiltonian export. All ranks supply it, or none. An entry with the
+     * value zero declares an R block without nonzeros, which the export keeps.
+     * The strict-2D values of this member are not used. */
+    const LibrpaDistributedVelocityInput* native_operators;
+    /** The next members are read on handler rank zero. */
     double inplane_area_bohr2, auxiliary_monopole_norm_squared;
     /** Optional dedicated bare q=0 auxiliary Coulomb metric, in Hartree.
      * Full row-major interleaved complex matrix, copied from root. Supplying
@@ -639,8 +646,8 @@ typedef struct
     const LibrpaQsgwLriBlock* hartree_lri_blocks;
 } LibrpaQsgwInput;
 
-/** Collective. Vxc and native operators are supplied on root; ignored elsewhere. */
-void librpa_set_qsgw_input(LibrpaQsgwTask*, const LibrpaQsgwInput* root_input);
+/** Collective. Every rank passes its own input. vxc_in_ao_basis is equal on all ranks. */
+void librpa_set_qsgw_input(LibrpaQsgwTask*, const LibrpaQsgwInput* local_input);
 
     /** Numerical cRPA input. Strings and arrays remain owned by the caller.
      * Initialize with librpa_init_crpa_input before assigning fields. All input

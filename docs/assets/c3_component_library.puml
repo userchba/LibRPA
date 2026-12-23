@@ -30,7 +30,7 @@ Container_Boundary(lib, "LibRPA library") {
   Component(instances, "Instance management")
   ' src/api/compute_*.cpp, dataset_helper.cpp, options.cpp
   Component(compute, "Calculation control", "", "Applies runtime options, prepares calculations, calls kernels and retrieves results")
-  ' src/core/{chi0,epsilon,dielecmodel,headwing_velocity,native_velocity,sternheimer_rpa}*: response
+  ' src/core/{chi0,epsilon,dielecmodel,native_velocity,sternheimer_rpa}*: response
   ' src/core/{exx,gw,hartree,pair_density_vertex}*: self-energy and potentials
   ' src/core/{ri,coulmat,orbital_weights,qpoint_*,utils_complexmatrix}*: RI, Coulomb and helpers
   ' src/core/{qsgw/,crpa*,correlated_subspace}*: QSGW and cRPA workflows

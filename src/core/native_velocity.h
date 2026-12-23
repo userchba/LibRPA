@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <functional>
+#include <vector>
 
 #include "../mpi/base_mpi.h"
 #include "../mpi/kpoint_blacs_parallel_context.h"
@@ -19,7 +21,12 @@ struct NativeVelocityResult
     std::array<double, 4> residuals{};
 };
 
-//! Differentiate H(R), S(R) and r(R) in the loaded full-mesh SCF eigenframe.
+//! Part of H that is not in the sparse input. Return it, or its derivative along one
+//! Cartesian axis, for the k point of each group, as BlochOperator::sum does.
+using HamiltonianCorrection =
+    std::function<Matz(int spin, const std::vector<int> &kpoints, int derivative)>;
+
+//! Differentiate H(R), S(R) and r(R) in the eigenframe of mf on the full mesh.
 //!
 //! Input nonzeros can be on any rank. The Bloch sums, the projection and the
 //! result are block-cyclic, and the input stays sparse. kpoint_groups selects
@@ -32,5 +39,6 @@ NativeVelocityResult build_native_velocity(const MeanField &mf, const PeriodicBo
                                            const KPointBlacsParallelContext *kpoint_groups,
                                            const ArrayDesc *desc_wfc,
                                            const LibrpaDistributedVelocityInput &local_input,
-                                           bool all_pairs = false);
+                                           bool all_pairs = false,
+                                           const HamiltonianCorrection &correction = {});
 }  // namespace librpa_int

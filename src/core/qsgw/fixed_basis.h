@@ -1,10 +1,9 @@
 #pragma once
 
 #include <map>
-#include <vector>
+#include <string>
 
-#include "../../math/complexmatrix.h"
-#include "../../mpi/base_mpi.h"
+#include "../dielecmodel.h"
 #include "../meanfield.h"
 #include "matrix_map.h"
 
@@ -12,9 +11,6 @@ namespace librpa_int
 {
 namespace qsgw
 {
-
-using VelocityMatrix =
-    std::vector<std::vector<std::vector<ComplexMatrix>>>;
 
 using MeanFieldEigenvectorMap =
     std::map<int, std::map<int, std::map<int, ComplexMatrix>>>;
@@ -41,48 +37,31 @@ private:
     MeanFieldEigenvectorMap live_eigenvectors_;
 };
 
-struct FixedBasisDiagonalizationResult
-{
-    SpinKMatrixMap unitary;
-};
-
-struct VelocityBasisAlignmentResult
-{
-    double maximum_relative_wfc_residual = 0.0;
-    double maximum_unitarity_residual = 0.0;
-    double maximum_raw_relative_wfc_residual = 0.0;
-    double maximum_raw_unitarity_residual = 0.0;
-    double maximum_unitary_projection_correction = 0.0;
-    double maximum_basis_inverse_residual = 0.0;
-    double maximum_basis_condition_estimate = 0.0;
-    double maximum_transform_deviation_from_identity = 0.0;
-};
+// The next functions are collective in the world grid of layout.
 
 // Validate Hermitian off-diagonal entries and zero the intraband diagonal.
 // The caller decides whether this preparation matches its input convention.
-void prepare_interband_velocity(VelocityMatrix& velocity, const MeanField& reference);
+void prepare_interband_velocity(const StateLayout& layout, DistributedVelocity& velocity);
 
-VelocityBasisAlignmentResult align_velocity_to_reference_wfc(
-    const MeanField& velocity_basis,
-    const MeanField& reference,
-    VelocityMatrix& velocity,
-    double relative_tolerance = 1.0e-8);
+// Express the velocity of the states C in the states C U: v' = U^dagger v U.
+void rotate_velocity(const StateLayout& layout, const SpinKMatrixMap& unitary,
+                     DistributedVelocity& velocity);
 
-VelocityBasisAlignmentResult align_distributed_velocity_to_reference_wfc(
-    const MeanField& velocity_basis,
-    const MeanField& reference,
-    VelocityMatrix& velocity,
-    const MpiCommHandler& communicator,
-    double relative_tolerance = 1.0e-8);
+// Express a velocity of the states of source in the states of reference.
+void align_velocity_to_reference(const StateLayout& layout, const MeanField& source,
+                                 const MeanField& reference, DistributedVelocity& velocity);
 
-FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
-    MeanField& live,
-    const MeanField& reference,
-    const SpinKMatrixMap& hamiltonian);
+// Set the live eigenpairs C_live = C_reference U and return U. ScaLAPACK is used
+// unless eigensolver is "elpa".
+SpinKMatrixMap diagonalize_in_reference_basis(const StateLayout& layout, MeanField& live,
+                                              const MeanField& reference,
+                                              const SpinKMatrixMap& hamiltonian,
+                                              const std::string& eigensolver = "scalapack");
 
 // Recover C_live = C_reference U from saved eigenvectors, including the
 // checkpoint's phases/degenerate-block gauge, without diagonalizing again.
-SpinKMatrixMap reference_basis_rotation(const MeanField& live, const MeanField& reference);
+SpinKMatrixMap reference_basis_rotation(const StateLayout& layout, const MeanField& live,
+                                        const MeanField& reference);
 
 } // namespace qsgw
 } // namespace librpa_int

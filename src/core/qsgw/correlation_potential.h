@@ -1,11 +1,10 @@
 #pragma once
 
-#include <map>
 #include <vector>
 
-#include "../../math/matrix_m.h"
 #include "../meanfield.h"
 #include "librpa_enums.h"
+#include "matrix_map.h"
 
 namespace librpa_int
 {
@@ -30,12 +29,13 @@ struct CorrelationPotentialSettings
     std::vector<cplxdb> resample_imagfreqs;
 };
 
-Matz build_qsgw_correlation_potential(
+// Static Hermitian potential from the imaginary-axis self-energy of all k points.
+// Collective in the world grid of layout.
+SpinKMatrixMap build_qsgw_correlation_potential(
+    const StateLayout& layout,
     const MeanField& meanfield,
     const std::vector<double>& source_frequencies,
-    const std::map<double, Matz>& sigma_imaginary_axis,
-    int spin,
-    int kpoint,
+    const SpinKFrequencyMatrixMap& sigma_imaginary_axis,
     const CorrelationPotentialSettings& settings = {});
 
 } // namespace qsgw

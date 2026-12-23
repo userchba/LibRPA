@@ -98,8 +98,11 @@ void read_velocity_abacus(const std::string &dir_path, const std::string &file_p
                           librpa_int::DistributedVelocity &velocity);
 void read_velocity_aims(const std::string &file_path, const std::string &file_prefix,
                         librpa_int::DistributedVelocity &velocity);
+//! all_pairs keeps v(n,m) for all band pairs. QSGW needs them, because it rotates the
+//! states and changes their occupations.
 void read_headwing_input(const string &dir_path, bool need_wing,
-                         const std::vector<double> *frequencies_override = nullptr);
+                         const std::vector<double> *frequencies_override = nullptr,
+                         bool all_pairs = false);
 
 void read_ri_shrink(const string &dir_path);
 

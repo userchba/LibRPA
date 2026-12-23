@@ -359,7 +359,9 @@ endif()
 
 # QSGW controls exercise fixed-reference state updates and their MPI ownership.
 foreach(target
+    test_qsgw_checkpoint
     test_qsgw_fixed_basis
+    test_qsgw_headwing_velocity
     test_qsgw_effective_hamiltonian
     test_qsgw_occupation
     test_qsgw_convergence
@@ -367,8 +369,21 @@ foreach(target
     test_qsgw_symmetry_validation)
   config_test(${target} 1)
 endforeach()
-config_test(test_qsgw_fixed_basis_mpi 4)
-config_test(test_qsgw_distributed_matrix 4)
+# The state matrices are block-cyclic in one or in several k-point groups.
+foreach(target
+    test_qsgw_correlation_potential
+    test_qsgw_checkpoint
+    test_qsgw_fixed_basis
+    test_qsgw_headwing_velocity
+    test_qsgw_effective_hamiltonian
+    test_qsgw_hamiltonian_cut
+    test_qsgw_symmetry_validation)
+  foreach(np 4 6)
+    add_test(NAME ${target}_np${np} COMMAND mpirun -np ${np} $<TARGET_FILE:${target}>)
+    set_tests_properties(${target}_np${np} PROPERTIES PROCESSORS ${np} TIMEOUT 120
+      ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+  endforeach()
+endforeach()
 
 if(LIBRPA_USE_LIBRI)
   config_test(test_crpa_window_input 1)

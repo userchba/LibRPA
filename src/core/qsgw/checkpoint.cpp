@@ -1,17 +1,19 @@
 #include "checkpoint.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <stdexcept>
+#include <vector>
 
-#include "../../io/fs.h"
-#include "../../utils/constants.h"
+#include "../../mpi/collective_stage.h"
 namespace librpa_int::qsgw
 {
-// Checkpoint serialization belongs to the numerical task.
+namespace
+{
 constexpr char CHECKPOINT_MAGIC[] = "LIBRPA_QSGW";
 constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
@@ -25,43 +27,121 @@ void put(std::ostream& output, const T& value)
     output.write(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
-template <typename T>
-T get(std::istream& input)
+void put(std::ostream& output, const cplxdb* values, const std::size_t count)
 {
-    T value{};
-    input.read(reinterpret_cast<char*>(&value), sizeof(T));
-    if (!input) throw std::runtime_error("Truncated QSGW checkpoint");
-    return value;
+    output.write(reinterpret_cast<const char*>(values), count * sizeof(cplxdb));
 }
 
-double get_real(std::istream& input)
+// Reads on rank 0 only. The first error stops all further reads and stays
+// recorded, so every rank can follow the same sequence of collective calls
+// until the next agree(). Other ranks get zeros and never fail.
+class Reader
 {
-    const double value = get<double>(input);
-    if (!std::isfinite(value)) throw std::runtime_error("Non-finite QSGW checkpoint value");
-    return value;
+public:
+    // Input data are equal in every run. Matrices that a run derives from its input
+    // have roundoff that depends on the process grid.
+    static constexpr double INPUT_TOLERANCE = 1.0e-12;
+    static constexpr double DERIVED_TOLERANCE = 1.0e-8;
+
+    Reader(const std::string& filename, const MpiCommHandler& comm) : comm_(comm)
+    {
+        if (!comm.is_root()) return;
+        input_.open(filename, std::ios::binary);
+        if (!input_) fail("Cannot read QSGW checkpoint: " + filename);
+    }
+
+    bool active() const { return comm_.is_root() && error_.empty(); }
+    void fail(const std::string& message)
+    {
+        if (active()) error_ = message;
+    }
+    void require(const bool condition, const std::string& message)
+    {
+        if (!condition) fail(message);
+    }
+    // Collective. Throw the recorded error on all ranks.
+    void agree(const std::string& label)
+    {
+        collective_all_stage(comm_, "QSGW checkpoint " + label,
+                             [&]
+                             {
+                                 if (!error_.empty()) throw std::runtime_error(error_);
+                             });
+    }
+
+    void read(void* target, const std::size_t bytes)
+    {
+        if (!active()) return;
+        input_.read(static_cast<char*>(target), static_cast<std::streamsize>(bytes));
+        require(static_cast<bool>(input_), "Truncated QSGW checkpoint");
+    }
+    template <typename T>
+    T get()
+    {
+        T value{};
+        read(&value, sizeof(T));
+        return value;
+    }
+    double get_real()
+    {
+        const double value = get<double>();
+        require(std::isfinite(value), "Non-finite QSGW checkpoint value");
+        return value;
+    }
+    void get(cplxdb* values, const std::size_t count)
+    {
+        read(values, count * sizeof(cplxdb));
+        if (active() && !std::all_of(values, values + count,
+                                     [](const cplxdb& value) {
+                                         return std::isfinite(value.real()) &&
+                                                std::isfinite(value.imag());
+                                     }))
+            fail("Non-finite QSGW checkpoint value");
+    }
+
+    void compare(const double saved, const double expected,
+                 const double tolerance = INPUT_TOLERANCE)
+    {
+        require(std::isfinite(expected) && std::abs(saved - expected) <= tolerance,
+                "QSGW checkpoint reference or update settings differ from the input");
+    }
+    void expect(const double expected) { compare(get_real(), expected); }
+    void expect(const cplxdb* expected, const std::size_t count,
+                const double tolerance = INPUT_TOLERANCE)
+    {
+        std::vector<cplxdb> saved(active() ? count : 0);
+        get(saved.data(), saved.size());
+        for (std::size_t i = 0; i < saved.size() && active(); ++i)
+        {
+            compare(saved[i].real(), expected[i].real(), tolerance);
+            compare(saved[i].imag(), expected[i].imag(), tolerance);
+        }
+    }
+    void expect_integer(const std::int32_t expected) { compare(get<std::int32_t>(), expected); }
+    bool at_end() { return !active() || input_.peek() == std::char_traits<char>::eof(); }
+
+private:
+    const MpiCommHandler& comm_;
+    std::ifstream input_;
+    std::string error_;
+};
+
+// m x n where needed, and an empty matrix elsewhere.
+Matz allocate_if(const bool needed, const int m, const int n, const MAJOR major)
+{
+    return needed ? Matz(m, n, major) : Matz(0, 0, major);
 }
 
-void put_complex(std::ostream& output, const cplxdb value)
+// The file has row-major matrices, and gather gives column-major ones.
+Matz gather_rows(const StateLayout& layout, const SpinKMatrixMap& matrices, const int spin,
+                 const int k)
 {
-    put(output, value.real());
-    put(output, value.imag());
+    Matz matrix = layout.gather(matrices, spin, k);
+    matrix.swap_to_row_major();
+    return matrix;
 }
 
-cplxdb get_complex(std::istream& input)
-{
-    const double real = get_real(input);
-    const double imaginary = get_real(input);
-    return {real, imaginary};
-}
-
-void require_equal(const double saved, const double expected)
-{
-    if (!std::isfinite(expected) || std::abs(saved - expected) > 1.0e-12)
-        throw std::runtime_error(
-            "QSGW checkpoint reference or update settings differ from the input");
-}
-
-void write_meanfield(std::ostream& output, const MeanField& meanfield)
+void write_meanfield(std::ostream& output, const StateLayout& layout, const MeanField& meanfield)
 {
     for (const int count :
          {meanfield.get_n_spins(), meanfield.get_n_kpoints(), meanfield.get_n_bands(),
@@ -79,97 +159,115 @@ void write_meanfield(std::ostream& output, const MeanField& meanfield)
         for (int spinor = 0; spinor < meanfield.get_n_spinor(); ++spinor)
             for (int k = 0; k < meanfield.get_n_kpoints(); ++k)
             {
-                const auto& wfc = meanfield.get_eigenvectors().at(spin).at(spinor).at(k);
-                if (wfc.nr != meanfield.get_n_bands() || wfc.nc != meanfield.get_n_aos())
-                    throw std::runtime_error("QSGW checkpoint requires replicated wavefunctions");
-                for (int i = 0; i < wfc.size; ++i) put_complex(output, wfc.c[i]);
+                const Matz wfc = layout.gather(meanfield, spin, spinor, k);
+                put(output, wfc.ptr(), wfc.size());
             }
     }
 }
 
-// Shapes are checked against native inputs before any checkpoint allocation.
-MeanField read_meanfield(std::istream& input, const MeanField& reference)
+// The dimensions are compared before any other data of the block is read.
+void check_dimensions(Reader& input, const MeanField& reference)
 {
     for (const int count :
          {reference.get_n_spins(), reference.get_n_kpoints(), reference.get_n_bands(),
           reference.get_n_aos(), reference.get_n_spinor()})
-        if (get<std::int32_t>(input) != count)
-            throw std::runtime_error("QSGW checkpoint mean-field dimensions differ from the input");
+        input.require(input.get<std::int32_t>() == count,
+                      "QSGW checkpoint mean-field dimensions differ from the input");
+}
+
+MeanField read_meanfield(Reader& input, const StateLayout& layout, const MeanField& reference)
+{
+    check_dimensions(input, reference);
     MeanField result = reference;
-    result.get_efermi() = get_real(input);
+    result.get_efermi() = input.get_real();
     for (int spin = 0; spin < result.get_n_spins(); ++spin)
     {
+        auto &energies = result.get_eigenvals()[spin], &weights = result.get_weight()[spin];
         for (int k = 0; k < result.get_n_kpoints(); ++k)
             for (int band = 0; band < result.get_n_bands(); ++band)
             {
-                result.get_eigenvals()[spin](k, band) = get_real(input);
-                result.get_weight()[spin](k, band) = get_real(input);
+                energies(k, band) = input.get_real();
+                weights(k, band) = input.get_real();
             }
+        for (auto* values : {&energies, &weights}) layout.comm().bcast(values->c, values->size, 0);
         for (int spinor = 0; spinor < result.get_n_spinor(); ++spinor)
             for (int k = 0; k < result.get_n_kpoints(); ++k)
             {
-                auto& wfc = result.get_eigenvectors().at(spin).at(spinor).at(k);
-                for (int i = 0; i < wfc.size; ++i) wfc.c[i] = get_complex(input);
+                Matz full = allocate_if(layout.comm().is_root(), layout.wfc.m(), layout.wfc.n(),
+                                        MAJOR::COL);
+                input.get(full.ptr(), full.size());
+                auto& by_k = result.get_eigenvectors().at(spin).at(spinor);
+                layout.scatter(full.ptr(), 0,
+                               layout.grid.owns_kpoint(k) ? by_k.at(k).c : nullptr, layout.wfc, k);
             }
     }
+    layout.comm().bcast(&result.get_efermi(), 1, 0);
     return result;
 }
 
-void compare_meanfield(const MeanField& saved, const MeanField& reference)
+void check_meanfield(Reader& input, const StateLayout& layout, const MeanField& reference)
 {
-    require_equal(saved.get_efermi(), reference.get_efermi());
+    check_dimensions(input, reference);
+    input.expect(reference.get_efermi());
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
     {
         for (int k = 0; k < reference.get_n_kpoints(); ++k)
             for (int band = 0; band < reference.get_n_bands(); ++band)
             {
-                require_equal(saved.get_eigenvals()[spin](k, band),
-                              reference.get_eigenvals()[spin](k, band));
-                require_equal(saved.get_weight()[spin](k, band),
-                              reference.get_weight()[spin](k, band));
+                input.expect(reference.get_eigenvals()[spin](k, band));
+                input.expect(reference.get_weight()[spin](k, band));
             }
         for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
             for (int k = 0; k < reference.get_n_kpoints(); ++k)
             {
-                const auto& expected = reference.get_eigenvectors().at(spin).at(spinor).at(k);
-                const auto& actual = saved.get_eigenvectors().at(spin).at(spinor).at(k);
-                for (int i = 0; i < expected.size; ++i)
-                {
-                    require_equal(actual.c[i].real(), expected.c[i].real());
-                    require_equal(actual.c[i].imag(), expected.c[i].imag());
-                }
+                const Matz wfc = layout.gather(reference, spin, spinor, k);
+                input.expect(wfc.ptr(), wfc.size());
             }
     }
 }
 
-void write_matrices(std::ostream& output, const SpinKMatrixMap& matrices,
-                    const MeanField& reference)
+void write_matrices(std::ostream& output, const StateLayout& layout, const SpinKMatrixMap& matrices,
+                    const int n_spins)
 {
-    const int n = reference.get_n_bands();
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-        for (int k = 0; k < reference.get_n_kpoints(); ++k)
+    for (int spin = 0; spin < n_spins; ++spin)
+        for (int k = 0; k < layout.n_kpoints(); ++k)
         {
-            const auto& matrix = matrices.at(spin).at(k);
-            if (matrix.nr() != n || matrix.nc() != n)
-                throw std::runtime_error("Invalid QSGW checkpoint Hamiltonian dimensions");
-            for (int row = 0; row < n; ++row)
-                for (int col = 0; col < n; ++col) put_complex(output, matrix(row, col));
+            const Matz matrix = gather_rows(layout, matrices, spin, k);
+            put(output, matrix.ptr(), matrix.size());
         }
 }
 
-SpinKMatrixMap read_matrices(std::istream& input, const MeanField& reference)
+SpinKMatrixMap read_matrices(Reader& input, const StateLayout& layout, const int n_spins)
 {
     SpinKMatrixMap result;
-    const int n = reference.get_n_bands();
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-        for (int k = 0; k < reference.get_n_kpoints(); ++k)
+    const int n = layout.n_states();
+    for (int spin = 0; spin < n_spins; ++spin)
+    {
+        result[spin];
+        for (int k = 0; k < layout.n_kpoints(); ++k)
         {
-            Matz matrix(n, n, MAJOR::ROW);
-            for (int row = 0; row < n; ++row)
-                for (int col = 0; col < n; ++col) matrix(row, col) = get_complex(input);
-            result[spin].emplace(k, std::move(matrix));
+            const bool local_k = layout.grid.owns_kpoint(k);
+            Matz full = allocate_if(layout.comm().is_root(), n, n, MAJOR::ROW);
+            input.get(full.ptr(), full.size());
+            full.swap_to_col_major();
+            Matz local =
+                allocate_if(local_k, layout.states.m_loc(), layout.states.n_loc(), MAJOR::COL);
+            layout.scatter(full.ptr(), 0, local.ptr(), layout.states, k);
+            if (local_k) result[spin][k] = std::move(local);
         }
+    }
     return result;
+}
+
+void check_vxc(Reader& input, const StateLayout& layout, const SpinKMatrixMap& vxc,
+               const int n_spins)
+{
+    for (int spin = 0; spin < n_spins; ++spin)
+        for (int k = 0; k < layout.n_kpoints(); ++k)
+        {
+            const Matz matrix = gather_rows(layout, vxc, spin, k);
+            input.expect(matrix.ptr(), matrix.size(), Reader::DERIVED_TOLERANCE);
+        }
 }
 
 bool live_velocity_checkpoint(const CheckpointContext& context)
@@ -182,150 +280,171 @@ bool native_velocity_checkpoint(const CheckpointContext& context)
     return live_velocity_checkpoint(context) && context.velocity_mode == "current_hr";
 }
 
-bool shifted_cut_checkpoint(const CheckpointContext& context)
+bool hartree_checkpoint(const CheckpointContext& context)
 {
-    if (context.cut_mode != 0 && context.cut_mode != 1)
-        throw std::runtime_error("QSGW checkpoint cut mode must be 0 or 1");
-    return context.cut_mode == 1;
+    return context.hartree_coulomb_q0 != nullptr;
 }
 
+// Collective. After it, the writer has nothing left to throw between two gathers.
+void check_input(const CheckpointContext& context)
+{
+    const auto require = [](const bool condition, const char* message)
+    {
+        if (!condition) throw std::runtime_error(message);
+    };
+    collective_all_stage(
+        context.layout.comm(), "QSGW checkpoint input",
+        [&]
+        {
+            const int n_spins = context.reference.get_n_spins();
+            context.layout.check(context.reference, "QSGW checkpoint reference");
+            context.layout.check(context.dft_vxc, n_spins, "QSGW checkpoint Vxc");
+            require((context.band_layout != nullptr) == (context.band_reference != nullptr),
+                    "Incomplete QSGW band checkpoint context");
+            if (context.band_reference)
+            {
+                context.band_layout->check(*context.band_reference, "QSGW checkpoint band");
+                context.band_layout->check(context.dft_vxc_band,
+                                           context.band_reference->get_n_spins(),
+                                           "QSGW checkpoint band Vxc");
+            }
+            require(context.cut_mode == 0 || context.cut_mode == 1,
+                    "QSGW checkpoint cut mode must be 0 or 1");
+            require((context.hartree_coulomb_q0 != nullptr) == (context.hartree_cs_raw != nullptr),
+                    "Incomplete QSGW Hartree checkpoint context");
+#ifndef LIBRPA_USE_LIBRI
+            require(!hartree_checkpoint(context), "Hartree checkpoint requires LibRI");
+#endif
+            if (!live_velocity_checkpoint(context)) return;
+            if (native_velocity_checkpoint(context))
+            {
+                require(context.native_operators && context.velocity_period &&
+                            context.velocity_lattice,
+                        "Missing current-HR checkpoint operators or geometry");
+                const auto& operators = *context.native_operators;
+                require(operators.dimension ==
+                                context.reference.get_n_aos() * context.reference.get_n_spinor() &&
+                            static_cast<int>(operators.hamiltonian.size()) == n_spins,
+                        "QSGW current-HR checkpoint requires one native DFT Hamiltonian per spin "
+                        "channel");
+                for (const auto& hamiltonian : operators.hamiltonian)
+                    require(!hamiltonian.translations.empty(),
+                            "Missing native DFT Hamiltonian in QSGW current-HR checkpoint");
+                return;
+            }
+            require(context.velocity_mode == "rotate_reference",
+                    "Unsupported QSGW checkpoint velocity convention");
+            require(context.reference_velocity && !context.reference_velocity->empty() &&
+                        context.reference_velocity->n_lower == context.layout.n_states(),
+                    "Missing reference velocity for QSGW checkpoint");
+        });
+}
+
+// Codes of the velocity convention in the file: 1 for current_hr, 2 for rotate_reference.
+// HWV2 binds current-HR velocities to the method-2 native DFT baseline.
+// Reference rotation retains its existing HWV1 numerical contract.
 int velocity_mode_code(const CheckpointContext& context)
 {
-    if (context.velocity_mode == "current_hr") return 1;
-    if (context.velocity_mode == "rotate_reference") return 2;
-    throw std::runtime_error("Unsupported QSGW checkpoint velocity convention");
+    return native_velocity_checkpoint(context) ? 1 : 2;
+}
+std::uint32_t velocity_tag(const CheckpointContext& context)
+{
+    return native_velocity_checkpoint(context) ? NATIVE_VELOCITY_TAG : REFERENCE_VELOCITY_TAG;
 }
 
-void require_native_velocity_context(const CheckpointContext& context)
+std::array<double, 9> elements(const Matrix3& matrix)
 {
-    if (!context.ao_operators || !context.velocity_period || !context.velocity_lattice)
-        throw std::runtime_error("Missing current-HR checkpoint operators or geometry");
-    const auto& operators = *context.ao_operators;
-    if (operators.dimension != context.reference.get_n_aos() * context.reference.get_n_spinor() ||
-        operators.native_dft_hamiltonian.size() !=
-            static_cast<std::size_t>(context.reference.get_n_spins()))
-        throw std::runtime_error(
-            "QSGW current-HR checkpoint requires one native DFT Hamiltonian per spin channel");
-    for (const auto& blocks : operators.native_dft_hamiltonian)
-    {
-        if (blocks.empty())
-            throw std::runtime_error(
-                "Missing native DFT Hamiltonian in QSGW current-HR checkpoint");
-        for (const auto& [r, matrix] : blocks)
-        {
-            if (matrix.nr() != operators.dimension || matrix.nc() != operators.dimension)
-                throw std::runtime_error("Invalid native DFT checkpoint Hamiltonian dimensions");
-            for (int i = 0; i < matrix.nr(); ++i)
-                for (int j = 0; j < matrix.nc(); ++j)
-                    if (!std::isfinite(matrix(i, j).real()) || !std::isfinite(matrix(i, j).imag()))
-                        throw std::runtime_error("Non-finite native DFT checkpoint Hamiltonian");
-        }
-    }
+    return {matrix.e11, matrix.e12, matrix.e13, matrix.e21, matrix.e22,
+            matrix.e23, matrix.e31, matrix.e32, matrix.e33};
+}
+
+// A block is the transposed velocity in column-major storage. The gathered
+// memory is therefore v(upper, lower) in row-major order.
+Matz gather_velocity_rows(const CheckpointContext& context, const int spin, const int k,
+                          const int axis)
+{
+    const auto& velocity = *context.reference_velocity;
+    return context.layout.gather(velocity.blocks[spin][k][axis].c, velocity.pairs, k);
 }
 
 // Save the immutable numerical operators, not their filenames. A resumed run
 // must use the same map even if files move or keep their names but change.
 void write_velocity_context(std::ostream& output, const CheckpointContext& context)
 {
-    const int mode = velocity_mode_code(context);
-    // HWV2 binds current-HR velocities to the method-2 native DFT baseline.
-    // Reference rotation retains its existing HWV1 numerical contract.
-    put(output, mode == 1 ? NATIVE_VELOCITY_TAG : REFERENCE_VELOCITY_TAG);
-    put(output, std::int32_t(mode));
-    if (mode == 1)
+    put(output, velocity_tag(context));
+    put(output, std::int32_t(velocity_mode_code(context)));
+    if (native_velocity_checkpoint(context))
     {
-        require_native_velocity_context(context);
         const auto& period = *context.velocity_period;
         for (int value : {period.x, period.y, period.z}) put(output, std::int32_t(value));
-        const auto& lattice = *context.velocity_lattice;
-        for (double value : {lattice.e11, lattice.e12, lattice.e13, lattice.e21, lattice.e22,
-                             lattice.e23, lattice.e31, lattice.e32, lattice.e33})
-            put(output, value);
-        put(output, std::int32_t(context.ao_operators->dimension));
-        const auto write_localized = [&](const LocalizedMatrix& blocks)
+        for (double value : elements(*context.velocity_lattice)) put(output, value);
+        const auto& operators = *context.native_operators;
+        put(output, std::int32_t(operators.dimension));
+        const auto write_operator = [&](const SparseOperator& input)
         {
-            put(output, std::uint64_t(blocks.size()));
-            for (const auto& [r, matrix] : blocks)
+            put(output, std::uint64_t(input.translations.size()));
+            const BlockGather gather(input, operators.dimension, context.layout.comm());
+            for (const auto& r : input.translations)
             {
                 for (int value : {r.x, r.y, r.z}) put(output, std::int32_t(value));
-                for (int i = 0; i < matrix.nr(); ++i)
-                    for (int j = 0; j < matrix.nc(); ++j) put_complex(output, matrix(i, j));
+                const Matz block = gather(r);
+                put(output, block.ptr(), block.size());
             }
         };
-        write_localized(context.ao_operators->overlap);
-        for (const auto& blocks : context.ao_operators->position) write_localized(blocks);
-        const auto& native_h = context.ao_operators->native_dft_hamiltonian;
-        put(output, std::uint32_t(native_h.size()));
-        for (const auto& blocks : native_h) write_localized(blocks);
+        write_operator(operators.overlap);
+        for (const auto& position : operators.position) write_operator(position);
+        put(output, std::uint32_t(operators.hamiltonian.size()));
+        for (const auto& hamiltonian : operators.hamiltonian) write_operator(hamiltonian);
+        return;
     }
-    else
-    {
-        if (!context.reference_velocity)
-            throw std::runtime_error("Missing reference velocity for QSGW checkpoint");
-        for (const auto& by_k : *context.reference_velocity)
-            for (const auto& by_direction : by_k)
-                for (const auto& matrix : by_direction)
-                    for (int i = 0; i < matrix.size; ++i) put_complex(output, matrix.c[i]);
-    }
+    for (int spin = 0; spin < context.reference.get_n_spins(); ++spin)
+        for (int k = 0; k < context.layout.n_kpoints(); ++k)
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const Matz matrix = gather_velocity_rows(context, spin, k, axis);
+                put(output, matrix.ptr(), matrix.size());
+            }
 }
 
-void check_velocity_context(std::istream& input, const CheckpointContext& context)
+void check_velocity_context(Reader& input, const CheckpointContext& context)
 {
-    const int mode = velocity_mode_code(context);
-    const auto expected_marker = mode == 1 ? NATIVE_VELOCITY_TAG : REFERENCE_VELOCITY_TAG;
-    if (get<std::uint32_t>(input) != expected_marker || get<std::int32_t>(input) != mode)
-        throw std::runtime_error(
-            "QSGW checkpoint head/wing velocity convention differs from the input");
-    if (context.velocity_mode == "current_hr")
+    const bool same_tag = input.get<std::uint32_t>() == velocity_tag(context);
+    const bool same_mode = input.get<std::int32_t>() == velocity_mode_code(context);
+    input.require(same_tag && same_mode,
+                  "QSGW checkpoint head/wing velocity convention differs from the input");
+    if (native_velocity_checkpoint(context))
     {
-        require_native_velocity_context(context);
         const auto& period = *context.velocity_period;
-        for (int value : {period.x, period.y, period.z})
-            require_equal(get<std::int32_t>(input), value);
-        const auto& lattice = *context.velocity_lattice;
-        for (double value : {lattice.e11, lattice.e12, lattice.e13, lattice.e21, lattice.e22,
-                             lattice.e23, lattice.e31, lattice.e32, lattice.e33})
-            require_equal(get_real(input), value);
-        const int n = context.ao_operators->dimension;
-        require_equal(get<std::int32_t>(input), n);
-        const auto check_localized = [&](const LocalizedMatrix& blocks)
+        for (int value : {period.x, period.y, period.z}) input.expect_integer(value);
+        for (double value : elements(*context.velocity_lattice)) input.expect(value);
+        const auto& operators = *context.native_operators;
+        input.expect_integer(operators.dimension);
+        const auto check_operator = [&](const SparseOperator& expected)
         {
-            if (get<std::uint64_t>(input) != blocks.size())
-                throw std::runtime_error("QSGW checkpoint AO support differs from the input");
-            for (const auto& [r, matrix] : blocks)
+            input.require(input.get<std::uint64_t>() == expected.translations.size(),
+                          "QSGW checkpoint AO support differs from the input");
+            const BlockGather gather(expected, operators.dimension, context.layout.comm());
+            for (const auto& r : expected.translations)
             {
-                for (int value : {r.x, r.y, r.z}) require_equal(get<std::int32_t>(input), value);
-                for (int i = 0; i < n; ++i)
-                    for (int j = 0; j < n; ++j)
-                    {
-                        const auto value = get_complex(input);
-                        require_equal(value.real(), matrix(i, j).real());
-                        require_equal(value.imag(), matrix(i, j).imag());
-                    }
+                for (int value : {r.x, r.y, r.z}) input.expect_integer(value);
+                const Matz block = gather(r);
+                input.expect(block.ptr(), block.size());
             }
         };
-        check_localized(context.ao_operators->overlap);
-        for (const auto& blocks : context.ao_operators->position) check_localized(blocks);
-        const auto& native_h = context.ao_operators->native_dft_hamiltonian;
-        if (get<std::uint32_t>(input) != native_h.size())
-            throw std::runtime_error(
-                "QSGW checkpoint native DFT spin channels differ from the input");
-        for (const auto& blocks : native_h) check_localized(blocks);
+        check_operator(operators.overlap);
+        for (const auto& position : operators.position) check_operator(position);
+        input.require(input.get<std::uint32_t>() == operators.hamiltonian.size(),
+                      "QSGW checkpoint native DFT spin channels differ from the input");
+        for (const auto& hamiltonian : operators.hamiltonian) check_operator(hamiltonian);
+        return;
     }
-    else
-    {
-        if (!context.reference_velocity)
-            throw std::runtime_error("Missing reference velocity for QSGW checkpoint");
-        for (const auto& by_k : *context.reference_velocity)
-            for (const auto& by_direction : by_k)
-                for (const auto& matrix : by_direction)
-                    for (int i = 0; i < matrix.size; ++i)
-                    {
-                        const auto value = get_complex(input);
-                        require_equal(value.real(), matrix.c[i].real());
-                        require_equal(value.imag(), matrix.c[i].imag());
-                    }
-    }
+    for (int spin = 0; spin < context.reference.get_n_spins(); ++spin)
+        for (int k = 0; k < context.layout.n_kpoints(); ++k)
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const Matz matrix = gather_velocity_rows(context, spin, k, axis);
+                input.expect(matrix.ptr(), matrix.size(), Reader::DERIVED_TOLERANCE);
+            }
 }
 
 void write_context(std::ostream& output, const CheckpointContext& context)
@@ -346,65 +465,53 @@ void write_context(std::ostream& output, const CheckpointContext& context)
     }
     put(output, static_cast<std::int32_t>(context.k_weights.size()));
     for (const double weight : context.k_weights) put(output, weight);
-    write_meanfield(output, context.reference);
-    write_matrices(output, context.dft_vxc, context.reference);
-    if (context.band_reference)
+    const auto write_channel =
+        [&](const StateLayout& layout, const MeanField& reference, const SpinKMatrixMap& vxc)
     {
-        write_meanfield(output, *context.band_reference);
-        write_matrices(output, context.dft_vxc_band, *context.band_reference);
-    }
+        write_meanfield(output, layout, reference);
+        write_matrices(output, layout, vxc, reference.get_n_spins());
+    };
+    write_channel(context.layout, context.reference, context.dft_vxc);
+    if (context.band_reference)
+        write_channel(*context.band_layout, *context.band_reference, context.dft_vxc_band);
 }
 
-void check_context(std::istream& input, const CheckpointContext& context,
-                   const std::uint32_t version)
+void check_context(Reader& input, const CheckpointContext& context, const std::uint32_t version)
 {
-    if (get<std::int32_t>(input) != (context.band_reference != nullptr))
-        throw std::runtime_error("QSGW checkpoint task differs from the input");
+    input.require(input.get<std::int32_t>() == (context.band_reference != nullptr),
+                  "QSGW checkpoint task differs from the input");
     for (const int value :
          {context.cut_mode, context.unoccupied_keep, context.nfreq, context.head_mode})
-        require_equal(get<std::int32_t>(input), value);
-    require_equal(get_real(input), context.cut_shift_ha);
-    require_equal(get_real(input), context.mixing_beta);
+        input.expect_integer(value);
+    input.expect(context.cut_shift_ha);
+    input.expect(context.mixing_beta);
     // Fixed-mode files retain compatibility with version 1--3 checkpoints.
     // Mixer history belongs to the separate automatic-mixing implementation.
-    if (version >= 2 && get<std::int32_t>(input) != 0)
-        throw std::runtime_error("Automatic-mixing checkpoints require a mixer-aware build");
-    if (version >= 3 && get<std::int32_t>(input) != 0)
-        throw std::runtime_error("QSGW checkpoint requires an unsupported mixing metric");
+    if (version >= 2)
+        input.require(input.get<std::int32_t>() == 0,
+                      "Automatic-mixing checkpoints require a mixer-aware build");
+    if (version >= 3)
+        input.require(input.get<std::int32_t>() == 0,
+                      "QSGW checkpoint requires an unsupported mixing metric");
     for (const auto* points : {&context.kpoints, &context.band_kpoints})
     {
-        if (get<std::int32_t>(input) != static_cast<int>(points->size()))
-            throw std::runtime_error("QSGW checkpoint k-point count differs from the input");
+        input.require(input.get<std::int32_t>() == static_cast<int>(points->size()),
+                      "QSGW checkpoint k-point count differs from the input");
         for (const auto& point : *points)
-            for (const double value : {point.x, point.y, point.z})
-                require_equal(get_real(input), value);
+            for (const double value : {point.x, point.y, point.z}) input.expect(value);
     }
-    if (get<std::int32_t>(input) != static_cast<int>(context.k_weights.size()))
-        throw std::runtime_error("QSGW checkpoint k-weight count differs from the input");
-    for (const double weight : context.k_weights) require_equal(get_real(input), weight);
-    const auto check_channel = [&](const MeanField& reference, const SpinKMatrixMap& vxc)
+    input.require(input.get<std::int32_t>() == static_cast<int>(context.k_weights.size()),
+                  "QSGW checkpoint k-weight count differs from the input");
+    for (const double weight : context.k_weights) input.expect(weight);
+    const auto check_channel =
+        [&](const StateLayout& layout, const MeanField& reference, const SpinKMatrixMap& vxc)
     {
-        compare_meanfield(read_meanfield(input, reference), reference);
-        const auto saved_vxc = read_matrices(input, reference);
-        for (const auto& [spin, by_k] : saved_vxc)
-            for (const auto& [k, matrix] : by_k)
-                for (int row = 0; row < matrix.nr(); ++row)
-                    for (int col = 0; col < matrix.nc(); ++col)
-                    {
-                        const auto expected = vxc.at(spin).at(k)(row, col);
-                        require_equal(matrix(row, col).real(), expected.real());
-                        require_equal(matrix(row, col).imag(), expected.imag());
-                    }
+        check_meanfield(input, layout, reference);
+        check_vxc(input, layout, vxc, reference.get_n_spins());
     };
-    check_channel(context.reference, context.dft_vxc);
-    if (context.band_reference) check_channel(*context.band_reference, context.dft_vxc_band);
-}
-
-bool hartree_checkpoint(const CheckpointContext& context)
-{
-    if ((context.hartree_coulomb_q0 != nullptr) != (context.hartree_cs_raw != nullptr))
-        throw std::runtime_error("Incomplete QSGW Hartree checkpoint context");
-    return context.hartree_coulomb_q0 != nullptr;
+    check_channel(context.layout, context.reference, context.dft_vxc);
+    if (context.band_reference)
+        check_channel(*context.band_layout, *context.band_reference, context.dft_vxc_band);
 }
 
 // The image map is the geometric information actually used by Hartree path
@@ -439,7 +546,7 @@ void write_hartree_context(std::ostream& output, const CheckpointContext& contex
     const auto& v = *context.hartree_coulomb_q0;
     put(output, std::int32_t(v.nr()));
     for (int i = 0; i != v.nr(); ++i)
-        for (int j = 0; j != v.nc(); ++j) put_complex(output, v(i, j));
+        for (int j = 0; j != v.nc(); ++j) put(output, v(i, j));
     std::uint64_t count = 0;
     for (const auto& i : context.hartree_cs_raw->data_libri) count += i.second.size();
     put(output, count);
@@ -452,177 +559,203 @@ void write_hartree_context(std::ostream& output, const CheckpointContext& contex
             for (auto n : jr.second.shape) put(output, std::uint64_t(n));
             for (double value : *jr.second.data) put(output, value);
         }
-#else
-    throw std::runtime_error("Hartree checkpoint requires LibRI");
 #endif
 }
 
-void check_hartree_context(std::istream& input, const CheckpointContext& context)
+void check_hartree_context(Reader& input, const CheckpointContext& context)
 {
-    if (get<std::int32_t>(input) != context.hartree_bvk_remap)
-        throw std::runtime_error("QSGW checkpoint Hartree BvK convention differs");
+    input.require(input.get<std::int32_t>() == context.hartree_bvk_remap,
+                  "QSGW checkpoint Hartree BvK convention differs");
     const auto images = hartree_images(context);
-    if (get<std::uint64_t>(input) != images.size())
-        throw std::runtime_error("QSGW checkpoint Hartree BvK images differ");
+    input.require(input.get<std::uint64_t>() == images.size(),
+                  "QSGW checkpoint Hartree BvK images differ");
     for (const auto value : images)
-        if (get<std::int32_t>(input) != value)
-            throw std::runtime_error("QSGW checkpoint Hartree BvK images differ");
+        input.require(input.get<std::int32_t>() == value,
+                      "QSGW checkpoint Hartree BvK images differ");
 #ifdef LIBRPA_USE_LIBRI
-    if (get<std::uint32_t>(input) != HARTREE_TAG)
-        throw std::runtime_error(
-            "QSGW checkpoint Hartree kernel convention differs from the input");
+    input.require(input.get<std::uint32_t>() == HARTREE_TAG,
+                  "QSGW checkpoint Hartree kernel convention differs from the input");
     const auto& v = *context.hartree_coulomb_q0;
-    require_equal(get<std::int32_t>(input), v.nr());
+    input.expect_integer(v.nr());
     for (int i = 0; i != v.nr(); ++i)
         for (int j = 0; j != v.nc(); ++j)
         {
-            const auto z = get_complex(input);
-            require_equal(z.real(), v(i, j).real());
-            require_equal(z.imag(), v(i, j).imag());
+            input.expect(v(i, j).real());
+            input.expect(v(i, j).imag());
         }
     std::uint64_t count = 0;
     for (const auto& i : context.hartree_cs_raw->data_libri) count += i.second.size();
-    if (get<std::uint64_t>(input) != count)
-        throw std::runtime_error("QSGW checkpoint raw Hartree Cs support differs from the input");
+    input.require(input.get<std::uint64_t>() == count,
+                  "QSGW checkpoint raw Hartree Cs support differs from the input");
     for (const auto& i : context.hartree_cs_raw->data_libri)
         for (const auto& jr : i.second)
         {
-            require_equal(get<std::int32_t>(input), i.first);
-            require_equal(get<std::int32_t>(input), jr.first.first);
-            for (int r : jr.first.second) require_equal(get<std::int32_t>(input), r);
+            input.expect_integer(i.first);
+            input.expect_integer(jr.first.first);
+            for (int r : jr.first.second) input.expect_integer(r);
             for (auto n : jr.second.shape)
-                if (get<std::uint64_t>(input) != n)
-                    throw std::runtime_error(
-                        "QSGW checkpoint Hartree tensor shape differs from input");
-            for (double value : *jr.second.data) require_equal(get_real(input), value);
+                input.require(input.get<std::uint64_t>() == n,
+                              "QSGW checkpoint Hartree tensor shape differs from input");
+            for (double value : *jr.second.data) input.expect(value);
         }
-#else
-    throw std::runtime_error("Hartree checkpoint requires LibRI");
 #endif
 }
+
+// Versions 8/9 retain the v3/v5 payload and identify shifted cut mode 1
+// on either grid-only or band-enabled runs. Earlier mode 1 was unshifted;
+// versions 6/7 identified the older grid-only mode-2 shifted cut.
+// Versions 10/11 replace whole-H current-HR reconstruction with native
+// DFT plus correction interpolation and bind H0(R) in the velocity context.
+// Version 4 belongs to another equation/mixer branch. Do not reinterpret it.
+// A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
+std::uint32_t written_version(const CheckpointContext& context)
+{
+    const bool shifted_cut = context.cut_mode == 1;
+    const std::uint32_t version =
+        native_velocity_checkpoint(context)
+            ? (shifted_cut ? 11 : 10)
+            : (live_velocity_checkpoint(context) ? (shifted_cut ? 9 : 5) : (shifted_cut ? 8 : 3));
+    return version + (hartree_checkpoint(context) ? 200u : 0u);
+}
+
+// Return the version without the Hartree envelope.
+std::uint32_t check_version(Reader& input, const CheckpointContext& context)
+{
+    char magic[sizeof(CHECKPOINT_MAGIC) - 1]{};
+    input.read(magic, sizeof(magic));
+    input.require(std::string(magic, sizeof(magic)) == CHECKPOINT_MAGIC,
+                  "Unsupported QSGW checkpoint format");
+    const auto encoded_version = input.get<std::uint32_t>();
+    input.require(encoded_version < 100 || encoded_version >= 200,
+                  "QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
+    const bool hartree = encoded_version >= 200;
+    const auto version = hartree ? encoded_version - 200 : encoded_version;
+    const bool known = (version >= 1 && version <= 11) && version != 4;
+    const bool same_order = input.get<std::uint32_t>() == CHECKPOINT_BYTE_ORDER;
+    input.require(known && same_order, "Unsupported QSGW checkpoint format or byte order");
+    input.require(hartree == hartree_checkpoint(context),
+                  "QSGW checkpoint Hartree feedback enable differs from the input");
+    input.require(version != 6 && version != 7,
+                  "QSGW checkpoint versions 6/7 use the historical mode-2 cut; "
+                  "automatic migration to shifted mode 1 is unsupported");
+    const bool native_velocity = version == 10 || version == 11;
+    const bool requested_native_velocity = native_velocity_checkpoint(context);
+    input.require(native_velocity || !requested_native_velocity,
+                  "QSGW current-HR native-baseline velocities require checkpoint version 10 or 11; "
+                  "legacy whole-H velocity checkpoints cannot continue with this convention");
+    input.require(requested_native_velocity || !native_velocity,
+                  "QSGW checkpoint uses a different native-baseline head/wing velocity convention");
+    const bool shifted_cut = version == 8 || version == 9 || version == 11;
+    const bool requested_shifted_cut = context.cut_mode == 1;
+    input.require(shifted_cut || !requested_shifted_cut,
+                  "Legacy QSGW cut checkpoints cannot continue shifted mode 1; "
+                  "this convention requires checkpoint version 8, 9 or 11");
+    input.require(shifted_cut == requested_shifted_cut,
+                  "QSGW checkpoint shifted-cut convention differs from the input");
+    const bool live_velocity = version == 5 || version == 9 || native_velocity;
+    input.require(live_velocity == live_velocity_checkpoint(context),
+                  "QSGW checkpoint lacks the requested head/wing velocity contract");
+    return version;
+}
+}  // namespace
 
 void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext& context,
                            const IterationSummary& summary, const MeanField& live,
                            const MeanField* band_live, const SpinKMatrixMap& hamiltonian,
                            const SpinKMatrixMap& band_hamiltonian)
 {
+    const auto& comm = context.layout.comm();
     const std::string temporary = filename + ".tmp";
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    if (!output) throw std::runtime_error("Cannot write QSGW checkpoint: " + temporary);
+    check_input(context);
+    // The other ranks keep this stream closed, so it ignores their output.
+    std::ofstream output;
+    collective_all_stage(
+        comm, "QSGW checkpoint state",
+        [&]
+        {
+            context.layout.check(live, "QSGW checkpoint state");
+            context.layout.check(hamiltonian, live.get_n_spins(), "QSGW checkpoint Hamiltonian");
+            if (context.band_reference)
+            {
+                context.band_layout->check(*band_live, "QSGW checkpoint band state");
+                context.band_layout->check(band_hamiltonian, band_live->get_n_spins(),
+                                           "QSGW checkpoint band Hamiltonian");
+            }
+            if (!comm.is_root()) return;
+            output.open(temporary, std::ios::binary | std::ios::trunc);
+            if (!output) throw std::runtime_error("Cannot write QSGW checkpoint: " + temporary);
+        });
     output.write(CHECKPOINT_MAGIC, sizeof(CHECKPOINT_MAGIC) - 1);
-    // Versions 8/9 retain the v3/v5 payload and identify shifted cut mode 1
-    // on either grid-only or band-enabled runs. Earlier mode 1 was unshifted;
-    // versions 6/7 identified the older grid-only mode-2 shifted cut.
-    // Versions 10/11 replace whole-H current-HR reconstruction with native
-    // DFT plus correction interpolation and bind H0(R) in the velocity context.
-    // Version 4 belongs to another equation/mixer branch. Do not reinterpret it.
-    const bool live_velocity = live_velocity_checkpoint(context);
-    const bool native_velocity = native_velocity_checkpoint(context);
-    const bool shifted_cut = shifted_cut_checkpoint(context);
-    const std::uint32_t version =
-        native_velocity ? (shifted_cut ? 11 : 10)
-                        : (shifted_cut ? (live_velocity ? 9 : 8) : (live_velocity ? 5 : 3));
-    // A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
-    const bool hartree = hartree_checkpoint(context);
-    put(output, version + (hartree ? 200u : 0u));
+    put(output, written_version(context));
     put(output, CHECKPOINT_BYTE_ORDER);
     write_context(output, context);
-    if (hartree) write_hartree_context(output, context);
-    if (live_velocity) write_velocity_context(output, context);
+    if (hartree_checkpoint(context)) write_hartree_context(output, context);
+    if (live_velocity_checkpoint(context)) write_velocity_context(output, context);
     put(output, std::int32_t(summary.iteration));
     for (const double value :
          {summary.maximum_eigenvalue_change_ev, summary.residual_l2_ha, summary.residual_max_ha,
           summary.fermi_energy_ev, summary.gap_ev, summary.electron_count, summary.beta})
         put(output, value);
     put(output, std::int32_t(summary.converged));
-    write_meanfield(output, live);
-    write_matrices(output, hamiltonian, context.reference);
+    write_meanfield(output, context.layout, live);
+    write_matrices(output, context.layout, hamiltonian, live.get_n_spins());
     if (context.band_reference)
     {
-        write_meanfield(output, *band_live);
-        write_matrices(output, band_hamiltonian, *context.band_reference);
+        write_meanfield(output, *context.band_layout, *band_live);
+        write_matrices(output, *context.band_layout, band_hamiltonian, band_live->get_n_spins());
     }
-    output.flush();
-    if (!output) throw std::runtime_error("Failed to flush QSGW checkpoint: " + temporary);
-    output.close();
-    if (!output) throw std::runtime_error("Failed to close QSGW checkpoint: " + temporary);
-    // Keep the last complete iteration if the process dies during a later write.
-    std::filesystem::rename(temporary, filename);
+    collective_all_stage(
+        comm, "QSGW checkpoint output",
+        [&]
+        {
+            if (!comm.is_root()) return;
+            output.flush();
+            if (!output) throw std::runtime_error("Failed to flush QSGW checkpoint: " + temporary);
+            output.close();
+            if (!output) throw std::runtime_error("Failed to close QSGW checkpoint: " + temporary);
+            // Keep the last complete iteration if the process dies during a later write.
+            std::filesystem::rename(temporary, filename);
+        });
 }
 
 IterationSummary read_qsgw_checkpoint(const std::string& filename, const CheckpointContext& context,
                                       MeanField& live, MeanField* band_live,
                                       SpinKMatrixMap& hamiltonian, SpinKMatrixMap& band_hamiltonian)
 {
-    std::ifstream input(filename, std::ios::binary);
-    if (!input) throw std::runtime_error("Cannot read QSGW checkpoint: " + filename);
-    char magic[sizeof(CHECKPOINT_MAGIC) - 1];
-    input.read(magic, sizeof(magic));
-    if (!input || std::string(magic, sizeof(magic)) != CHECKPOINT_MAGIC)
-        throw std::runtime_error("Unsupported QSGW checkpoint format");
-    const auto encoded_version = get<std::uint32_t>(input);
-    if (encoded_version >= 100 && encoded_version < 200)
-        throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
-    const bool hartree = encoded_version >= 200;
-    const auto version = hartree ? encoded_version - 200 : encoded_version;
-    if ((version < 1 || (version > 3 && version != 5 && version != 6 && version != 7 &&
-                         version != 8 && version != 9 && version != 10 && version != 11)) ||
-        get<std::uint32_t>(input) != CHECKPOINT_BYTE_ORDER)
-        throw std::runtime_error("Unsupported QSGW checkpoint format or byte order");
-    if (hartree != hartree_checkpoint(context))
-        throw std::runtime_error("QSGW checkpoint Hartree feedback enable differs from the input");
-    if (version == 6 || version == 7)
-        throw std::runtime_error(
-            "QSGW checkpoint versions 6/7 use the historical mode-2 cut; "
-            "automatic migration to shifted mode 1 is unsupported");
-    const bool native_velocity = version == 10 || version == 11;
-    const bool requested_native_velocity = native_velocity_checkpoint(context);
-    if (requested_native_velocity && !native_velocity)
-        throw std::runtime_error(
-            "QSGW current-HR native-baseline velocities require checkpoint version 10 or 11; "
-            "legacy whole-H velocity checkpoints cannot continue with this convention");
-    if (native_velocity && !requested_native_velocity)
-        throw std::runtime_error(
-            "QSGW checkpoint uses a different native-baseline head/wing velocity convention");
-    const bool shifted_cut = version == 8 || version == 9 || version == 11;
-    const bool requested_shifted_cut = shifted_cut_checkpoint(context);
-    if (requested_shifted_cut && !shifted_cut)
-        throw std::runtime_error(
-            "Legacy QSGW cut checkpoints cannot continue shifted mode 1; "
-            "this convention requires checkpoint version 8, 9 or 11");
-    if (shifted_cut != requested_shifted_cut)
-        throw std::runtime_error("QSGW checkpoint shifted-cut convention differs from the input");
-    const bool live_velocity = version == 5 || version == 9 || native_velocity;
-    if (live_velocity != live_velocity_checkpoint(context))
-        throw std::runtime_error("QSGW checkpoint lacks the requested head/wing velocity contract");
+    const auto& comm = context.layout.comm();
+    check_input(context);
+    Reader input(filename, comm);
+    input.agree("file");
+    const auto version = check_version(input, context);
+    input.agree("version");
     check_context(input, context, version);
-    if (hartree) check_hartree_context(input, context);
-    if (live_velocity) check_velocity_context(input, context);
+    if (hartree_checkpoint(context)) check_hartree_context(input, context);
+    input.agree("input");
+    if (live_velocity_checkpoint(context)) check_velocity_context(input, context);
     IterationSummary summary;
-    summary.iteration = get<std::int32_t>(input);
-    if (summary.iteration < 1) throw std::runtime_error("Invalid QSGW checkpoint iteration");
-    summary.maximum_eigenvalue_change_ev = get_real(input);
-    summary.residual_l2_ha = get_real(input);
-    summary.residual_max_ha = get_real(input);
-    summary.fermi_energy_ev = get_real(input);
-    summary.gap_ev = get_real(input);
-    summary.electron_count = get_real(input);
-    summary.beta = get_real(input);
-    const int converged = get<std::int32_t>(input);
-    if (converged != 0 && converged != 1)
-        throw std::runtime_error("Invalid QSGW checkpoint convergence flag");
+    summary.iteration = input.get<std::int32_t>();
+    input.require(summary.iteration >= 1, "Invalid QSGW checkpoint iteration");
+    for (double* value :
+         {&summary.maximum_eigenvalue_change_ev, &summary.residual_l2_ha, &summary.residual_max_ha,
+          &summary.fermi_energy_ev, &summary.gap_ev, &summary.electron_count, &summary.beta})
+        *value = input.get_real();
+    const int converged = input.get<std::int32_t>();
+    input.require(converged == 0 || converged == 1, "Invalid QSGW checkpoint convergence flag");
     summary.converged = converged != 0;
-    MeanField restored = read_meanfield(input, context.reference);
-    SpinKMatrixMap restored_h = read_matrices(input, context.reference);
+    input.agree("velocity and summary");
+    MPI_Bcast(&summary, sizeof(summary), MPI_BYTE, 0, comm.comm);
+    const int n_spins = context.reference.get_n_spins();
+    MeanField restored = read_meanfield(input, context.layout, context.reference);
+    SpinKMatrixMap restored_h = read_matrices(input, context.layout, n_spins);
     MeanField restored_band;
     SpinKMatrixMap restored_band_h;
     if (context.band_reference)
     {
-        restored_band = read_meanfield(input, *context.band_reference);
-        restored_band_h = read_matrices(input, *context.band_reference);
+        restored_band = read_meanfield(input, *context.band_layout, *context.band_reference);
+        restored_band_h = read_matrices(input, *context.band_layout, n_spins);
     }
-    if (input.peek() != std::char_traits<char>::eof())
-        throw std::runtime_error("Unexpected trailing QSGW checkpoint data");
+    input.require(input.at_end(), "Unexpected trailing QSGW checkpoint data");
+    input.agree("state");
     live = std::move(restored);
     hamiltonian = std::move(restored_h);
     if (context.band_reference)
@@ -631,24 +764,6 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
         band_hamiltonian = std::move(restored_band_h);
     }
     return summary;
-}
-
-void broadcast_checkpoint_meanfield(MeanField& live, const MpiCommHandler& communicator)
-{
-    communicator.bcast(&live.get_efermi(), 1, 0);
-    for (int spin = 0; spin < live.get_n_spins(); ++spin)
-    {
-        auto& eigenvalues = live.get_eigenvals()[spin];
-        auto& occupations = live.get_weight()[spin];
-        communicator.bcast(eigenvalues.c, eigenvalues.nr * eigenvalues.nc, 0);
-        communicator.bcast(occupations.c, occupations.nr * occupations.nc, 0);
-        for (int spinor = 0; spinor < live.get_n_spinor(); ++spinor)
-            for (int k = 0; k < live.get_n_kpoints(); ++k)
-            {
-                auto& wfc = live.get_eigenvectors().at(spin).at(spinor).at(k);
-                communicator.bcast(wfc.c, wfc.size, 0);
-            }
-    }
 }
 
 }  // namespace librpa_int::qsgw

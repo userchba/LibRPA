@@ -13,12 +13,12 @@
 #include <vector>
 
 #include "../core/dielecmodel.h"
-#include "../core/headwing_velocity.h"
 #include "../core/native_velocity.h"
 #include "../io/global_io.h"
 #include "../math/lapack_connector.h"
 #include "../mpi/global_mpi.h"
 #include "../utils/constants.h"
+#include "dense_velocity.h"
 #include "mpi_test_config.h"
 
 namespace
@@ -68,7 +68,7 @@ struct Model
         solve();
     }
 
-    LocalizedVelocityResult reference(const int spin, const int ik) const
+    std::array<Matz, 3> reference(const int spin, const int ik) const
     {
         std::vector<double> energies;
         Matz frame(n, n, MAJOR::ROW);
@@ -79,15 +79,15 @@ struct Model
                 frame(ao, band) = (*mf.find_wfc(spin, ao % mf.get_n_spinor(), ik))(
                     band, ao / mf.get_n_spinor());
         }
-        return compute_localized_velocity_in_frame(hamiltonian[spin], operators,
-                                                   pbc.kfrac_list[ik], pbc.latvec, energies, frame);
+        return librpa_test::dense_velocity(hamiltonian[spin], operators, pbc.kfrac_list[ik],
+                                           pbc.latvec, energies, frame);
     }
 
     int n, nk;
     MeanField mf;
     PeriodicBoundaryData pbc;
     std::vector<LocalizedMatrix> hamiltonian;
-    HeadwingAoOperators operators;
+    librpa_test::LocalizedAoOperators operators;
 
 private:
     std::vector<double> kvectors(const Mesh &mesh) const
@@ -120,9 +120,9 @@ private:
             for (int ik = 0; ik < nk; ++ik)
             {
                 const auto &k = pbc.kfrac_list[ik];
-                const auto h = localized_operator::fourier(hamiltonian[spin], k, n, pbc.latvec);
-                const auto s = localized_operator::complete_hermitian_upper(
-                    localized_operator::fourier(operators.overlap, k, n, pbc.latvec));
+                const auto h = librpa_test::fourier(hamiltonian[spin], k, n, pbc.latvec);
+                const auto s = librpa_test::complete_hermitian_upper(
+                    librpa_test::fourier(operators.overlap, k, n, pbc.latvec));
                 ComplexMatrix vectors(n, n), metric(n, n);
                 for (int i = 0; i < n; ++i)
                     for (int j = 0; j < n; ++j)
@@ -248,7 +248,7 @@ double check_velocity(const Model &model, const DistributedVelocity &velocity,
         for (int ik = 0; ik < model.nk; ++ik)
         {
             const bool local = std::count(velocity.kpoints.begin(), velocity.kpoints.end(), ik);
-            const auto reference = local ? model.reference(spin, ik) : LocalizedVelocityResult{};
+            const auto reference = local ? model.reference(spin, ik) : std::array<Matz, 3>{};
             for (int axis = 0; axis < 3; ++axis)
             {
                 const auto &block = velocity.blocks.at(spin).at(ik).at(axis);
@@ -261,8 +261,8 @@ double check_velocity(const Model &model, const DistributedVelocity &velocity,
                         const int lower = velocity.pairs.indx_l2g_r(column);
                         // The dense formula defines the pairs lower <= upper.
                         if (upper < lower) continue;
-                        const double difference = std::abs(
-                            block(row, column) - reference.velocity_ha_bohr[axis](upper, lower));
+                        const double difference =
+                            std::abs(block(row, column) - reference[axis](upper, lower));
                         error = std::max(error, std::isfinite(difference)
                                                     ? difference
                                                     : std::numeric_limits<double>::max());
@@ -291,8 +291,7 @@ double check_gathered(const Model &model, const DistributedVelocity &velocity,
                         "gathered velocity has a wrong size");
                 for (int i = 0; i < matrix.nr; ++i)
                     for (int j = 0; j < matrix.nc; ++j)
-                        error = std::max(
-                            error, std::abs(matrix(i, j) - reference.velocity_ha_bohr[axis](i, j)));
+                        error = std::max(error, std::abs(matrix(i, j) - reference[axis](i, j)));
             }
         }
     MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, comm.comm);
@@ -314,7 +313,7 @@ double check_head(const Model &model, const DistributedVelocity &velocity,
             for (int axis = 0; axis < 3; ++axis)
                 for (int i = 0; i < model.n; ++i)
                     for (int j = 0; j < model.n; ++j)
-                        replicated[spin][ik][axis](i, j) = reference.velocity_ha_bohr[axis](i, j);
+                        replicated[spin][ik][axis](i, j) = reference[axis](i, j);
         }
     const AtomicBasis basis_wfc({static_cast<std::size_t>(model.mf.get_n_aos())});
     const AtomicBasis basis_aux({1});

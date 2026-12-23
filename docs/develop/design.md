@@ -87,12 +87,12 @@ Checkpoint file operations are root-only. On restore, reference checks,
 payload reads and trailing-data checks finish before the temporary restored
 state replaces the live state. `collective_root_stage` communicates failure
 before any dependent state broadcast. On success, the numerical task broadcasts the
-completed iteration number, live mean field and Hamiltonian, including the
-band channel when present.
+completed iteration number, energies and occupations, and sends each rank its blocks
+of the wavefunctions and the Hamiltonian, including the band channel when present.
+Root holds one matrix of one spin and k point at a time.
 
-No MPI process partition is serialized. Continuation can change rank count
-within the supported route, which requires complete replicated wavefunctions
-on every rank. The next update rebuilds its compute objects from the restored
+No MPI process partition is serialized, so continuation can change the rank count
+and the process grids. The next update rebuilds its compute objects from the restored
 state. Work inside an unfinished self-energy calculation is not resumed.
 
 ### Binary format and numerical validation

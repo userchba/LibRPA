@@ -30,25 +30,6 @@ void validate_options(const HamiltonianCutOptions& options)
     throw std::invalid_argument("Unsupported QSGW Hamiltonian cut mode");
 }
 
-void validate_matrix(const Matz& matrix, const int dimension,
-                     const std::string& label)
-{
-    if (matrix.nr() != dimension || matrix.nc() != dimension)
-        throw std::invalid_argument(
-            "QSGW Hamiltonian cut " + label + " dimension differs");
-    for (int row = 0; row < dimension; ++row)
-    {
-        for (int column = 0; column < dimension; ++column)
-        {
-            const cplxdb value = matrix(row, column);
-            if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
-                throw std::invalid_argument(
-                    "QSGW Hamiltonian cut " + label +
-                    " contains non-finite data");
-        }
-    }
-}
-
 } // namespace
 
 HamiltonianCutMode hamiltonian_cut_mode_from_int(const int mode)
@@ -67,52 +48,41 @@ HamiltonianCutMode hamiltonian_cut_mode_from_int(const int mode)
 }
 
 SpinKMatrixMap apply_hamiltonian_cut(
+    const StateLayout& layout,
     const SpinKMatrixMap& hamiltonian,
     const SpinKMatrixMap& reference_hamiltonian,
     const MeanField& live_meanfield,
     const HamiltonianCutOptions& options)
 {
     validate_options(options);
-    if (!live_meanfield.initialized())
+    if (!live_meanfield.initialized() ||
+        live_meanfield.get_n_kpoints() != layout.n_kpoints() ||
+        live_meanfield.get_n_bands() != layout.n_states())
         throw std::invalid_argument(
-            "QSGW Hamiltonian cut mean field is not initialized");
-    if (options.mode != HamiltonianCutMode::Uncut &&
-        !std::isfinite(live_meanfield.get_efermi()))
+            "QSGW Hamiltonian cut mean field differs from its state layout");
+    const bool uncut = options.mode == HamiltonianCutMode::Uncut;
+    if (!uncut && !std::isfinite(live_meanfield.get_efermi()))
         throw std::invalid_argument(
             "QSGW Hamiltonian cut Fermi energy is non-finite");
-    if (hamiltonian.size() != reference_hamiltonian.size() ||
-        static_cast<int>(hamiltonian.size()) != live_meanfield.get_n_spins())
-        throw std::invalid_argument(
-            "QSGW Hamiltonian cut spin layout differs");
+    const int n_spins = live_meanfield.get_n_spins();
+    if (static_cast<int>(hamiltonian.size()) != n_spins ||
+        static_cast<int>(reference_hamiltonian.size()) != n_spins)
+        throw std::invalid_argument("QSGW Hamiltonian cut spin layout differs");
+    layout.check(hamiltonian, n_spins, "QSGW Hamiltonian cut input");
+    layout.check(reference_hamiltonian, n_spins, "QSGW Hamiltonian cut reference");
 
-    const int dimension = live_meanfield.get_n_bands();
+    const ArrayDesc& states = layout.states;
+    const int dimension = layout.n_states();
     SpinKMatrixMap result;
     for (const auto& [spin, by_kpoint] : hamiltonian)
     {
-        const auto reference_spin = reference_hamiltonian.find(spin);
-        if (spin < 0 || spin >= live_meanfield.get_n_spins() ||
-            reference_spin == reference_hamiltonian.end() ||
-            by_kpoint.size() != reference_spin->second.size() ||
-            static_cast<int>(by_kpoint.size()) !=
-                live_meanfield.get_n_kpoints())
-            throw std::invalid_argument(
-                "QSGW Hamiltonian cut k-point layout differs");
-
+        result[spin];
         for (const auto& [kpoint, matrix] : by_kpoint)
         {
-            const auto reference_kpoint =
-                reference_spin->second.find(kpoint);
-            if (kpoint < 0 || kpoint >= live_meanfield.get_n_kpoints() ||
-                reference_kpoint == reference_spin->second.end())
-                throw std::invalid_argument(
-                    "QSGW Hamiltonian cut k-point keys differ");
-            validate_matrix(matrix, dimension, "input");
-            validate_matrix(reference_kpoint->second, dimension,
-                            "reference");
-
             Matz cut = matrix.copy();
-            if (options.mode != HamiltonianCutMode::Uncut)
+            if (!uncut)
             {
+                const Matz& reference = reference_hamiltonian.at(spin).at(kpoint);
                 int occupied = 0;
                 for (int band = 0; band < dimension; ++band)
                 {
@@ -125,15 +95,15 @@ SpinKMatrixMap apply_hamiltonian_cut(
                 }
                 const int active_limit = std::min(
                     dimension, occupied + options.unoccupied_keep);
-                for (int row = 0; row < dimension; ++row)
+                for (int column = 0; column < cut.nc(); ++column)
                 {
-                    for (int column = 0; column < dimension; ++column)
+                    const int j = states.indx_l2g_c(column);
+                    for (int row = 0; row < cut.nr(); ++row)
                     {
-                        if (row < active_limit && column < active_limit)
-                            continue;
-                        cut(row, column) =
-                            row == column ? reference_kpoint->second(row, row) + options.shift_ha
-                                          : cplxdb(0.0, 0.0);
+                        const int i = states.indx_l2g_r(row);
+                        if (i < active_limit && j < active_limit) continue;
+                        cut(row, column) = i == j ? reference(row, column) + options.shift_ha
+                                                  : cplxdb(0.0, 0.0);
                     }
                 }
             }

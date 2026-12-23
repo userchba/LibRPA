@@ -1352,7 +1352,8 @@ void test_magnetic_qstar_screening()
             retained.get_weight()[0](k, band) = f.ds.mf.get_weight()[0](k, band);
         }
     }
-    validate_symmetry_band_weights(retained, f.ds.basis_wfc, f.ds.pbc, ctx);
+    const StateGrids full_grids(MPI_COMM_SELF, 4, 3, 4), ibz_grids(MPI_COMM_SELF, 3, 3, 4);
+    validate_symmetry_band_weights(full_grids.layout(), retained, f.ds.basis_wfc, f.ds.pbc, ctx);
     auto reduced_pbc = f.ds.pbc;
     reduced_pbc.klist.resize(3);
     reduced_pbc.kfrac_list.resize(3);
@@ -1370,7 +1371,8 @@ void test_magnetic_qstar_screening()
                 retained.get_weight()[0](k, band) * 4 * reduced_pbc.weight_k[k];
         }
     }
-    validate_symmetry_band_weights(retained_ibz, f.ds.basis_wfc, reduced_pbc, ctx);
+    validate_symmetry_band_weights(ibz_grids.layout(), retained_ibz, f.ds.basis_wfc, reduced_pbc,
+                                   ctx);
     if (retained_ibz.get_n_kpoints() != 3 || reduced_pbc.kfrac_list.size() != 3)
         throw std::runtime_error("covariance validation changed the live IBZ grid");
 

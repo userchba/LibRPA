@@ -47,8 +47,5 @@ void write_frequency_matrix_component_trace(std::ostream& output, int iteration,
                                             const SpinKFrequencyMatrixMap& matrices);
 void write_occupation_trace(std::ostream& output, int iteration, IterationChannel channel,
                             const MeanField& meanfield);
-void write_wavefunction_trace(std::ostream& output, int iteration, IterationChannel channel,
-                              const MeanField& meanfield,
-                              const std::string& component_prefix = "wfc");
 }  // namespace qsgw
 }  // namespace librpa_int

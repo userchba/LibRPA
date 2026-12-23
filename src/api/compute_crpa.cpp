@@ -45,6 +45,49 @@ void collective_error(const librpa_int::MpiCommHandler& comm, const std::string&
                                    (error.empty() ? "another MPI rank failed validation" : error));
 }
 
+//! Complete eigenvectors on every rank for the lifetime of this object.
+class CompleteStates
+{
+    librpa_int::Dataset& ds_;
+    std::map<int, std::map<int, std::map<int, librpa_int::ComplexMatrix>>> blocks_;
+    librpa_int::DistributedVelocity velocity_;
+    std::unique_ptr<librpa_int::Chi0> response_;
+
+public:
+    CompleteStates(librpa_int::Dataset& ds, const LibrpaOptions& opts)
+        : ds_(ds), velocity_(ds.native_velocity)
+    {
+        using namespace librpa_int;
+        const StateLayout layout(ds.blacs_h, ds.scfk_blacs_ctxt, ds.desc_wfc_kb);
+        const int nao = ds.mf.get_n_aos(), n = ds.mf.get_n_states();
+        for (int spin = 0; spin < ds.mf.get_n_spins(); ++spin)
+            for (int component = 0; component < ds.mf.get_n_spinor(); ++component)
+                for (int k = 0; k < ds.mf.get_n_kpoints(); ++k)
+                {
+                    const Matz root = layout.gather(ds.mf, spin, component, k);
+                    ComplexMatrix c(n, nao);
+                    // Column-major [AO, state] has the storage of row-major [state, AO].
+                    if (ds.comm_h.is_root()) std::copy_n(root.ptr(), c.size, c.c);
+                    ds.comm_h.bcast(c.c, c.size, 0);
+                    blocks_[spin][component][k] = std::move(c);
+                }
+        ds.mf.get_eigenvectors().swap(blocks_);
+        ds.reset_scf_eigvecs_kpara_state();
+        // A response object keeps the distribution of the states it was built for.
+        response_ = std::move(ds.p_chi0);
+        if (response_)
+            ds.p_chi0 = create_ds_chi0(ds, opts, true, response_->atbasis_abf, ds.tfg);
+    }
+    ~CompleteStates()
+    {
+        ds_.mf.get_eigenvectors().swap(blocks_);
+        ds_.mark_eigvecs_kpara_2d_ready();
+        std::swap(ds_.native_velocity, velocity_);
+        ds_.p_chi0 = std::move(response_);
+    }
+    CompleteStates(const CompleteStates&) = delete;
+    CompleteStates& operator=(const CompleteStates&) = delete;
+};
 }  // namespace
 
 std::shared_ptr<librpa_int::CrpaTaskContext> librpa_int::api::make_crpa_task_context(
@@ -63,7 +106,14 @@ std::shared_ptr<librpa_int::CrpaTaskContext> librpa_int::api::make_crpa_task_con
             initialize_ds_chi0_qstar(*ds, opts);
         },
         [ds](const LibrpaOptions& opts, bool wing, const HeadwingBandSelection* excluded)
-        { return make_analytic_headwing(*ds, opts, wing, excluded); }});
+        { return make_analytic_headwing(*ds, opts, wing, excluded); },
+        [ds](const LibrpaOptions& opts, const std::function<void(const LibrpaOptions&)>& run)
+        {
+            auto complete = opts;
+            complete.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+            const CompleteStates states(*ds, complete);
+            run(complete);
+        }});
 }
 
 void librpa_init_crpa_input(LibrpaCrpaInput* input)

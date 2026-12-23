@@ -108,8 +108,6 @@ public:
     // Input data.
     //! Mean-field starting point
     MeanField mf;
-    //! Replicated velocity of the QSGW state.
-    velocity_matrix_t velocity_matrix;
     //! Velocity/momentum matrix for analytic head/wing: file or API input on the SCF
     //! k list, or the native velocity on the full mesh. File readers convert
     //! producer-specific units; public API setters store values as provided.

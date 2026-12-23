@@ -46,7 +46,7 @@ std::array<double, 2> parse_value(const char* begin, const char* end)
 // One component of one R block, with the word numbers of its three arrays.
 struct CsrBlock
 {
-    int translation[3];
+    std::array<int, 3> translation;
     int component;
     long long nnz, values, columns, pointers;
 };
@@ -144,7 +144,7 @@ std::vector<LibrpaLocalizedEntry> read_entries(std::ifstream& input, const WordI
                     auto& entry = entries[nonzero - task.first];
                     entry.row = static_cast<int>(row);
                     entry.column = static_cast<int>(column);
-                    std::copy_n(block.translation, 3, entry.translation);
+                    std::copy_n(block.translation.data(), 3, entry.translation);
                 });
     entries.erase(std::remove_if(entries.begin(), entries.end(),
                                  [&](const LibrpaLocalizedEntry& entry)
@@ -202,6 +202,8 @@ DistributedCsr read_distributed_csr(const MpiCommHandler& comm, const std::strin
     DistributedCsr result;
     result.dimension = dimension;
     result.components.resize(n_components);
+    for (std::size_t i = 0; i < blocks.size(); i += n_components)
+        result.translations.push_back(blocks[i].translation);
     collective_all_stage(
         comm, "AO CSR nonzeros",
         [&]
@@ -242,5 +244,39 @@ DistributedCsr read_distributed_csr(const MpiCommHandler& comm, const std::strin
             }
         });
     return result;
+}
+
+NativeOperatorFiles::NativeOperatorFiles(const MpiCommHandler& comm, const std::string& overlap,
+                                         const std::string& position,
+                                         const double position_scale_bohr,
+                                         const std::vector<std::string>& hamiltonians,
+                                         const double energy_scale_ha)
+{
+    operators_.push_back(read_distributed_csr(comm, overlap, 1, true, 1.0));
+    operators_.push_back(read_distributed_csr(comm, position, 3, true, position_scale_bohr));
+    for (const auto& file : hamiltonians)
+        operators_.push_back(read_distributed_csr(comm, file, 1, false, energy_scale_ha));
+    collective_all_stage(comm, "Native operator input",
+                         [&]
+                         {
+                             input_.dimension = operators_.front().dimension;
+                             for (const auto& csr : operators_)
+                                 if (csr.dimension != input_.dimension)
+                                     throw std::runtime_error(
+                                         "Native H(R), S(R) and r(R) dimensions differ");
+                         });
+    if (comm.is_root())
+        for (auto& csr : operators_)
+            for (auto& entries : csr.components)
+                for (const auto& r : csr.translations)
+                    entries.push_back({0, 0, {r[0], r[1], r[2]}, {0.0, 0.0}});
+    const auto view = [](const std::vector<LibrpaLocalizedEntry>& entries)
+    { return LibrpaLocalizedEntries{entries.size(), entries.data()}; };
+    input_.overlap = view(operators_[0].components[0]);
+    for (int axis = 0; axis < 3; ++axis) input_.position[axis] = view(operators_[1].components[axis]);
+    for (std::size_t i = 2; i < operators_.size(); ++i)
+        hamiltonians_.push_back(view(operators_[i].components[0]));
+    input_.n_spins = static_cast<int>(hamiltonians_.size());
+    input_.hamiltonian = hamiltonians_.data();
 }
 }  // namespace librpa::reader

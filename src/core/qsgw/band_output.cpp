@@ -1,6 +1,7 @@
 #include "band_output.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <ostream>
@@ -17,7 +18,8 @@ namespace
 {
 
 void validate_layout(const MeanField& live, const MeanField& reference,
-                     const std::vector<Vector3_Order<double>>& kpoints, const int spin,
+                     const std::vector<Vector3_Order<double>>& kpoints,
+                     const std::array<const std::vector<matrix>*, 3>& diagonals, const int spin,
                      const double chemical_potential)
 {
     if (!live.initialized() || !reference.initialized())
@@ -31,31 +33,13 @@ void validate_layout(const MeanField& live, const MeanField& reference,
         throw std::invalid_argument("QSGW band output spin index is out of range");
     if (kpoints.size() != static_cast<std::size_t>(live.get_n_kpoints()))
         throw std::invalid_argument("QSGW band output k-point count differs");
+    for (const auto* diagonal : diagonals)
+        if (diagonal->size() != static_cast<std::size_t>(live.get_n_spins()) ||
+            (*diagonal)[spin].nr != live.get_n_kpoints() ||
+            (*diagonal)[spin].nc != live.get_n_bands())
+            throw std::invalid_argument("QSGW band output has malformed diagonal data");
     if (!std::isfinite(chemical_potential))
         throw std::invalid_argument("QSGW band output chemical potential is non-finite");
-}
-
-const Matz& matrix_at(const SpinKMatrixMap& matrices, const int spin, const int kpoint,
-                      const int dimension, const char* label)
-{
-    const auto spin_it = matrices.find(spin);
-    if (spin_it == matrices.end())
-        throw std::invalid_argument(std::string("QSGW band output is missing ") + label +
-                                    " spin data");
-    const auto kpoint_it = spin_it->second.find(kpoint);
-    if (kpoint_it == spin_it->second.end() || kpoint_it->second.nr() != dimension ||
-        kpoint_it->second.nc() != dimension)
-        throw std::invalid_argument(std::string("QSGW band output has malformed ") + label +
-                                    " k-point data");
-    return kpoint_it->second;
-}
-
-double checked_real(const cplxdb value, const char* label)
-{
-    if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
-        throw std::invalid_argument(std::string("QSGW band output has invalid ") + label +
-                                    " diagonal data");
-    return value.real();
 }
 
 void write_kpoint_prefix(std::ostream& output, const int kpoint,
@@ -72,11 +56,13 @@ void write_qsgw_band_spin_tables(std::ostream& ks_output, std::ostream& exx_outp
                                  std::ostream& qsgw_output, const MeanField& live_band,
                                  const MeanField& reference_band,
                                  const std::vector<Vector3_Order<double>>& kpoints,
-                                 const SpinKMatrixMap& reference_hamiltonian,
-                                 const SpinKMatrixMap& dft_vxc, const SpinKMatrixMap& exchange,
+                                 const std::vector<matrix>& reference_hamiltonian,
+                                 const std::vector<matrix>& dft_vxc,
+                                 const std::vector<matrix>& exchange,
                                  const int spin, const double chemical_potential_ha)
 {
-    validate_layout(live_band, reference_band, kpoints, spin, chemical_potential_ha);
+    validate_layout(live_band, reference_band, kpoints,
+                    {&reference_hamiltonian, &dft_vxc, &exchange}, spin, chemical_potential_ha);
     if (!ks_output.good() || !exx_output.good() || !qsgw_output.good())
         throw std::invalid_argument("QSGW band output stream is not writable");
 
@@ -86,10 +72,6 @@ void write_qsgw_band_spin_tables(std::ostream& ks_output, std::ostream& exx_outp
     const double occupation_scale = static_cast<double>(live_band.get_n_kpoints());
     for (int kpoint = 0; kpoint < live_band.get_n_kpoints(); ++kpoint)
     {
-        const Matz& h_ks = matrix_at(reference_hamiltonian, spin, kpoint, live_band.get_n_bands(),
-                                     "KS Hamiltonian");
-        const Matz& vxc = matrix_at(dft_vxc, spin, kpoint, live_band.get_n_bands(), "Vxc");
-        const Matz& exx = matrix_at(exchange, spin, kpoint, live_band.get_n_bands(), "EXX");
         write_kpoint_prefix(ks_output, kpoint, kpoints[kpoint]);
         write_kpoint_prefix(exx_output, kpoint, kpoints[kpoint]);
         write_kpoint_prefix(qsgw_output, kpoint, kpoints[kpoint]);
@@ -105,9 +87,11 @@ void write_qsgw_band_spin_tables(std::ostream& ks_output, std::ostream& exx_outp
             const double qsgw_energy = live_band.get_eigenvals()[spin](kpoint, band);
             if (!std::isfinite(qsgw_energy))
                 throw std::invalid_argument("QSGW band output eigenvalue is non-finite");
-            const double ks_energy = checked_real(h_ks(band, band), "KS Hamiltonian");
-            const double exx_energy = checked_real(
-                h_ks(band, band) - vxc(band, band) + exx(band, band), "EXX Hamiltonian");
+            const double ks_energy = reference_hamiltonian[spin](kpoint, band);
+            const double exx_energy =
+                ks_energy - dft_vxc[spin](kpoint, band) + exchange[spin](kpoint, band);
+            if (!std::isfinite(ks_energy) || !std::isfinite(exx_energy))
+                throw std::invalid_argument("QSGW band output has invalid diagonal data");
 
             ks_output << std::setw(15) << std::setprecision(5) << reference_occupation
                       << std::setw(15) << std::setprecision(5) << ks_energy * HA2EV;

@@ -24,7 +24,9 @@ struct HamiltonianCutOptions
 
 HamiltonianCutMode hamiltonian_cut_mode_from_int(int mode);
 
+//! Rank-local: every rank cuts its own blocks.
 SpinKMatrixMap apply_hamiltonian_cut(
+    const StateLayout& layout,
     const SpinKMatrixMap& hamiltonian,
     const SpinKMatrixMap& reference_hamiltonian,
     const MeanField& live_meanfield,

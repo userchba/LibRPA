@@ -524,6 +524,15 @@ public:
         pzgesv_(&n, &nrhs, a, &ia, &ja, desca, ipiv, b, &ib, &jb, descb, &info);
     }
 
+    static inline void pgels_f(const char &trans, const int &m, const int &n, const int &nrhs,
+                               std::complex<double> *a, const int &ia, const int &ja,
+                               const int *desca, std::complex<double> *b, const int &ib,
+                               const int &jb, const int *descb, std::complex<double> *work,
+                               const int &lwork, int &info)
+    {
+        pzgels_(&trans, &m, &n, &nrhs, a, &ia, &ja, desca, b, &ib, &jb, descb, work, &lwork, &info);
+    }
+
     static inline void pposv_f(const char &uplo, const int &n, const int &nrhs,
                                double *a, const int &ia, const int &ja,
                                const int *descA, double *b, const int &ib,

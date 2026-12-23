@@ -17,6 +17,7 @@
 #include "../math/mesh_fft.h"
 #include "../math/scalapack_connector.h"
 #include "../math/utils_matrix_m_mpi.h"
+#include "../mpi/collective_stage.h"
 #include "../utils/constants.h"
 #include "../utils/profiler.h"
 #include "atomic_basis.h"
@@ -35,7 +36,85 @@
 namespace librpa_int
 {
 
-SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
+namespace
+{
+
+// Rotate the states of one k point to a symmetry-related one. Every rank of the
+// world grid rotates complete AO rows for its slice of the states.
+class StateRotation
+{
+    const StateLayout &source_;
+    const StateLayout &target_;
+    const SymmetryContext &context_;
+    std::vector<SpeciesBasisLayout> basis_layouts_;
+    std::map<atom_t, size_t> atom_nw_;
+    BlacsCtxtHandler slab_grid_;
+    ArrayDesc slab_;
+
+public:
+    StateRotation(const StateLayout &source, const StateLayout &target, const AtomicBasis &basis,
+                  const SymmetryContext &context)
+        : source_(source), target_(target), context_(context),
+          basis_layouts_(basis.build_species_basis_layouts(context.atom_to_type)),
+          atom_nw_(basis.get_atom_nb_map()), slab_grid_(source.comm().comm)
+    {
+        slab_grid_.init();
+        slab_grid_.set_horizontal_grid();
+        slab_.reset_handler(slab_grid_);
+        const int nao = source.wfc.m(), n = source.wfc.n();
+        slab_.init(nao, n, nao, (n + slab_grid_.npcols - 1) / slab_grid_.npcols, 0, 0);
+    }
+
+    const std::vector<SpeciesBasisLayout> &basis_layouts() const { return basis_layouts_; }
+    const std::map<atom_t, size_t> &atom_nw() const { return atom_nw_; }
+
+    //! Collective in the world grid. Store the states of k point ik_source of mf
+    //! as k point ik_target of result.
+    void apply(const SymmetryKStarMember &member, const MeanField &mf, const int spin,
+               const int ik_source, const Vector3_Order<double> &k_source, const int ik_target,
+               const Vector3_Order<double> &k_target, MeanField &result) const
+    {
+        const int nao = slab_.m(), n = slab_.n(), components = mf.get_n_spinor();
+        const auto *desc_source = source_.grid.owns_kpoint(ik_source) ? &source_.wfc : nullptr;
+        const auto *desc_target = target_.grid.owns_kpoint(ik_target) ? &target_.wfc : nullptr;
+        std::array<ComplexMatrix, 2> states;
+        for (int component = 0; component < components; ++component)
+        {
+            states[component].create(slab_.n_loc(), nao);
+            redistribute_matrix(
+                nao, n, desc_source ? mf.find_wfc(spin, component, ik_source)->c : nullptr,
+                desc_source, states[component].c, &slab_, source_.world);
+        }
+        collective_all_stage(source_.comm(), "Symmetry rotation of wave functions",
+                             [&]
+                             {
+                                 if (slab_.n_loc() == 0) return;
+                                 if (components == 2)
+                                     states = rotate_headwing_spinor_wfc_to_kstar_member(
+                                         context_, member, basis_layouts_, atom_nw_, k_source,
+                                         states, &k_target);
+                                 else
+                                     states[0] = rotate_headwing_wfc_to_kstar_member(
+                                         context_, member, basis_layouts_, atom_nw_, k_source,
+                                         states[0], &k_target);
+                             });
+        for (int component = 0; component < components; ++component)
+        {
+            ComplexMatrix local;
+            if (desc_target) local.create(target_.wfc.n_loc(), target_.wfc.m_loc());
+            redistribute_matrix(nao, n, states[component].c, &slab_, local.c, desc_target,
+                                source_.world);
+            if (desc_target)
+                result.get_eigenvectors()[spin][component][ik_target] = std::move(local);
+        }
+    }
+};
+
+}  // namespace
+
+SymmetryExpandedMeanField expand_symmetry_meanfield(const StateLayout &layout,
+                                                    const MeanField &source,
+                                                    const StateLayout &full_layout,
                                                     const AtomicBasis &basis,
                                                     const PeriodicBoundaryData &pbc,
                                                     const SymmetryContext &context)
@@ -43,14 +122,24 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
     const int nk = pbc.get_n_cells_bvk(), loaded = source.get_n_kpoints();
     const int bands = source.get_n_bands(), naos = source.get_n_aos();
     const int spins = source.get_n_spins(), components = source.get_n_spinor();
-    const auto layouts = basis.build_species_basis_layouts(context.atom_to_type);
     const auto atom_nw = basis.get_atom_nb_map();
-    if (bands <= 0 || bands > naos * components || loaded != pbc.kfrac_list.size() ||
-        nk != pbc.kfrac_list_full.size() || pbc.weight_k.size() != loaded ||
-        !can_restore_symmetry_kstar_meanfield(context, layouts, source, pbc.kfrac_list, atom_nw))
-        throw LIBRPA_RUNTIME_ERROR(
-            "IBZ meanfield expansion requires complete source coefficients and k stars");
+    collective_all_stage(
+        layout.comm(), "IBZ meanfield expansion",
+        [&]
+        {
+            layout.check(source, "IBZ source");
+            if (bands > naos * components || loaded != static_cast<int>(pbc.kfrac_list.size()) ||
+                nk != static_cast<int>(pbc.kfrac_list_full.size()) ||
+                static_cast<int>(pbc.weight_k.size()) != loaded ||
+                full_layout.n_kpoints() != nk ||
+                !can_restore_symmetry_kstar_meanfield(
+                    context, basis.build_species_basis_layouts(context.atom_to_type), source,
+                    pbc.kfrac_list, atom_nw))
+                throw LIBRPA_RUNTIME_ERROR(
+                    "IBZ meanfield expansion requires complete source coefficients and k stars");
+        });
     validate_spin_operations_for_storage(context, spins, components);
+    const StateRotation rotate(layout, full_layout, basis, context);
     SymmetryExpandedMeanField result{MeanField(spins, nk, bands, naos, components),
                                      std::vector<int>(nk, -1), std::vector<bool>(nk)};
     result.meanfield.get_efermi() = source.get_efermi();
@@ -74,28 +163,8 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
             result.antiunitary[target] = member.time_reversal;
             for (int spin = 0; spin < spins; ++spin)
             {
-                for (int component = 0; component < components; ++component)
-                {
-                    const auto *c = source.find_wfc(spin, component, ik);
-                    if (!c || c->nr != bands || c->nc != naos)
-                        throw LIBRPA_RUNTIME_ERROR("IBZ expansion requires complete KS coefficients");
-                }
-                if (components == 2)
-                {
-                    const std::array<ComplexMatrix, 2> input{*source.find_wfc(spin, 0, ik),
-                                                             *source.find_wfc(spin, 1, ik)};
-                    auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
-                        context, member, layouts, atom_nw, pbc.kfrac_list[ik], input,
-                        &pbc.kfrac_list_full[target]);
-                    for (int component = 0; component < 2; ++component)
-                        result.meanfield.get_eigenvectors()[spin][component][target] =
-                            std::move(rotated[component]);
-                }
-                else
-                    result.meanfield.get_eigenvectors()[spin][0][target] =
-                        rotate_headwing_wfc_to_kstar_member(
-                            context, member, layouts, atom_nw, pbc.kfrac_list[ik],
-                            *source.find_wfc(spin, 0, ik), &pbc.kfrac_list_full[target]);
+                rotate.apply(member, source, spin, ik, pbc.kfrac_list[ik], target,
+                             pbc.kfrac_list_full[target], result.meanfield);
                 for (int band = 0; band < bands; ++band)
                 {
                     result.meanfield.get_eigenvals()[spin](target, band) =
@@ -113,54 +182,45 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
     return result;
 }
 
-void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basis,
-                                    const PeriodicBoundaryData &pbc,
+void validate_symmetry_band_weights(const StateLayout &layout, const MeanField &mf,
+                                    const AtomicBasis &basis, const PeriodicBoundaryData &pbc,
                                     const SymmetryContext &symmetry,
                                     const std::vector<std::vector<std::vector<double>>> &weights)
 {
-    const int bands = mf.get_n_bands(), naos = mf.get_n_aos();
-    const int components = mf.get_n_spinor();
-    if (weights.empty() && mf.get_n_kpoints() < pbc.get_n_cells_bvk())
+    const int bands = mf.get_n_bands(), naos = mf.get_n_aos(), nk = mf.get_n_kpoints();
+    const int spins = mf.get_n_spins(), components = mf.get_n_spinor();
+    if (weights.empty() && nk < pbc.get_n_cells_bvk())
     {
         // Validate all operation routes and little-group constraints without
         // changing the live IBZ state, fixed reference, or public output grid.
-        const auto expanded = expand_symmetry_meanfield(mf, basis, pbc, symmetry);
+        const StateGrids full(layout.comm().comm, pbc.get_n_cells_bvk(), naos, bands);
+        const auto expanded =
+            expand_symmetry_meanfield(layout, mf, full.layout(), basis, pbc, symmetry);
         auto full_pbc = pbc;
         full_pbc.klist = pbc.klist_full;
         full_pbc.kfrac_list = pbc.kfrac_list_full;
         full_pbc.weight_k.assign(pbc.get_n_cells_bvk(), 1.0 / pbc.get_n_cells_bvk());
-        validate_symmetry_band_weights(expanded.meanfield, basis, full_pbc, symmetry);
+        validate_symmetry_band_weights(full.layout(), expanded.meanfield, basis, full_pbc,
+                                       symmetry);
         return;
     }
-    const int dimension = naos * components;
-    if (bands <= 0 || bands > dimension || mf.get_n_kpoints() != pbc.get_n_cells_bvk() ||
-        !basis.has_l_shells() || !symmetry.available)
-        throw LIBRPA_RUNTIME_ERROR(
-            "magnetic endpoint weights require replicated full-grid KS coefficients");
-    for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-        for (int k = 0; k < mf.get_n_kpoints(); ++k)
+    collective_all_stage(
+        layout.comm(), "Magnetic covariance input",
+        [&]
         {
-            for (int component = 0; component < components; ++component)
-            {
-                const auto *c = mf.find_wfc(spin, component, k);
-                if (!c || c->nr != bands || c->nc != naos)
-                    throw LIBRPA_RUNTIME_ERROR(
-                        "magnetic covariance requires complete KS coefficients");
-                for (int i = 0; i < c->size; ++i)
-                    if (!std::isfinite(c->c[i].real()) || !std::isfinite(c->c[i].imag()))
-                        throw LIBRPA_RUNTIME_ERROR(
-                            "magnetic covariance found non-finite KS coefficients");
-            }
-            for (int band = 0; band < bands; ++band)
-                if (!std::isfinite(mf.get_eigenvals()[spin](k, band)) ||
-                    !std::isfinite(mf.get_weight()[spin](k, band)))
-                    throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite E/f");
-        }
-    validate_spin_operations_for_storage(symmetry, mf.get_n_spins(), components);
-    const auto layouts = basis.build_species_basis_layouts(symmetry.atom_to_type);
-    const auto atom_nw = basis.get_atom_nb_map();
-    int lmax = 0;
-    for (const auto &layout : layouts) lmax = std::max(lmax, layout.max_l);
+            layout.check(mf, "Magnetic covariance");
+            if (bands > naos * components || nk != pbc.get_n_cells_bvk() || !basis.has_l_shells() ||
+                !symmetry.available)
+                throw LIBRPA_RUNTIME_ERROR(
+                    "magnetic endpoint weights require full-grid KS coefficients");
+            for (int spin = 0; spin < spins; ++spin)
+                for (int k = 0; k < nk; ++k)
+                    for (int band = 0; band < bands; ++band)
+                        if (!std::isfinite(mf.get_eigenvals()[spin](k, band)) ||
+                            !std::isfinite(mf.get_weight()[spin](k, band)))
+                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite E/f");
+            validate_spin_operations_for_storage(symmetry, spins, components);
+        });
 
     // Include little-group operations too: checking only the chosen k-star
     // routes would miss a target that breaks a stabilizer of a representative.
@@ -168,70 +228,18 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
     context.kspace_actions.clear();
     for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
         context.kspace_actions.push_back({operation, {operation}});
+    const StateRotation rotate(layout, layout, basis, context);
+    int lmax = 0;
+    for (const auto &species : rotate.basis_layouts()) lmax = std::max(lmax, species.max_l);
 
     constexpr double tolerance = 2e-7;
-    const auto packed = [&](int spin, int k)
+    for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
     {
-        ComplexMatrix result(dimension, bands);
-        for (int component = 0; component < components; ++component)
+        const auto &op = context.spin_operations[operation];
+        std::vector<int> sources(nk);
+        MeanField generated(spins, nk, bands, naos, components);
+        for (int target = 0; target < nk; ++target)
         {
-            const auto *c = mf.find_wfc(spin, component, k);
-            if (!c || c->nr != bands || c->nc != naos)
-                throw LIBRPA_RUNTIME_ERROR(
-                    "magnetic endpoint weights found an incomplete KS frame");
-            for (int band = 0; band < bands; ++band)
-                for (int ao = 0; ao < naos; ++ao)
-                    result(component * naos + ao, band) = (*c)(band, ao);
-        }
-        return result;
-    };
-    for (int target = 0; target < mf.get_n_kpoints(); ++target)
-    {
-        std::vector<ComplexMatrix> inverse;
-        for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-        {
-            auto c = packed(spin, target);
-            const auto adjoint = transpose(c, true);
-            const bool rectangular = bands != dimension;
-            if (rectangular) c = adjoint * c;
-            const auto gram = c;
-            std::vector<int> pivot(bands);
-            std::vector<std::complex<double>> work(bands);
-            int info = 0;
-            LapackConnector::getrf(bands, bands, c.c, bands, pivot.data(), info);
-            if (!info)
-                LapackConnector::getri(bands, c.c, bands, pivot.data(), work.data(), bands, info);
-            if (info)
-                throw LIBRPA_RUNTIME_ERROR("magnetic endpoint weights found a singular KS frame");
-            if (rectangular)
-            {
-                const auto infinity_norm = [](const ComplexMatrix &matrix)
-                {
-                    double result = 0;
-                    for (int row = 0; row < matrix.nr; ++row)
-                    {
-                        double sum = 0;
-                        for (int col = 0; col < matrix.nc; ++col)
-                            sum += std::abs(matrix(row, col));
-                        if (!std::isfinite(sum))
-                            return std::numeric_limits<double>::infinity();
-                        result = std::max(result, sum);
-                    }
-                    return result;
-                };
-                const double condition = infinity_norm(gram) * infinity_norm(c);
-                if (!std::isfinite(condition) ||
-                    condition * std::numeric_limits<double>::epsilon() > tolerance)
-                    throw LIBRPA_RUNTIME_ERROR("magnetic covariance found an ill-conditioned KS frame");
-                // A left inverse recovers the sewing only inside the retained
-                // span. The reconstruction check below must also pass.
-                c = c * adjoint;
-            }
-            inverse.push_back(std::move(c));
-        }
-        for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
-        {
-            const auto &op = context.spin_operations[operation];
             auto source_k = apply_space_group_rotation_to_kpoint(
                 context.rspace_operations.at(op.spatial_id), pbc.kfrac_list[target]);
             if (op.antiunitary) source_k = source_k * -1.0;
@@ -240,82 +248,63 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
             if (source < 0)
                 throw LIBRPA_RUNTIME_ERROR(
                     "magnetic endpoint weights require a symmetry-closed k grid");
+            sources[target] = source;
             auto member = build_symmetry_kspace_operation_member(
                 context, static_cast<int>(op.spatial_id), op.antiunitary, pbc.kfrac_list[target],
                 pbc.kfrac_list[source], lmax);
             member.action_id = operation;
-            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-            {
-                ComplexMatrix generated(dimension, bands);
-                if (components == 2)
-                {
-                    const std::array<ComplexMatrix, 2> source_c{*mf.find_wfc(spin, 0, source),
-                                                                *mf.find_wfc(spin, 1, source)};
-                    const auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
-                        context, member, layouts, atom_nw, pbc.kfrac_list[source], source_c,
-                        &pbc.kfrac_list[target]);
-                    for (int component = 0; component < 2; ++component)
-                        for (int ao = 0; ao < naos; ++ao)
-                            for (int band = 0; band < bands; ++band)
-                                generated(component * naos + ao, band) =
-                                    rotated[component](band, ao);
-                }
-                else
-                    generated =
-                        transpose(rotate_headwing_wfc_to_kstar_member(
-                                      context, member, layouts, atom_nw, pbc.kfrac_list[source],
-                                      *mf.find_wfc(spin, 0, source), &pbc.kfrac_list[target]),
-                                  false);
-                const auto sewing = inverse[spin] * generated;
-                const auto metric = transpose(sewing, true) * sewing;
-                double residual = 0;
-                if (bands != dimension)
-                {
-                    const auto reconstructed = packed(spin, target) * sewing;
-                    double error = 0, scale = 0;
-                    for (int i = 0; i < generated.size; ++i)
-                    {
-                        const double difference = std::abs(reconstructed.c[i] - generated.c[i]);
-                        if (!std::isfinite(difference))
-                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite sewing");
-                        error = std::max(error, difference);
-                        scale = std::max(scale, std::abs(generated.c[i]));
-                    }
-                    residual = scale > 0 ? error / scale
-                                         : std::numeric_limits<double>::infinity();
-                }
-                for (int row = 0; row < bands; ++row)
-                    for (int col = 0; col < bands; ++col)
-                    {
-                        residual = std::max(
-                            residual,
-                            std::abs(metric(row, col) - (row == col ? std::complex<double>(1.0)
-                                                                    : std::complex<double>{})));
-                        const double e_target = mf.get_eigenvals()[spin](target, row);
-                        const double e_source = mf.get_eigenvals()[spin](source, col);
-                        residual = std::max(
-                            residual, std::abs(sewing(row, col)) * std::abs(e_target - e_source) /
-                                          std::max({1.0, std::abs(e_target), std::abs(e_source)}));
-                        residual =
-                            std::max(residual, std::abs(sewing(row, col)) * mf.get_n_kpoints() *
-                                                   std::abs(mf.get_weight()[spin](target, row) -
-                                                            mf.get_weight()[spin](source, col)));
-                        if (!weights.empty())
-                            residual = std::max(residual, std::abs(sewing(row, col)) *
-                                                              std::abs(weights[spin][target][row] -
-                                                                       weights[spin][source][col]));
-                    }
-                if (!std::isfinite(residual) || residual > tolerance)
-                {
-                    std::ostringstream message;
-                    message << "magnetic KS/endpoint-weight covariance failed: k=" << target
-                            << ", source=" << source << ", spin=" << spin
-                            << ", operation=" << operation << ", residual=" << residual
-                            << "; use the full grid or a symmetry-compatible target/gauge";
-                    throw LIBRPA_RUNTIME_ERROR(message.str());
-                }
-            }
+            for (int spin = 0; spin < spins; ++spin)
+                rotate.apply(member, mf, spin, source, pbc.kfrac_list[source], target,
+                             pbc.kfrac_list[target], generated);
         }
+        collective_all_stage(
+            layout.comm(), "Magnetic covariance",
+            [&]
+            {
+                for (const int target : layout.grid.kpoints_local())
+                    for (int spin = 0; spin < spins; ++spin)
+                    {
+                        const int source = sources[target];
+                        // The reconstruction error also rejects a retained frame
+                        // that does not span a symmetry-invariant subspace.
+                        const auto sewing =
+                            rotation_between_frames(layout, mf, generated, spin, target);
+                        double local = 0.0, residual = 0.0;
+                        for (int j = 0; j < sewing.unitary.nc(); ++j)
+                            for (int i = 0; i < sewing.unitary.nr(); ++i)
+                            {
+                                const int row = layout.states.indx_l2g_r(i);
+                                const int column = layout.states.indx_l2g_c(j);
+                                const double e_target = mf.get_eigenvals()[spin](target, row);
+                                const double e_source = mf.get_eigenvals()[spin](source, column);
+                                double difference =
+                                    std::max(std::abs(e_target - e_source) /
+                                                 std::max({1.0, std::abs(e_target),
+                                                           std::abs(e_source)}),
+                                             nk * std::abs(mf.get_weight()[spin](target, row) -
+                                                           mf.get_weight()[spin](source, column)));
+                                if (!weights.empty())
+                                    difference =
+                                        std::max(difference, std::abs(weights[spin][target][row] -
+                                                                      weights[spin][source][column]));
+                                local = std::max(local,
+                                                 std::abs(sewing.unitary(i, j)) * difference);
+                            }
+                        layout.grid.comm_blacs_h.allreduce(&local, &residual, 1, MPI_MAX);
+                        residual = std::max(
+                            {residual, sewing.reconstruction_error, sewing.unitarity_error});
+                        if (!(residual <= tolerance))
+                        {
+                            std::ostringstream message;
+                            message
+                                << "magnetic KS/endpoint-weight covariance failed: k=" << target
+                                << ", source=" << source << ", spin=" << spin
+                                << ", operation=" << operation << ", residual=" << residual
+                                << "; use the full grid or a symmetry-compatible target/gauge";
+                            throw LIBRPA_RUNTIME_ERROR(message.str());
+                        }
+                    }
+            });
     }
 }
 

@@ -68,16 +68,22 @@ void CrpaQsgwExtension::evaluate_response(qsgw::TaskContext&, const LibrpaOption
                                           int gw_update)
 {
     auto& dataset = *context_;
-    auto model = prepare_crpa_task_model(dataset, options, input_, CrpaTaskMode::SharedGw);
-    emit(dataset, evaluate_crpa_task_from_response(dataset, options, model, response),
-         entering_state, gw_update, false);
+    dataset.with_complete_states(
+        options,
+        [&](const LibrpaOptions& complete)
+        {
+            auto model = prepare_crpa_task_model(dataset, complete, input_, CrpaTaskMode::SharedGw);
+            emit(dataset, evaluate_crpa_task_from_response(dataset, complete, model, response),
+                 entering_state, gw_update, false);
+        });
 }
 
 void CrpaQsgwExtension::state_updated(qsgw::TaskContext&, int)
 {
     auto& dataset = *context_;
     if (!controls_.track_orbitals) return;
-    update_tracking(prepare_crpa_task(dataset, options_, input_));
+    dataset.with_complete_states(options_, [&](const LibrpaOptions& complete)
+                                 { update_tracking(prepare_crpa_task(dataset, complete, input_)); });
     const double capture =
         *std::min_element(tracking_.parent_capture.begin(), tracking_.parent_capture.end());
     global::lib_printf_root(
@@ -113,7 +119,12 @@ void CrpaQsgwExtension::evaluate_final(qsgw::TaskContext&, const LibrpaOptions& 
                                        int completed_iteration)
 {
     auto& dataset = *context_;
-    emit(dataset, compute_crpa_u_task(dataset, options, input_), completed_iteration,
-         completed_iteration, true);
+    dataset.with_complete_states(
+        options,
+        [&](const LibrpaOptions& complete)
+        {
+            emit(dataset, compute_crpa_u_task(dataset, complete, input_), completed_iteration,
+                 completed_iteration, true);
+        });
 }
 }  // namespace librpa_int

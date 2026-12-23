@@ -8,10 +8,10 @@ namespace librpa_int
 namespace qsgw
 {
 
-SpinKMatrixMap build_reference_hamiltonian(
-    const MeanField& reference);
+SpinKMatrixMap build_reference_hamiltonian(const StateLayout& layout, const MeanField& reference);
 
-SpinKMatrixMap assemble_effective_hamiltonian(const SpinKMatrixMap& reference_hamiltonian,
+SpinKMatrixMap assemble_effective_hamiltonian(const StateLayout& layout,
+                                              const SpinKMatrixMap& reference_hamiltonian,
                                               const SpinKMatrixMap& dft_vxc,
                                               const SpinKMatrixMap& exchange,
                                               const SpinKMatrixMap& correlation,
@@ -19,7 +19,8 @@ SpinKMatrixMap assemble_effective_hamiltonian(const SpinKMatrixMap& reference_ha
 
 // The QP equation subtracts the exchange/correlation static operator already
 // contained in the entering Hamiltonian. Its explicit Hartree feedback remains.
-SpinKMatrixMap build_qp_static_subtraction(const SpinKMatrixMap& entering_hamiltonian,
+SpinKMatrixMap build_qp_static_subtraction(const StateLayout& layout,
+                                           const SpinKMatrixMap& entering_hamiltonian,
                                            const SpinKMatrixMap& reference_hamiltonian,
                                            const SpinKMatrixMap& dft_vxc,
                                            const SpinKMatrixMap* delta_hartree = nullptr);

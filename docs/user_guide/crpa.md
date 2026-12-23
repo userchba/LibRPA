@@ -564,8 +564,10 @@ exchange summaries. The U-only route omits W columns. Orbital weights and PDOS
 are enabled by the existing `crpa_output_analysis` default and use the same
 current eigenvectors; no extra physical KS solve is required.
 
-The coupled path currently requires replicated full-BZ states, native minimax
-frequencies and the shared RI coefficient layout. With
+The coupled path requires native minimax frequencies and the shared RI
+coefficient layout. The QSGW task gives the cRPA calculation complete full-BZ
+wavefunctions on every rank and removes them after it; include them in the memory
+estimate of a coupled run. With
 `parallel_routing = libri` and `libri_option = libgdla`, LibGDLA computes
 both the total and excluded
 responses. When GW provides the total response, cRPA reuses it and builds

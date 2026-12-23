@@ -365,23 +365,31 @@ typedef enum
 } LibrpaQsgwOutputKind;
 /** Borrowed output on rank zero only, valid during the callback. spin is
  * zero-based; text_size excludes the terminating zero. The callback presents
- * output only and must not mutate or recursively use the handler/task. */
+ * output only and must not mutate or recursively use the handler/task.
+ *
+ * A Hamiltonian (Hartree, complete complex blocks) arrives in n_blocks calls
+ * with block_index 0 to n_blocks-1, one lattice translation in each call. */
 typedef struct
 {
     LibrpaQsgwOutputKind kind;
     int iteration, spin, append;
     const char *text;
     size_t text_size;
-    const LibrpaLocalizedOperator *hamiltonian;
+    const LibrpaLocalizedBlock *block;
+    int dimension, block_index, n_blocks;
 } LibrpaQsgwOutput;
 typedef int (*LibrpaQsgwOutputSink)(const LibrpaQsgwOutput *, void *user_data);
 
 /** All energies are Hartree unless the field explicitly says eV. Strings and
  * numeric inputs are copied by the call receiving them. Checkpoints preserve
  * the immutable input eigenframe; original producer inputs remain required.
- * Keep the handler alive until the task is deleted. After preparation keep
- * its SCF eigenframe/grid fixed; finish band/Coulomb/velocity input before
- * run. Do not modify or reenter the handler during run or its callbacks. Call prepare and
+ * The task moves the SCF and band eigenvectors of the handler to the k-point
+ * process groups, as use_kpara_scf_eigvec = LIBRPA_SWITCH_ON does, and leaves
+ * them there.
+ * Keep the handler alive until the task is deleted. Deletion is collective and
+ * comes before MPI_Finalize, because the task can own communicators.
+ * After preparation keep its SCF eigenframe/grid fixed; finish band/Coulomb/velocity
+ * input before run. Do not modify or reenter the handler during run or its callbacks. Call prepare and
  * set_input collectively before the single run call. Creating the task also
  * drops any native head/wing full-grid frame that an earlier G0W0/cRPA task of
  * the same handler left behind: that frame belongs to the task that armed it. */

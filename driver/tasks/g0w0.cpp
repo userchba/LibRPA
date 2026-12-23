@@ -37,7 +37,6 @@ using librpa_int::collective_all_stage;
 static void prepare_g0w0_native_velocity(bool prepare_optical = true)
 {
     using namespace librpa_int;
-    using librpa::reader::read_distributed_csr;
     const auto &comm = global::mpi_comm_global_h;
     const auto &params = driver::driver_params;
     const auto input_path = [&](const std::string &filename)
@@ -47,41 +46,19 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
                                                               : 1.0;
     const double length_scale = params.g0w0_rr_unit == "Angstrom" ? ANG2BOHR : 1.0;
 
-    // Every rank keeps its share of the nonzeros. S and r use their upper triangle.
+    std::vector<std::string> hamiltonians{input_path(params.g0w0_fn_hr)};
+    if (!params.g0w0_fn_hr_spin1.empty()) hamiltonians.push_back(input_path(params.g0w0_fn_hr_spin1));
     global::profiler.start("read_native_operators", "Read H(R), S(R) and r(R)");
-    const auto overlap = read_distributed_csr(comm, input_path(params.g0w0_fn_sr), 1, true, 1.0);
-    const auto position =
-        read_distributed_csr(comm, input_path(params.g0w0_fn_rr), 3, true, length_scale);
-    std::vector<librpa::reader::DistributedCsr> hamiltonians;
-    hamiltonians.push_back(
-        read_distributed_csr(comm, input_path(params.g0w0_fn_hr), 1, false, energy_scale));
-    if (!params.g0w0_fn_hr_spin1.empty())
-        hamiltonians.push_back(read_distributed_csr(comm, input_path(params.g0w0_fn_hr_spin1), 1,
-                                                    false, energy_scale));
+    const librpa::reader::NativeOperatorFiles files(comm, input_path(params.g0w0_fn_sr),
+                                                    input_path(params.g0w0_fn_rr), length_scale,
+                                                    hamiltonians, energy_scale);
     global::profiler.stop("read_native_operators");
 
-    const auto view = [](const std::vector<LibrpaLocalizedEntry> &entries)
-    { return LibrpaLocalizedEntries{entries.size(), entries.data()}; };
-    std::vector<LibrpaLocalizedEntries> h_views;
-    LibrpaDistributedVelocityInput input{};
+    auto input = files.input();
     collective_all_stage(
         comm, "G0W0 native operator input",
         [&]
         {
-            input.dimension = overlap.dimension;
-            bool consistent = position.dimension == input.dimension;
-            for (const auto &hamiltonian : hamiltonians)
-            {
-                consistent = consistent && hamiltonian.dimension == input.dimension;
-                h_views.push_back(view(hamiltonian.components[0]));
-            }
-            if (!consistent)
-                throw LIBRPA_RUNTIME_ERROR("Native H(R), S(R) and r(R) dimensions differ");
-            input.n_spins = static_cast<int>(h_views.size());
-            input.hamiltonian = h_views.data();
-            input.overlap = view(overlap.components[0]);
-            for (int axis = 0; axis < 3; ++axis)
-                input.position[axis] = view(position.components[axis]);
             if (comm.is_root() && prepare_optical &&
                 driver::get_bool(driver::opts.use_2d_dielectric))
             {

@@ -429,7 +429,8 @@ static void validate_input_parameters()
             throw std::runtime_error("crpa_residual_tol must be finite and positive");
         if (params.crpa_analysis_only && !params.crpa_output_analysis)
             throw std::runtime_error("crpa_analysis_only requires crpa_output_analysis");
-        if (driver::opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
+        // The QSGW companion makes complete states from the distributed ones.
+        if (task != "qsgw" && driver::opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
             throw std::runtime_error("crpa requires full-grid replicated KS states");
         if (params.crpa_output_analysis)
         {
@@ -747,6 +748,13 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_double(opts, vq_threshold);
 
     _parse_switch(opts, use_kpara_scf_eigvec);
+    if (task_normalized == "qsgw")
+    {
+        // The states and the Hamiltonian of QSGW are always distributed.
+        opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_ON;
+        if (opts.parallel_routing == LIBRPA_ROUTING_AUTO)
+            opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    }
 
     _parse_string_post(opts, tfgrids_type, get_tfgrid_type);
     if (flag != 0) // backward compatible

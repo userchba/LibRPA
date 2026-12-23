@@ -139,6 +139,9 @@ def run_rank(binary, mpiexec, ranks, root, template, dataset):
     home.mkdir()
     common = {
         "g0w0_hr_unit": "Ry", "tfgrids_freq_min": "0.4", "tfgrids_freq_max": "4.0",
+        # With an automatic range, the last digit of an eigenvalue changes the
+        # time-frequency transforms, and Sigma by 1e-11 relative.
+        "minimax_emin": "0.5", "minimax_emax": "3.0",
         "use_fullcoul_eps": "true", "use_fullcoul_wc": "true",
         "crpa_species_labels": "X", "crpa_correlated_species": "X",
         "crpa_parent_orbitals": "s", "crpa_output_orbitals": "s",

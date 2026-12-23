@@ -3,6 +3,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "../../mpi/collective_stage.h"
 #include "../meanfield_mpi.h"
 
 namespace librpa_int
@@ -10,7 +11,7 @@ namespace librpa_int
 namespace qsgw
 {
 
-void validate_projection_target(const MeanField& reference,
+void validate_projection_target(const StateLayout& layout, const MeanField& reference,
                                 const std::vector<Vector3_Order<double>>& kpoints,
                                 const int expected_n_spins, const int expected_n_spinors,
                                 const int expected_n_aos, const std::string& label)
@@ -46,43 +47,16 @@ void validate_projection_target(const MeanField& reference,
         }
     }
 
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-    {
-        for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
-        {
-            for (int kpoint = 0; kpoint < reference.get_n_kpoints(); ++kpoint)
-            {
-                const ComplexMatrix* wavefunction =
-                    reference.find_wfc(spin, spinor, kpoint);
-                if (wavefunction == nullptr ||
-                    wavefunction->nr != reference.get_n_bands() ||
-                    wavefunction->nc != reference.get_n_aos())
-                {
-                    throw std::invalid_argument(
-                        "QSGW " + label +
-                        " projection wavefunction map is incomplete or malformed");
-                }
-                for (int index = 0; index < wavefunction->size; ++index)
-                {
-                    const cplxdb value = wavefunction->c[index];
-                    if (!std::isfinite(value.real()) ||
-                        !std::isfinite(value.imag()))
-                    {
-                        throw std::invalid_argument(
-                            "QSGW " + label +
-                            " projection wavefunction contains non-finite data");
-                    }
-                }
-            }
-        }
-    }
+    collective_all_stage(layout.comm(), "QSGW " + label + " projection target",
+                         [&] { layout.check(reference, "QSGW " + label + " projection"); });
 }
 
-void validate_live_symmetry_state(const MeanField& meanfield, const AtomicBasis& basis,
+void validate_live_symmetry_state(const StateLayout& layout, const MeanField& meanfield,
+                                  const AtomicBasis& basis,
                                   const PeriodicBoundaryData& pbc,
                                   const SymmetryContext& symmetry, const bool expanded_from_ibz)
 {
-    validate_projection_target(meanfield, pbc.kfrac_list, meanfield.get_n_spins(),
+    validate_projection_target(layout, meanfield, pbc.kfrac_list, meanfield.get_n_spins(),
                                meanfield.get_n_spinor(), meanfield.get_n_aos(), "live symmetry");
 
     const auto& energies = meanfield.get_eigenvals();
@@ -114,7 +88,7 @@ void validate_live_symmetry_state(const MeanField& meanfield, const AtomicBasis&
         symmetry.available && basis.has_l_shells() && kpoints == pbc.get_n_cells_bvk() &&
         pbc.kfrac_list_full.size() == static_cast<std::size_t>(kpoints);
     if (!legacy_scalar_full_grid)
-        validate_symmetry_band_weights(meanfield, basis, pbc, symmetry);
+        validate_symmetry_band_weights(layout, meanfield, basis, pbc, symmetry);
 }
 
 } // namespace qsgw

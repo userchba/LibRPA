@@ -323,10 +323,8 @@ static void initialize_ds_chi0_impl(Dataset &ds, const LibrpaOptions &opts, bool
         throw LIBRPA_RUNTIME_ERROR(
             "n_bands_exclude_chi0 must be between 0 and the number of input bands");
     const bool use_symmetry = opts.use_symmetry_rpa == LIBRPA_SWITCH_ON;
-    if (qstar_only && (ds.mf.get_n_kpoints() != ds.pbc.get_n_cells_bvk() ||
-                       opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON))
-        throw LIBRPA_INVALID_ARGUMENT(
-            "q-star-only response requires replicated full-grid KS states");
+    if (qstar_only && ds.mf.get_n_kpoints() != ds.pbc.get_n_cells_bvk())
+        throw LIBRPA_INVALID_ARGUMENT("q-star-only response requires full-grid KS states");
     if (qstar_only && use_symmetry && ds.mf.get_n_spinor() == 2 && !ds.spg_spin_ops_explicit)
         throw LIBRPA_INVALID_ARGUMENT(
             "SOC cRPA symmetry requires an explicit magnetic operation table and grey-group "

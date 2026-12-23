@@ -12,17 +12,37 @@
 
 #include "../core/analycont.h"
 #include "../core/qsgw/correlation_potential.h"
+#include "distributed_states.h"
 
 using librpa_int::AnalyContPade;
 using librpa_int::cplxdb;
 using librpa_int::Matz;
 using librpa_int::MeanField;
-using librpa_int::qsgw::build_qsgw_correlation_potential;
 using librpa_int::qsgw::CorrelationPotentialMode;
 using librpa_int::qsgw::CorrelationPotentialSettings;
 
 namespace
 {
+
+// Vc of one spin and k point; the other ones have the same self-energy.
+Matz build_qsgw_correlation_potential(const MeanField& meanfield,
+                                      const std::vector<double>& frequencies,
+                                      const std::map<double, Matz>& sigma, const int spin,
+                                      const int kpoint,
+                                      const CorrelationPotentialSettings& settings)
+{
+    const librpa_test::DistributedStates states(meanfield);
+    librpa_int::qsgw::SpinKFrequencyMatrixMap local;
+    for (int s = 0; s < meanfield.get_n_spins(); ++s)
+        for (const int k : states.layout.grid.kpoints_local())
+            for (const auto& [frequency, matrix] : sigma)
+                local[s][k][frequency] = states.cut(matrix, states.layout.states);
+    return states
+        .collect(librpa_int::qsgw::build_qsgw_correlation_potential(states.layout, meanfield,
+                                                                    frequencies, local, settings))
+        .at(spin)
+        .at(kpoint);
+}
 
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-13)
 {
@@ -365,6 +385,35 @@ void test_spin_and_kpoint_selection_against_analytic_rational_reference()
     run_complex_rational_staticization_test(meanfield);
 }
 
+void test_zero_offdiagonal()
+{
+    MeanField meanfield(1, 1, 2, 2);
+    meanfield.get_eigenvals()[0](0, 0) = -0.4;
+    meanfield.get_eigenvals()[0](0, 1) = 0.6;
+    meanfield.get_efermi() = 0.1;
+    const std::vector<double> frequencies{1.0, 2.0, 4.0, 8.0};
+    std::map<double, Matz> sigma;
+    for (const double frequency : frequencies)
+    {
+        Matz matrix(2, 2, librpa_int::MAJOR::ROW);
+        matrix(0, 0) = 0.4 / (cplxdb{0.0, frequency} + 2.0);
+        matrix(1, 1) = 0.3 / (cplxdb{0.0, frequency} + 2.0);
+        matrix(0, 1) = matrix(1, 0) = 0.0;
+        sigma.emplace(frequency, matrix);
+    }
+    for (const auto mode : {CorrelationPotentialMode::ModeA, CorrelationPotentialMode::ModeB})
+    {
+        CorrelationPotentialSettings settings;
+        settings.mode = mode;
+        const Matz potential =
+            build_qsgw_correlation_potential(meanfield, frequencies, sigma, 0, 0, settings);
+        assert(std::abs(potential(0, 0) - 0.4 / 1.5) < 1.0e-13);
+        assert(std::abs(potential(1, 1) - 0.3 / 2.5) < 1.0e-13);
+        assert(potential(0, 1) == cplxdb(0.0, 0.0));
+        assert(potential(1, 0) == cplxdb(0.0, 0.0));
+    }
+}
+
 }  // namespace
 
 void test_ridge_selection_with_noisy_samples()
@@ -450,14 +499,17 @@ void test_selected_methods_against_rational_matrix()
             }
 }
 
-int main()
+int main(int argc, char** argv)
 {
-    test_selected_methods_against_rational_matrix();
-    test_ridge_selection_with_noisy_samples();
-    test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();
-    test_optional_resampling_matches_the_upstream_two_stage_pade();
-    test_two_stage_parameter_counts_follow_upstream_order();
-    test_complex_spinor_staticization_against_analytic_rational_reference();
-    test_spin_and_kpoint_selection_against_analytic_rational_reference();
-    return 0;
+    return librpa_test::run_mpi_test(argc, argv, []
+    {
+        test_selected_methods_against_rational_matrix();
+        test_ridge_selection_with_noisy_samples();
+        test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();
+        test_optional_resampling_matches_the_upstream_two_stage_pade();
+        test_two_stage_parameter_counts_follow_upstream_order();
+        test_complex_spinor_staticization_against_analytic_rational_reference();
+        test_spin_and_kpoint_selection_against_analytic_rational_reference();
+        test_zero_offdiagonal();
+    });
 }

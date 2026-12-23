@@ -21,20 +21,24 @@ Iteration, numerical state and checkpoint handling live in `src/core/qsgw`;
 the driver's output callback writes the requested tables and native CSR files.
 The task API is available without building the command-line driver.
 
-## Parallel GW builds
+## Parallel distribution
 
-Set `use_kpara_scf_eigvec = true` with `parallel_routing = libri` to distribute
-the current wavefunctions over k-point groups during each GW build. This works
-with `libri_option = libri` and `libri_option = libgdla`. For a symmetry-reduced
-SCF mesh, provide the magnetic symmetry data and enable `use_symmetry = true`.
-Shared QSGW/cRPA still requires `use_kpara_scf_eigvec = false`.
+QSGW always distributes its matrices: the ranks form k-point groups, and each
+group stores the wavefunctions, Hamiltonians, potentials and velocity matrices of
+its k points as block-cyclic matrices. `task = qsgw` therefore sets
+`use_kpara_scf_eigvec = true` and changes `parallel_routing = auto` to `libri`.
+Other routes are rejected. This works with `libri_option = libri` and
+`libri_option = libgdla`. For a symmetry-reduced SCF mesh, provide the magnetic
+symmetry data and enable `use_symmetry = true`.
 
-The driver reads replicated SCF and optional band-path wavefunctions. API
-callers must also supply complete wavefunctions on every rank. Each iteration
-extracts the local blocks for the response, exchange and correlation kernels.
-Fixed-basis projections, live-state updates, optical preparation and checkpoints
-retain the replicated layout. Budget for a complete reference and current
-wavefunctions on each rank even with k-point parallelism enabled.
+Every rank reads its own part of the wavefunction, velocity, Vxc and H(R), S(R)
+and r(R) files. API callers can supply complete wavefunctions on every rank or
+only the block of the rank. The checkpoint is one file. Rank zero writes and reads
+it, and holds one matrix of one k point at a time.
+
+These data are still complete on every rank: eigenvalues and occupations; the
+density matrices, AO operators and RI inputs of the Hartree feedback; and the
+wavefunctions of a coupled cRPA calculation, during that calculation only.
 
 ## Hartree density feedback
 
@@ -325,14 +329,13 @@ qsgw_headwing_velocity = current_hr
 `qsgw_fn_sr` defaults to `srs1_nao.csr` and `qsgw_fn_rr` to `rr.csr`; ordinary
 ABACUS files need no filename overrides. Paths are relative to `input_dir`
 unless absolute. This mode requires a full,
-unshifted uniform mesh, replicated wavefunctions and a complete square AO/state
+unshifted uniform mesh and a complete square AO/state
 basis, with full-grid inputs or the paired IBZ expansion described above. The native SOC reader accepts a
 complete two-component spinor reference with matching full-dimension S/r,
 one physical spin channel and `2 * N_AO` states. Both reference and live
 coefficients use AO-major/spinor-minor ordering; the entire complex Hamiltonian,
 including cross-spinor entries, enters the same velocity projector. For this
-SOC route requires explicit magnetic metadata when symmetry is enabled;
-k-parallel input remains unsupported. S/r and the native DFT baseline remain fixed.
+SOC route requires explicit magnetic metadata when symmetry is enabled. S/r and the native DFT baseline remain fixed.
 This mode also reads matching `hrs1_nao.csr` in Ry, plus `hrs2_nao.csr` for a
 second physical collinear channel, even if HR export is disabled. At each
 entering iteration, the driver embeds the complete reference-basis Hamiltonian
@@ -383,14 +386,10 @@ mesh. This repairs mesh precision; the unique off-mesh range of discarded
 terms cannot be recovered from mesh samples. It does not establish off-mesh
 accuracy or replace material convergence tests.
 
-The shared internal C++ kernel in `src/core/headwing_velocity.h` accepts
-localized matrices rather than filenames. Its Fourier and upper-triangle
-operations are shared through `src/math/localized_operator.h`. QSGW reconstruction
-and live refresh remain in `src/core/qsgw/headwing_velocity.h`.
-For model controls, its QSGW-specific
-`solve_localized_velocity(H, operators, k_fractional, lattice_bohr)` performs
-one generalized eigensolve and returns all `eigenvalues_ha`, AO-row/band-column
-`ket_coefficients`, and three `velocity_ha_bohr` matrices in that same frame.
+G0W0, cRPA and QSGW use the same internal kernel, `build_native_velocity` in
+`src/core/native_velocity.h`. It accepts distributed operator nonzeros rather than
+filenames; `src/core/bloch_operator.h` holds the Fourier sums. The QSGW
+reconstruction and live refresh are in `src/core/qsgw/headwing_velocity.h`.
 H contains full complex entries in Ha; S is dimensionless and r is in Bohr.
 The lattice contains row vectors in Bohr, and fractional k uses
 `exp(+i 2*pi*k.R)` while the derivative is Cartesian, in inverse Bohr.
@@ -401,15 +400,14 @@ PyATB retains complex diagonal roundoff. The consistency claim concerns
 physically Hermitian models, with the residuals reported, and does not
 extend to arbitrary invalid complex diagonal inputs.
 
-For the iterative consumer, `compute_localized_velocity_in_frame` accepts
-the already selected complete entering E/C and uses the same numerical core.
-`compute_live_headwing_velocity` calls this form after building the current
-native-baseline H(R), preserving the live orbital frame used by the RI response.
+`AoHamiltonian::velocity` calls the kernel with the energies and wavefunctions that
+enter the update, which preserves the live orbital frame used by the RI response.
 Consequently each head/wing refresh needs no external PyATB process and no
-second eigensolve. These are internal numerical interfaces; no public C or
-Fortran binding is added. Scalar full-matrix controls cover the model solve
-and the retained three entering Si frames. SOC uses the same complex model
-solve and projector. Symmetry sewing and fractional-occupation response require
+second eigensolve. The DFT H(R) stays sparse. The correction to it is added at the
+k points as a block-cyclic matrix, so no rank stores the current H(R). These are
+internal numerical interfaces; no public C or Fortran binding is added. Scalar
+full-matrix controls cover the model solve and the retained three entering Si
+frames. SOC uses the same projector. Symmetry sewing and fractional-occupation response require
 separate validation beyond the full-BZ integer-occupation controls.
 
 The SOC controls include complex nonorthogonal and degenerate spinor models,
@@ -706,8 +704,8 @@ setting. Periodic-route checkpoints with effective beta below 1 cannot
 continue under the new policy because the existing beta check rejects the
 change; effective-beta-1 checkpoints remain compatible.
 Other producer files and numerical controls must also remain unchanged; the
-checkpoint does not validate every input. MPI size can change because these
-tasks require replicated wavefunctions. This experimental binary format
+checkpoint does not validate every input. MPI size can change because the
+file does not depend on the matrix distribution. This experimental binary format
 rejects incompatible byte order and accepts legacy fixed-mode versions 1--3.
 The rotated-reference velocity map writes version 5 without cut and version
 9 with shifted mode 1, preserving its immutable-velocity contract. The

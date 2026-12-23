@@ -1,10 +1,12 @@
 #pragma once
 
+#include <fstream>
 #include <istream>
 #include <string>
 #include <tuple>
 
 #include "../../src/math/localized_operator.h"
+#include "librpa_input.h"
 
 namespace librpa::reader
 {
@@ -17,26 +19,36 @@ enum class CsrFormat
 //! AO dimension, number of R blocks and layout. Leaves input at the first block.
 std::tuple<int, int, CsrFormat> read_csr_header(std::istream& input);
 
-// Native ABACUS compact/legacy/HContainer CSR: S dimensionless, r in Bohr.
-// QSGW supplies its current H in memory. G0W0 and native-baseline QSGW export
-// read the original DFT H below.
-librpa_int::LocalizedAoOperators read_headwing_ao_operators(const std::string& overlap_file,
-                                                            const std::string& position_file,
-                                                            double position_scale_bohr = 1.0);
 // Original DFT H(R): retain all complex entries and independent R support.
 // The driver supplies the explicit conversion from input energy to Hartree.
 librpa_int::LocalizedMatrix read_headwing_hamiltonian_csr(const std::string& filename,
                                                           double energy_scale_ha);
-// Diagnostic model actually differentiated for one entering QSGW update.
-// Full complex CSR values are in eV; no entry threshold is applied.
-void write_headwing_hamiltonian_csr(const std::string& filename,
-                                    const librpa_int::LocalizedMatrix& blocks);
-// Complete mixed/post-cut QSGW operator: Ha input, HContainer complex CSR17 in Ry.
-// Retain the complete H/S/r support union, padding missing H blocks with exact
-// zeros without changing the original S/r operators. Publish by atomic rename.
-// Collinear channels have spin_directions=2; scalar/SOC use 1. Index is one-based.
-void write_qsgw_hamiltonian_csr(const std::string& filename,
-                                const librpa_int::LocalizedMatrix& blocks,
-                                const librpa_int::LocalizedAoOperators& operators, int iteration,
-                                int spin_directions = 1, int spin_index = 1);
+
+//! Writes the complete complex H(R) of one spin, one R block at a time. The file
+//! appears under its name after the last block. The input is in Hartree.
+class HamiltonianCsrWriter
+{
+public:
+    //! Modern: the HContainer layout of a QSGW Hamiltonian, in Ry, with 17
+    //! significant digits. Collinear channels have spin_directions = 2, and
+    //! scalar and SOC cases use 1. spin_index is one-based.
+    //! Legacy: the model that a QSGW head/wing update differentiates, in eV.
+    HamiltonianCsrWriter(const std::string& filename, CsrFormat format, int dimension,
+                         int n_blocks, int iteration = 0, int spin_directions = 1,
+                         int spin_index = 1);
+    //! Remove an incomplete file.
+    ~HamiltonianCsrWriter();
+    HamiltonianCsrWriter(const HamiltonianCsrWriter&) = delete;
+    HamiltonianCsrWriter& operator=(const HamiltonianCsrWriter&) = delete;
+
+    void write(const LibrpaLocalizedBlock& block);
+    bool complete() const { return remaining_ == 0; }
+
+private:
+    std::string filename_, temporary_;
+    std::ofstream output_;
+    bool modern_;
+    int dimension_, remaining_;
+    double scale_;
+};
 }  // namespace librpa::reader

@@ -976,7 +976,11 @@ void Chi0::set_band_selection(const BandSelection &selection)
     {
         try
         {
-            validate_symmetry_band_weights(mf, atbasis_wfc, pbc, symmetry_context, candidate);
+            // Every rank has the complete wave functions here.
+            const StateGrids grids(MPI_COMM_SELF, mf.get_n_kpoints(), mf.get_n_aos(),
+                                   mf.get_n_states());
+            validate_symmetry_band_weights(grids.layout(), mf, atbasis_wfc, pbc, symmetry_context,
+                                           candidate);
         }
         catch (const std::exception &failure)
         {

@@ -10,16 +10,18 @@
 #include <stdexcept>
 
 #include "../core/qsgw/hamiltonian_cut.h"
+#include "../core/qsgw/hamiltonian_mixing.h"
+#include "distributed_states.h"
 
 using librpa_int::cplxdb;
 using librpa_int::MAJOR;
 using librpa_int::Matz;
 using librpa_int::MeanField;
-using librpa_int::qsgw::apply_hamiltonian_cut;
 using librpa_int::qsgw::hamiltonian_cut_mode_from_int;
 using librpa_int::qsgw::HamiltonianCutMode;
 using librpa_int::qsgw::HamiltonianCutOptions;
-using librpa_int::qsgw::SpinKMatrixMap;
+using librpa_int::SpinKMatrixMap;
+using librpa_test::DistributedStates;
 
 namespace
 {
@@ -27,6 +29,16 @@ namespace
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-13)
 {
     assert(std::abs(actual - expected) < tolerance);
+}
+
+SpinKMatrixMap apply_hamiltonian_cut(const SpinKMatrixMap& hamiltonian,
+                                     const SpinKMatrixMap& reference, const MeanField& live,
+                                     const HamiltonianCutOptions& options)
+{
+    const DistributedStates states(live);
+    return states.collect(librpa_int::qsgw::apply_hamiltonian_cut(
+        states.layout, states.distribute(hamiltonian), states.distribute(reference), live,
+        options));
 }
 
 Matz make_matrix(const int dimension, const double diagonal_offset)
@@ -47,7 +59,7 @@ Matz make_matrix(const int dimension, const double diagonal_offset)
 
 MeanField make_live_meanfield()
 {
-    MeanField live(1, 1, 5, 1, 1);
+    MeanField live(1, 1, 5, 5, 1);
     live.get_efermi() = 0.0;
     live.get_eigenvals()[0](0, 0) = -2.0;
     live.get_eigenvals()[0](0, 1) = -0.5;
@@ -86,7 +98,7 @@ void test_mode_zero_is_an_exact_uncut_copy()
 
 void test_default_cut_retains_ten_empty_states()
 {
-    MeanField live(1, 1, 14, 1, 1);
+    MeanField live(1, 1, 14, 14, 1);
     live.get_efermi() = 0.0;
     for (int band = 0; band < 14; ++band) live.get_eigenvals()[0](0, band) = band - 1.5;
 
@@ -147,14 +159,50 @@ void test_keep_covering_all_bands_is_uncut()
             assert_close(result.at(0).at(0)(row, column), raw.at(0).at(0)(row, column));
 }
 
+void test_mixing_and_residual_cover_every_rank()
+{
+    const DistributedStates states(3, 5, 5);
+    SpinKMatrixMap input, output;
+    double square_sum = 0.0, maximum = 0.0;
+    for (int spin = 0; spin < 2; ++spin)
+        for (int k = 0; k < 3; ++k)
+        {
+            input[spin][k] = make_matrix(5, 1.0 + spin);
+            output[spin][k] = make_matrix(5, 0.5 * k);
+            for (int band = 0; band < 5; ++band)
+            {
+                const double difference = std::abs(0.5 * k - 1.0 - spin);
+                square_sum += difference * difference;
+                maximum = std::max(maximum, difference);
+            }
+        }
+    const auto local_input = states.distribute(input), local_output = states.distribute(output);
+    const auto residual = librpa_int::qsgw::measure_spin_k_hamiltonian_residual(
+        states.layout.comm(), local_output, local_input);
+    assert_close(residual.l2, std::sqrt(square_sum));
+    assert_close(residual.maximum, maximum);
+    const auto mixed = states.collect(
+        librpa_int::qsgw::mix_spin_k_hamiltonian(local_input, local_output, 0.25));
+    for (int spin = 0; spin < 2; ++spin)
+        for (int k = 0; k < 3; ++k)
+            for (int i = 0; i < 5; ++i)
+                for (int j = 0; j < 5; ++j)
+                    assert_close(mixed.at(spin).at(k)(i, j),
+                                 0.75 * input.at(spin).at(k)(i, j) +
+                                     0.25 * output.at(spin).at(k)(i, j));
+}
+
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    test_mode_zero_is_an_exact_uncut_copy();
-    test_default_cut_retains_ten_empty_states();
-    test_mode_one_adds_hartree_shift_to_reference_diagonal();
-    test_keep_covering_all_bands_is_uncut();
-    std::cout << "test_qsgw_hamiltonian_cut: all tests passed\n";
-    return 0;
+    return librpa_test::run_mpi_test(argc, argv,
+                                     []
+                                     {
+                                         test_mode_zero_is_an_exact_uncut_copy();
+                                         test_default_cut_retains_ten_empty_states();
+                                         test_mode_one_adds_hartree_shift_to_reference_diagonal();
+                                         test_keep_covering_all_bands_is_uncut();
+                                         test_mixing_and_residual_cover_every_rank();
+                                     });
 }
