@@ -22,8 +22,6 @@ template <typename Tdata>
 class Tensor
 {
 private:
-    std::vector<std::size_t> shape;
-
     static std::size_t shape_size_(const std::vector<std::size_t> &shape_in)
     {
         std::size_t size = 1;
@@ -53,6 +51,8 @@ private:
     }
 
 public:
+    // Public, as in RI::Tensor.
+    std::vector<std::size_t> shape;
     std::shared_ptr<std::valarray<Tdata>> data;
 
     Tensor(): data(std::make_shared<std::valarray<Tdata>>())
