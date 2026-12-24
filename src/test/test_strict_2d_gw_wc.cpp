@@ -104,10 +104,11 @@ double check_matrix(const Matz &actual, const Matz &expected)
 }
 
 void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
-                       bool gpu = false, bool filtered = false, bool kpara = false)
+                       bool gpu = false, bool filtered = false, bool kpara = false,
+                       bool negative = false)
 {
     const int naux = rotation.nr();
-    const int retained = filtered ? naux - 1 : naux;
+    const int retained = filtered || negative ? naux - 1 : naux;
     const int nbody = retained - 1;
     const double threshold = filtered ? 0.5 : 0.;
     PeriodicBoundaryData pbc;
@@ -142,10 +143,15 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
     for (int i = 0; i != naux; ++i) root(i, i) = 4.0 * std::pow(0.5, i);
     const auto scaled_eigenvectors = rotation * root;
     const auto full_root = scaled_eigenvectors * rotation.get_transpose(true);
-    const auto coulomb = full_root * full_root;
+    auto coulomb = full_root * full_root;
+    if (negative)  // Every path must drop the last mode, whose eigenvalue becomes -0.4.
+        for (int i = 0; i != naux; ++i)
+            for (int j = 0; j != naux; ++j)
+                coulomb(i, j) -= (std::norm(root(naux - 1, naux - 1)) + 0.4) *
+                                 rotation(i, naux - 1) * std::conj(rotation(j, naux - 1));
     auto retained_root = root.copy();
-    if (filtered) retained_root(naux - 1, naux - 1) = 0.;
-    const auto sqrt_coulomb = filtered ? rotation * retained_root * rotation.get_transpose(true) : full_root;
+    if (retained < naux) retained_root(naux - 1, naux - 1) = 0.;
+    const auto sqrt_coulomb = retained < naux ? rotation * retained_root * rotation.get_transpose(true) : full_root;
     atpair_k_cplx_mat_t coulomb_blocks;
     // LibRI collects unique owner blocks; replicated inputs would be summed.
     for (const auto &q : pbc.klist_coul)
@@ -244,7 +250,7 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
                                                              qx, qy, weights, qmax, gamma_area);
                 wc = strict_2d_transform_pw_wc_to_auxiliary_basis(
                     wc, reference.get_strict_2d_pw_to_auxiliary_scale());
-                if (filtered)
+                if (retained < naux)
                 {
                     Matz embedded(naux, naux, MAJOR::COL);
                     for (int i = 0; i < retained; ++i)
@@ -378,13 +384,14 @@ int main(int argc, char **argv)
         rotation(3, 3) = 1.0;
         test_complete_wc(blacs_h, identity, gpu, false, kpara);
         test_complete_wc(blacs_h, rotation, gpu, false, kpara);
+        test_complete_wc(blacs_h, rotation, gpu, false, kpara, true);
         if (gpu)
         {
             test_complete_wc(blacs_h, identity, true, true, kpara);
             test_complete_wc(blacs_h, rotation, true, true, kpara);
         }
         if (gpu && blacs_h.myid == 0)
-            std::cout << "STRICT_2D_GW_GPU_FULL_CALLER_PASS cases=4" << std::endl;
+            std::cout << "STRICT_2D_GW_GPU_FULL_CALLER_PASS cases=5" << std::endl;
     }
     global::finalize_global_io();
     global::finalize_global_mpi();

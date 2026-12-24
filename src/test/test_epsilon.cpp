@@ -1940,6 +1940,8 @@ void test_direct_wc_parity(const BlacsCtxtHandler &blacs_h, bool gpu)
 
     // Case 1 & 2: Single-Gamma real FP64 with exact zero eigenvalue {5.0, 1.8, 0.7, 0.0}
     // (both without head and with negative head + zero chi0 frequency).
+    // The negative last eigenvalue checks that the direct solve drops this mode like sqrt(V).
+    for (const double last_mode : {0.0, -0.4})
     for (const bool with_head : {false, true})
     {
         PeriodicBoundaryData pbc;
@@ -1956,7 +1958,7 @@ void test_direct_wc_parity(const BlacsCtxtHandler &blacs_h, bool gpu)
         desc_wfc.init(2, 2, 1, 1, 0, 0);
         desc_aux.init(n, n, 2, 2, 0, 0);
         const SymmetryContext symmetry;
-        const auto bare = make_coulomb({5.0, 1.8, 0.7, 0.0});
+        const auto bare = make_coulomb({5.0, 1.8, 0.7, last_mode});
         Matz chi_ch(n, n, MAJOR::COL);
         chi_ch(0, 0) = -0.22; chi_ch(1, 1) = -0.15; chi_ch(2, 2) = -0.09; chi_ch(3, 3) = -0.06;
         chi_ch(0, 3) = chi_ch(3, 0) = 0.03;
@@ -2003,11 +2005,12 @@ void test_direct_wc_parity(const BlacsCtxtHandler &blacs_h, bool gpu)
 
     // Case 3 & 4: Multi-k Complex (Gamma + q=(PI/4,0,0), 3D option=3 full head/wing vs option=0 head-only)
     // with non-zero head & wing AND exact zero Coulomb mode + Cholesky_v check on SPD V.
+    for (const double last_mode : {0.0, -0.4})
     for (const bool test_3d_headwing : {true, false})
     {
         for (const bool cholesky_spd : {false, true})
         {
-            if (test_3d_headwing && cholesky_spd) continue;
+            if ((test_3d_headwing || last_mode < 0.0) && cholesky_spd) continue;
             PeriodicBoundaryData pbc;
             pbc.set_latvec({4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 6.0});
             pbc.set_kgrids_kvec(2, 1, 1, {0.0, 0.0, 0.0, PI / 4.0, 0.0, 0.0});
@@ -2035,7 +2038,7 @@ void test_direct_wc_parity(const BlacsCtxtHandler &blacs_h, bool gpu)
                     velocity[0][k][a](0, 1) = velocity[0][k][a](1, 0) = 0.18 + 0.07 * a;
 
             const auto bare = make_coulomb(cholesky_spd ? std::array<double, 4>{5.0, 1.8, 0.7, 0.4}
-                                                        : std::array<double, 4>{5.0, 1.8, 0.7, 0.0});
+                                                        : std::array<double, 4>{5.0, 1.8, 0.7, last_mode});
             atpair_k_cplx_mat_t bare_blocks;
             ResponseMap template_chi0;
             for (std::size_t iq = 0; iq < pbc.klist_coul.size(); ++iq)

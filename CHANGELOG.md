@@ -125,6 +125,10 @@
 
 ### Fixed
 
+- The direct Wc solver (`use_direct_wc = t`, the default) drops the negative modes of the
+  Coulomb matrix, as the square-root path does. Before this fix it kept them. This changed
+  cRPA, and G0W0 and QSGW with `use_fullcoul_eps` equal to `use_fullcoul_wc`, when the
+  Coulomb matrix is not positive definite.
 - QSGW creates the DDLA handle before the first head/wing build, as G0W0 and RPA do. The
   first update used the slow wing path on GPU builds.
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex

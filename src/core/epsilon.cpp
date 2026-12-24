@@ -3313,6 +3313,23 @@ WcFreqQResult compute_Wc_freq_q_impl(
             find_largest_eigenpair_lanczos(v, work_desc, n_abf, direct_lambda0, u, desc_gamma_head);
         };
 
+        // The square-root path drops the Coulomb modes below the threshold, but the direct solve
+        // uses V itself. A successful Cholesky factorization shows that V has no such mode.
+        const auto has_negative_mode = [&](const auto *v, auto *scratch) {
+            const auto count = work_desc.m_loc() == 0 ? 0 : as_size(work_desc.lld()) * work_desc.n_loc();
+            if (count > 0) LaConnector::copy_local(scratch, v, count, work_desc);
+            int info = 0;
+            LaConnector::ppotrf('L', n_abf, scratch, 1, 1, work_desc, info);
+            int failed = info != 0;
+            MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, work_desc.comm());
+            return failed != 0;
+        };
+        const auto report_dropped_modes = [&](const std::size_t count) {
+            global::lib_printf_root(
+                "Direct Wc solver: Coulomb matrix at q=%zu is not positive definite; "
+                "dropped %zu modes below %g\n", global_iq, count, sqrt_coulomb_threshold);
+        };
+
         global::profiler.start("epsilon_prepare_couleps_sqrt", "Prepare sqrt of bare Coulomb");
         if (use_direct_wc_q)
         {
@@ -3332,6 +3349,14 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     LaConnector::synchronize(work_desc);
                 }
 #endif
+                if (has_negative_mode(real_s_ptr, real_work_ptr))
+                {
+                    report_dropped_modes(real_root(real_s, real_s_ptr));
+                    LaConnector::pgemm('N', 'N', n_abf, n_abf, n_abf, 1.0, real_s_ptr, 1, 1, work_desc,
+                                       real_s_ptr, 1, 1, work_desc, 0.0, real_work_ptr, 1, 1, work_desc);
+                    if (real_count > 0) LaConnector::copy_local(real_s_ptr, real_work_ptr, real_count, work_desc);
+                    LaConnector::synchronize(work_desc);
+                }
                 if (gamma_head_only)
                 {
                     real_head = init_local_mat<double>(desc_gamma_head, MAJOR::COL);
@@ -3350,14 +3375,24 @@ WcFreqQResult compute_Wc_freq_q_impl(
             else
             {
                 gather_coulomb(coulmat_eps, "bare Coulomb", C_ONE, temp_block, coul_block, false);
+                const auto upload_coulomb = [&] {
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
-                if (use_gpu_replace_scalapack)
-                {
+                    if (!use_gpu_replace_scalapack) return;
                     if (coul_block.size() > 0)
                         LaConnector::copy_local(coul_block_ptr, coul_block.ptr(), coul_block.size(), work_desc);
                     LaConnector::synchronize(work_desc);
-                }
 #endif
+                };
+                upload_coulomb();
+                if (has_negative_mode(coul_block_ptr, coul_chi0_block_ptr))
+                {
+                    LaConnector::power_hemat_la(
+                        coul_block, work_desc, coul_eigen_block, work_desc, n_singular, eigenvalues.c,
+                        1.0, sqrt_coulomb_threshold, use_gpu_replace_scalapack, eigensolver_method,
+                        coul_block_ptr, chi0_block_ptr, coul_chi0_block_ptr);
+                    report_dropped_modes(n_singular);
+                    upload_coulomb();
+                }
                 if (gamma_head_only || gamma_full_headwing)
                 {
                     complex_head = init_local_mat<complex<double>>(desc_gamma_head, MAJOR::COL);
