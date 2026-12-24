@@ -83,12 +83,12 @@ void initialize_velocity_matrix(velocity_matrix_t &velocity, int n_spins, int n_
 //! Band velocity stored only where the optical head and wing read it.
 //!
 //! A transition needs v(upper, lower) for a lower state that can be occupied.
-//! The rank that holds the wing charge vertex C(lower, upper) holds this
-//! element, so no rank keeps a complete band matrix. v(lower, upper) is its
-//! complex conjugate. Elements with upper < lower are not defined.
+//! It is stored block-cyclic on the grid of its k point, so no rank keeps a
+//! complete band matrix. v(lower, upper) is its complex conjugate. Elements
+//! with upper < lower are not defined.
 struct DistributedVelocity
 {
-    //! Layout of the n_states x n_states charge vertex: (lower, upper).
+    //! Layout of the n_states x n_states band pairs: (lower, upper).
     ArrayDesc pairs;
     //! Only bands [0, n_lower) are stored as lower states.
     int n_lower = 0;
@@ -119,8 +119,8 @@ struct DistributedVelocity
     }
 };
 
-//! Layout of the wing charge vertex on a k-group grid or on the world grid.
-ArrayDesc headwing_pair_desc(int n_states, const BlacsCtxtHandler &grid, bool kpoint_groups);
+//! Layout of the band pairs (lower, upper) on the grid of a k point.
+ArrayDesc headwing_pair_desc(int n_states, const BlacsCtxtHandler &grid);
 //! One more than the highest band that can be the lower state of a transition.
 int headwing_lower_band_count(const MeanField &mf, double occupied = 1.0e-12);
 //! Zero velocity on the k-group grids, or on world_grid if kpoint_groups is null.
@@ -153,11 +153,6 @@ double headwing_transition_weight(double occupied_weight, double unoccupied_weig
 double headwing_spin_prefactor(int n_spin, bool spin_orbit_coupled);
 std::array<std::array<std::complex<double>, 3>, 3> compute_wing_cartesian_gram(
     const ComplexMatrix &wing);
-void accumulate_wing_mu_for_pair(const std::vector<double> &omega,
-                                 const std::array<std::complex<double>, 3> &velocity_unocc_occ,
-                                 const std::complex<double> &c_mn, double egap, double factor1,
-                                 double factor2, std::complex<double> *wing_mu_for_mu,
-                                 std::complex<double> *wing_mu_iomega0_for_mu = nullptr);
 std::vector<int> headwing_local_kpoints(int n_kpoints,
                                         const KPointBlacsParallelContext *kblacs_ctxt);
 ComplexMatrix rotate_headwing_wfc_to_kstar_member(
@@ -225,6 +220,8 @@ HeadwingCsIJKMap fourier_headwing_cs_to_ijk(
     const Cs_LRI &Cs_data, const AtomicBasis &atomic_basis_wfc,
     const AtomicBasis &atomic_basis_abf,
     const std::vector<HeadwingFourierTarget> &targets);
+//! Atoms I and (J, target) of the coefficients C^{I}_{ij} that the local block of
+//! desc_nao_nao needs. This block has the AOs j in rows and i in columns.
 HeadwingCsIJKRequests build_headwing_cs_ijk_requests(
     const AtomicBasis &atomic_basis_wfc,
     const std::vector<HeadwingFourierTarget> &targets,
@@ -459,12 +456,6 @@ private:
     void add_head_transitions(int ispin, int ik, const ComplexMatrix *velocity,
                               double occupation_scale,
                               std::array<std::complex<double>, 9> &head_k_iomega0);
-    // As above for the wing of one auxiliary function with charge vertex C_mnk.
-    void add_wing_transitions(int ispin, int ik, const ComplexMatrix *velocity,
-                              const matrix_m<std::complex<double>> &C_mnk,
-                              double occupation_scale, int n_kpoints_bz,
-                              std::complex<double> *wing_mu_for_mu,
-                              std::complex<double> *wing_mu_iomega0_for_mu) const;
     // Full-BZ head summation (the historical path, now also used as the fallback
     // when symmetry restoration is unavailable). Expects wg indexed as wg(ik, ib).
     void cal_head_full_bz();
@@ -486,16 +477,34 @@ public:
                   const atpair_k_cplx_mat_t &Vq);  // atpair_k_cplx_mat_t &Vq, Cs_LRI &Cs_data
 
 private:
-    // Symmetry-aware wing: each kBLACS owner group loops over its local IBZ
-    // k-points and contributes each k-star member to wing_mu. Full-BZ PyATB
-    // velocity/WFC are selected directly when available. Otherwise one current
-    // representative's spinor pair generates each member in a common KS gauge.
-    void cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
-                            const atpair_k_cplx_mat_t &Vq);
-    // The historical full-BZ wing summation, also used as the fallback when
-    // symmetry restoration is unavailable.
-    void cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
-                          const atpair_k_cplx_mat_t &Vq);
+    // Layouts, coefficients and products of the wing on the grid of a k point.
+    struct WingContraction;
+    // Add the wing of the local k points to wing[mu + n_abf * (3 * iomega + axis)].
+    void add_wing_full_bz(const WingContraction &contraction, const BlacsCtxtHandler &grid,
+                          std::vector<std::complex<double>> &wing) const;
+    // Symmetry-aware wing: each owner group loops over its local IBZ k points and
+    // adds each k-star member. Full-BZ PyATB velocity/WFC are selected directly when
+    // available. Otherwise one current representative's spinor pair generates each
+    // member in a common KS gauge.
+    void add_wing_symmetric(const WingContraction &contraction,
+                            const HeadwingSymmetryFourierTargets &targets,
+                            const BlacsCtxtHandler &grid,
+                            std::vector<std::complex<double>> &wing) const;
+    // Add one k point to wing and print its Gram matrix. Collective on grid.
+    void add_wing_kpoint(const char *route, int ik, const Vector3_Order<double> &kfrac,
+                         const SymmetryKStarMember *member, const BlacsCtxtHandler &grid,
+                         const std::vector<std::complex<double>> &wing_k,
+                         std::vector<std::complex<double>> &wing) const;
+    // Pauli factors f_lower (1 - f_upper) and f_upper (1 - f_lower) of one band pair,
+    // with the k-point weight. Factors that the wing skips are zero.
+    std::array<double, 2> wing_transition_weights(int ispin, int ik, int lower, int upper,
+                                                  double occupation_scale,
+                                                  int n_kpoints_bz) const;
+    // Block of each spinor component of the wave functions in the layout desc.
+    std::vector<ComplexMatrix> load_states(int ispin, int ik, const ArrayDesc &desc,
+                                           const BlacsCtxtHandler &grid) const;
+    ComplexMatrix redistribute_states(const ComplexMatrix *states, const ArrayDesc &from,
+                                      const ArrayDesc &to, const BlacsCtxtHandler &grid) const;
 
 public:
     // tranform Cs_ij(R) to Cs_ij(k)
@@ -515,21 +524,6 @@ public:
     // void get_Xv_real(double vq_threshold, const librpa_int::atpair_k_cplx_mat_t &Vq);
     // diagonalize complex Vq_cut(q=0)
     void get_Xv_cpl(double coulomb_eigen_threshold, const atpair_k_cplx_mat_t &Vq);
-    std::pair<ArrayDesc, matrix_m<complex<double>>> transform_Cs2mnk(
-        const int ik, const int mu,
-        std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<double>>> &Cs_IJ,
-        int spin_filter = -1);
-    std::pair<ArrayDesc, matrix_m<complex<double>>> transform_Cs2mnk_kblacs(
-        int ik, int mu,
-        std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<double>>> &Cs_IJ,
-        const BlacsCtxtHandler &wing_blacs_h, const Vector3_Order<double> &kfrac,
-        const std::vector<std::vector<const ComplexMatrix *>> *wfc_override = nullptr,
-        int spin_filter = -1);
-    std::pair<ArrayDesc, matrix_m<complex<double>>> transform_Cs2mnk_kblacs(
-        int source_ik, int target_id, int mu, const HeadwingCsIJKMap &Cs_IJ_k,
-        const BlacsCtxtHandler &wing_blacs_h,
-        const std::vector<std::vector<const ComplexMatrix *>> *wfc_override = nullptr,
-        int spin_filter = -1);
     // void FT_R2k();
     // std::complex<double> compute_Cijk(Cs_LRI &Cs_in, int mu, int I, int i, int J, int j, int
     // ik); void Cs_ij2mn(); std::complex<double> compute_Cs_ij2mn(int mu, int m, int n, int
@@ -588,14 +582,6 @@ public:
         const RpaHeadwingSettings &settings);
     void rewrite_rpa_response(matrix_m<std::complex<double>> &eps_minus_identity_block,
                               const int ifreq, ArrayDesc &desc_nabf_nabf_opt);
-
-private:
-    std::pair<ArrayDesc, matrix_m<complex<double>>> rotate_Cs_nao2mnk_kblacs(
-        int source_ik, int mu, matrix_m<complex<double>> &C_nao_nao,
-        const ArrayDesc &desc_nao_nao, const BlacsCtxtHandler &wing_blacs_h,
-        const ArrayDesc &desc_wfc_src,
-        const std::vector<std::vector<const ComplexMatrix *>> *wfc_override,
-        int spin_filter);
 };
 
 int rpa_headwing_regular_body_start_channel(const RpaHeadwingSettings &settings);

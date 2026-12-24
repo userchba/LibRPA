@@ -12,6 +12,7 @@
 #include "../core/state_layout.h"
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
+#include "test_backend.h"
 
 namespace librpa_test
 {
@@ -31,7 +32,8 @@ public:
     }
     DistributedStates(const int n_kpoints, const int n_aos, const int n_states,
                       const MPI_Comm comm = MPI_COMM_WORLD)
-        : grids_(comm, n_kpoints, n_aos, n_states), layout(grids_.layout())
+        : grids_(comm, n_kpoints, n_aos, n_states),
+          layout((init_test_backend(grids_.world), grids_.layout()))
     {
     }
 
@@ -164,6 +166,7 @@ inline int run_mpi_test(int argc, char **argv, const std::function<void()> &test
     int failed = 0;
     try
     {
+        read_test_backend(argc, argv);
         test();
     }
     catch (const std::exception &error)

@@ -224,12 +224,10 @@ void rotate_velocity(const StateLayout& layout, const SpinKMatrixMap& unitary,
             for (ComplexMatrix& block : velocity.blocks[spin][k])
             {
                 // (U^dagger v U)^T = U^T v^T U^*.
-                ScalapackConnector::pgemm_f('N', 'N', n, n, n, 1.0, data(block.c), 1, 1,
-                                            states.desc, conjugate.ptr(), 1, 1, states.desc, 0.0,
-                                            half.ptr(), 1, 1, states.desc);
-                ScalapackConnector::pgemm_f('T', 'N', n, n, n, 1.0, u.ptr(), 1, 1, states.desc,
-                                            half.ptr(), 1, 1, states.desc, 0.0, data(block.c), 1, 1,
-                                            states.desc);
+                LaConnector::pgemm_host<cplxdb>('N', 'N', n, n, n, 1.0, data(block.c), states,
+                                                conjugate.ptr(), states, 0.0, half.ptr(), states);
+                LaConnector::pgemm_host<cplxdb>('T', 'N', n, n, n, 1.0, u.ptr(), states, half.ptr(),
+                                                states, 0.0, data(block.c), states);
             }
         }
 }
@@ -282,8 +280,10 @@ SpinKMatrixMap diagonalize_in_reference_basis(const StateLayout& layout, MeanFie
         throw std::invalid_argument("QSGW Hamiltonian is not Hermitian");
 
     ArrayDesc states = layout.states;
-    // The k-group grids have no DDLA handle, and the matrices are in host memory.
     std::string solver = "scalapack";
+#ifdef LIBRPA_USE_DDLA
+    if (eigensolver == "ddla" && states.ddla_handle() != nullptr) solver = eigensolver;
+#endif
 #ifdef LIBRPA_USE_ELPA
     if (eigensolver == "elpa")
     {
@@ -307,8 +307,8 @@ SpinKMatrixMap diagonalize_in_reference_basis(const StateLayout& layout, MeanFie
                     Matz matrix = hamiltonian.at(spin).at(k).copy();
                     Matz unitary(states.m_loc(), states.n_loc(), MAJOR::COL);
                     int info = 0;
-                    LaConnector::pheev('V', 'U', n, matrix.ptr(), 1, 1, states, eigenvalues.data(),
-                                       unitary.ptr(), 1, 1, states, info, solver);
+                    LaConnector::pheev_host('V', 'U', n, matrix.ptr(), states, eigenvalues.data(),
+                                            unitary.ptr(), states, info, solver);
                     if (info != 0)
                         throw std::runtime_error("QSGW Hamiltonian diagonalization failed");
                     if (layout.grid.comm_blacs_h.is_root())
@@ -322,10 +322,10 @@ SpinKMatrixMap diagonalize_in_reference_basis(const StateLayout& layout, MeanFie
     for (const auto& [spin, by_k] : result)
         for (const auto& [k, unitary] : by_k)
             for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
-                ScalapackConnector::pgemm_f(
-                    'N', 'N', nao, n, n, 1.0, data(reference.find_wfc(spin, spinor, k)->c), 1, 1,
-                    layout.wfc.desc, unitary.ptr(), 1, 1, states.desc, 0.0,
-                    data(live.find_wfc(spin, spinor, k)->c), 1, 1, layout.wfc.desc);
+                LaConnector::pgemm_host<cplxdb>(
+                    'N', 'N', nao, n, n, 1.0, data(reference.find_wfc(spin, spinor, k)->c),
+                    layout.wfc, unitary.ptr(), states, 0.0,
+                    data(live.find_wfc(spin, spinor, k)->c), layout.wfc);
     std::vector<double> energies(local.size());
     layout.comm().allreduce(local.data(), energies.data(), static_cast<int>(local.size()), MPI_SUM);
     for (int spin = 0; spin < n_spins; ++spin)

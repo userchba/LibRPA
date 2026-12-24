@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "../math/scalapack_connector.h"
+#include "../math/la_connector.h"
 #include "meanfield_mpi.h"
 
 namespace librpa_int
@@ -73,6 +73,8 @@ StateLayout::StateLayout(const BlacsCtxtHandler &world_in, const KPointBlacsPara
         wfc.ictxt() != grid.blacs_h.ictxt)
         throw LIBRPA_RUNTIME_ERROR("The state layout needs matching k-point and BLACS grids");
     states.init(wfc.n(), wfc.n(), wfc.nb(), wfc.nb(), 0, 0);
+    LaConnector::select_backend(wfc, grid.blacs_h, world);
+    LaConnector::select_backend(states, grid.blacs_h, world);
 }
 
 void StateLayout::check(const SpinKMatrixMap &matrices, const int n_spins,
@@ -123,8 +125,8 @@ Matz StateLayout::multiply(const char op_a, const Matz &a, const char op_b, cons
 {
     const int n = n_states();
     Matz result(states.m_loc(), states.n_loc(), MAJOR::COL);
-    ScalapackConnector::pgemm_f(op_a, op_b, n, n, n, 1.0, a.ptr(), 1, 1, states.desc, b.ptr(), 1, 1,
-                                states.desc, 0.0, result.ptr(), 1, 1, states.desc);
+    LaConnector::pgemm_host<cplxdb>(op_a, op_b, n, n, n, 1.0, a.ptr(), states, b.ptr(), states, 0.0,
+                                    result.ptr(), states);
     return result;
 }
 
@@ -143,6 +145,7 @@ ArrayDesc StateLayout::aos() const
 {
     ArrayDesc result(grid.blacs_h);
     result.init(wfc.m(), wfc.m(), wfc.mb(), wfc.mb(), 0, 0);
+    LaConnector::select_backend(result, grid.blacs_h, world);
     return result;
 }
 
@@ -152,10 +155,10 @@ void StateLayout::add_projection(const cplxdb *bra, const Matz &o, const cplxdb 
     const ArrayDesc ao = aos();
     const int nao = wfc.m(), n = n_states();
     Matz o_ket(wfc.m_loc(), wfc.n_loc(), MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', nao, n, nao, 1.0, o.ptr(), 1, 1, ao.desc, ket, 1, 1,
-                                wfc.desc, 0.0, o_ket.ptr(), 1, 1, wfc.desc);
-    ScalapackConnector::pgemm_f('C', 'N', n, n, nao, 1.0, bra, 1, 1, wfc.desc, o_ket.ptr(), 1, 1,
-                                wfc.desc, 1.0, sum.ptr(), 1, 1, states.desc);
+    LaConnector::pgemm_host<cplxdb>('N', 'N', nao, n, nao, 1.0, o.ptr(), ao, ket, wfc, 0.0,
+                                    o_ket.ptr(), wfc);
+    LaConnector::pgemm_host<cplxdb>('C', 'N', n, n, nao, 1.0, bra, wfc, o_ket.ptr(), wfc, 1.0,
+                                    sum.ptr(), states);
 }
 
 Matz StateLayout::gather(const cplxdb *local, const ArrayDesc &desc, const int kpoint) const
@@ -304,6 +307,7 @@ FrameRotation rotation_between_frames(const StateLayout &layout, const MeanField
     ScalapackConnector::pgemr2d_f(n, n, solution.ptr(), 1, 1, stacked.desc, result.unitary.ptr(), 1,
                                   1, states.desc, ictxt);
 
+    // The square blocks of p?gels can differ from the blocks of the states.
     Matz residual = b.copy();
     ScalapackConnector::pgemm_f('N', 'N', rows, n, n, -1.0, a.ptr(), 1, 1, stacked.desc,
                                 result.unitary.ptr(), 1, 1, states.desc, 1.0, residual.ptr(), 1, 1,

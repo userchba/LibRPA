@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #ifdef LIBRPA_USE_DDLA
 #include <ddla/ddla.h>
+#include <ddla/ddla_vector.h>
 #endif
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
 #include "../interface/ddla/device_connector.h"
@@ -64,6 +66,96 @@ inline void synchronize(const ArrayDesc& desc)
 #else
     (void)desc;
 #endif
+}
+
+// Give desc the backend of the world grid: the GPU or CPU DDLA if world has such a
+// handle, ScaLAPACK otherwise. grid is the grid of desc. The first call with DDLA can
+// create the handle of grid, so all ranks of the grid must make this call.
+inline void select_backend(ArrayDesc& desc, const BlacsCtxtHandler& grid,
+                           const BlacsCtxtHandler& world)
+{
+#ifdef LIBRPA_USE_DDLA
+    const bool gpu = world.ddla_handle != nullptr;
+    if (!gpu && world.ddla_cpu_handle == nullptr) return;
+    // A k-point group with all ranks shares the handle of the world grid. The streams of
+    // one more GPU handle can move the streams of LibGDLA to one hardware queue, which
+    // makes the response function slower.
+    int ranks = MPI_UNEQUAL;
+    MPI_Comm_compare(grid.comm(), world.comm(), &ranks);
+    const bool same_grid = (ranks == MPI_IDENT || ranks == MPI_CONGRUENT) &&
+                           grid.nprows == world.nprows && grid.npcols == world.npcols &&
+                           grid.layout == world.layout;
+    auto& owner = const_cast<BlacsCtxtHandler&>(same_grid ? world : grid);
+    owner.init_ddla_handle(gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU);
+    desc.set_linear_algorithm("ddla");
+    desc.set_ddla_handle(gpu ? owner.ddla_handle : owner.ddla_cpu_handle);
+    // Other GPU libraries can change the device of the calling thread.
+    ddla::DDLA_CHECK(ddla::ddlaSetDevice(desc.ddla_handle()));
+#else
+    (void)desc;
+    (void)grid;
+    (void)world;
+#endif
+}
+
+// Memory of the backend of a descriptor: its DDLA handle, or the host without one.
+template <typename T>
+class Buffer
+{
+public:
+    // Storage of the local part of a matrix.
+    explicit Buffer(const ArrayDesc& desc)
+        : Buffer(desc, static_cast<std::size_t>(desc.lld()) * desc.n_loc())
+    {
+    }
+
+    Buffer(const ArrayDesc& desc, std::size_t count) : count_(std::max<std::size_t>(1, count))
+    {
+#ifdef LIBRPA_USE_DDLA
+        if (desc.ddla_handle() != nullptr)
+        {
+            ddla_ = std::make_unique<ddla::vector<T>>(desc.ddla_handle(), count_);
+            return;
+        }
+#endif
+        host_.assign(count_, T{});
+    }
+
+    T* data()
+    {
+#ifdef LIBRPA_USE_DDLA
+        if (ddla_) return ddla_->data();
+#endif
+        return host_.data();
+    }
+
+    std::size_t count() const noexcept { return count_; }
+
+private:
+    std::size_t count_;
+#ifdef LIBRPA_USE_DDLA
+    std::unique_ptr<ddla::vector<T>> ddla_;
+#endif
+    std::vector<T> host_;
+};
+
+// Product of rank-local matrices in the memory of the backend of desc.
+template <typename T>
+inline void gemm(char transa, char transb, int m, int n, int k, const T& alpha, const T* A,
+                 int lda, const T* B, int ldb, const T& beta, T* C, int ldc,
+                 const ArrayDesc& desc)
+{
+#ifdef LIBRPA_USE_DDLA
+    if (desc.ddla_handle() != nullptr)
+    {
+        ddla::gemm<T>(desc.ddla_handle(), transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C,
+                      ldc);
+        return;
+    }
+#else
+    (void)desc;
+#endif
+    LapackConnector::gemm_f(transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 
 // Matrix ownership belongs to the descriptor's grid, not MPI_COMM_WORLD.
@@ -310,6 +402,53 @@ inline void pgemm(char transa, char transb, int64_t m, int64_t n, int64_t k,
                 a, ad_a.desc, b, ad_b.desc, beta, c, ad_c.desc);
 }
 #endif
+
+inline std::size_t local_elements(const ArrayDesc& desc)
+{
+    return static_cast<std::size_t>(desc.m_loc()) * desc.n_loc();
+}
+
+// pheev for matrices in host memory. The DDLA solver uses the backend of ad_A.
+template <typename T, typename Real = typename to_real<T>::type>
+inline void pheev_host(char jobz, char uplo, int n, T* A, const ArrayDesc& ad_A, Real* W, T* Z,
+                       const ArrayDesc& ad_Z, int& info, const std::string& method)
+{
+    if (method != "ddla")
+    {
+        pheev(jobz, uplo, n, A, 1, 1, ad_A, W, Z, 1, 1, ad_Z, info, method);
+        return;
+    }
+    Buffer<T> a(ad_A), z(ad_Z);
+    copy_local(a.data(), static_cast<const T*>(A), local_elements(ad_A), ad_A);
+    pheev(jobz, uplo, n, a.data(), 1, 1, ad_A, W, z.data(), 1, 1, ad_Z, info, method);
+    copy_local(Z, static_cast<const T*>(z.data()), local_elements(ad_Z), ad_A);
+    synchronize(ad_A);
+}
+
+// Complete distributed matrices in host memory, multiplied on the backend of the
+// descriptors. DDLA needs equal block sizes along each index of the product.
+template <typename T>
+inline void pgemm_host(char transa, char transb, int m, int n, int k, const T& alpha, const T* A,
+                       const ArrayDesc& ad_A, const T* B, const ArrayDesc& ad_B, const T& beta,
+                       T* C, const ArrayDesc& ad_C)
+{
+#ifdef LIBRPA_USE_DDLA
+    if (ad_A.ddla_handle() != nullptr &&
+        ddla::ddlaGetBackend(ad_A.ddla_handle()) == ddla::DdlaBackend::GPU)
+    {
+        Buffer<T> a(ad_A), b(ad_B), c(ad_C);
+        copy_local(a.data(), A, local_elements(ad_A), ad_A);
+        copy_local(b.data(), B, local_elements(ad_B), ad_A);
+        if (beta != T{}) copy_local(c.data(), static_cast<const T*>(C), local_elements(ad_C), ad_A);
+        pgemm(transa, transb, m, n, k, alpha, a.data(), 1, 1, ad_A, b.data(), 1, 1, ad_B, beta,
+              c.data(), 1, 1, ad_C);
+        copy_local(C, static_cast<const T*>(c.data()), local_elements(ad_C), ad_A);
+        synchronize(ad_A);
+        return;
+    }
+#endif
+    pgemm(transa, transb, m, n, k, alpha, A, 1, 1, ad_A, B, 1, 1, ad_B, beta, C, 1, 1, ad_C);
+}
 
 template <typename T1, typename T2>
 inline void scal(

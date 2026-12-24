@@ -36,6 +36,24 @@ macro(config_test TARGET NUMPROC)
   endif()
 endmacro()
 
+# Run a test that accepts --ddla and --gpu (test_backend.h) with the DDLA backends.
+function(config_backend_tests target)
+  if(NOT LIBRPA_USE_DDLA)
+    return()
+  endif()
+  set(backends ddla)
+  if(LIBRPA_USE_CUDA OR LIBRPA_USE_HIP)
+    list(APPEND backends gpu)
+  endif()
+  foreach(backend IN LISTS backends)
+    foreach(np IN ITEMS 1 4)
+      set(name ${target}_${backend}_np${np})
+      add_test(NAME ${name} COMMAND mpirun -np ${np} $<TARGET_FILE:${target}> --${backend})
+      set_tests_properties(${name} PROPERTIES PROCESSORS ${np} TIMEOUT 180)
+    endforeach()
+  endforeach()
+endfunction()
+
 # add serial tests
 config_test(test_la_connector_single_rank 1)
 config_test(test_mesh_fft 1)
@@ -385,6 +403,10 @@ foreach(target
   endforeach()
 endforeach()
 
+foreach(target test_qsgw_fixed_basis test_qsgw_headwing_velocity test_qsgw_effective_hamiltonian)
+  config_backend_tests(${target})
+endforeach()
+
 if(LIBRPA_USE_LIBRI)
   config_test(test_crpa_window_input 1)
   foreach(target
@@ -451,19 +473,15 @@ foreach(nprocs 1 6)
 endforeach()
 set_tests_properties(test_native_velocity test_native_velocity_np1 test_native_velocity_np6
   PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
+config_backend_tests(test_native_velocity)
 
 if(LIBRPA_USE_LIBRI)
-  if(LIBRPA_USE_DDLA)
-    config_test(test_gamma_wing 4)
-    add_test(NAME test_gamma_wing_serial COMMAND $<TARGET_FILE:test_gamma_wing>)
-    if(LIBRPA_USE_CUDA OR LIBRPA_USE_HIP)
-      foreach(np IN ITEMS 1 4)
-        add_test(NAME test_gamma_wing_gpu_np${np}
-          COMMAND mpirun -np ${np} $<TARGET_FILE:test_gamma_wing> --gpu)
-        set_tests_properties(test_gamma_wing_gpu_np${np} PROPERTIES PROCESSORS ${np} TIMEOUT 180)
-      endforeach()
-    endif()
-  endif()
+  config_test(test_wing_contraction 4)
+  foreach(np IN ITEMS 1 6)
+    add_test(NAME test_wing_contraction_np${np}
+      COMMAND mpirun -np ${np} $<TARGET_FILE:test_wing_contraction>)
+  endforeach()
+  config_backend_tests(test_wing_contraction)
   config_test(test_chi0_q_batch 4)
   if(LIBRPA_USE_FFTW)
     target_compile_definitions(test_chi0_q_batch PRIVATE LIBRPA_USE_FFTW)

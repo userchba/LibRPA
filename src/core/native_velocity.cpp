@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "../io/global_io.h"
-#include "../math/scalapack_connector.h"
+#include "../math/la_connector.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../mpi/collective_stage.h"
 #include "../utils/constants.h"
@@ -23,8 +23,8 @@ using namespace librpa_int;
 class FrameProjector
 {
 public:
-    FrameProjector(const BlacsCtxtHandler &grid, const int n, const int n_lower,
-                   const ArrayDesc &pairs)
+    FrameProjector(const BlacsCtxtHandler &grid, const BlacsCtxtHandler &world, const int n,
+                   const int n_lower, const ArrayDesc &pairs)
         : n_(n),
           n_lower_(n_lower),
           grid_(grid),
@@ -40,6 +40,8 @@ public:
         lower_bands_.init(n_lower, n, block, block, 0, 0);
         lower_orbitals_.init(n_lower, n, block, block, 0, 0);
         lower_pairs_.init(n_lower, n, pairs.mb(), pairs.nb(), 0, 0);
+        for (auto *desc : {&operators, &bands_, &lower_bands_, &lower_orbitals_})
+            LaConnector::select_backend(*desc, grid, world);
     }
 
     // Largest element of U^H X U - diagonal.
@@ -47,9 +49,8 @@ public:
     {
         const auto xu = multiply(x, u);
         auto product = init_local_mat<cplxdb>(bands_, MAJOR::COL);
-        ScalapackConnector::pgemm_f('C', 'N', n_, n_, n_, 1.0, u.ptr(), 1, 1, operators.desc,
-                                    xu.ptr(), 1, 1, operators.desc, 0.0, product.ptr(), 1, 1,
-                                    bands_.desc);
+        LaConnector::pgemm_host<cplxdb>('C', 'N', n_, n_, n_, 1.0, u.ptr(), operators, xu.ptr(),
+                                        operators, 0.0, product.ptr(), bands_);
         for (int column = 0; column != bands_.n_loc(); ++column)
         {
             const int band = bands_.indx_l2g_c(column);
@@ -72,13 +73,12 @@ public:
     Matz lower_rows(const Matz &x, const Matz &u) const
     {
         auto left = init_local_mat<cplxdb>(lower_orbitals_, MAJOR::COL);
-        ScalapackConnector::pgemm_f('C', 'N', n_lower_, n_, n_, 1.0, u.ptr(), 1, 1, operators.desc,
-                                    x.ptr(), 1, 1, operators.desc, 0.0, left.ptr(), 1, 1,
-                                    lower_orbitals_.desc);
+        LaConnector::pgemm_host<cplxdb>('C', 'N', n_lower_, n_, n_, 1.0, u.ptr(), operators,
+                                        x.ptr(), operators, 0.0, left.ptr(), lower_orbitals_);
         auto result = init_local_mat<cplxdb>(lower_bands_, MAJOR::COL);
-        ScalapackConnector::pgemm_f('N', 'N', n_lower_, n_, n_, 1.0, left.ptr(), 1, 1,
-                                    lower_orbitals_.desc, u.ptr(), 1, 1, operators.desc, 0.0,
-                                    result.ptr(), 1, 1, lower_bands_.desc);
+        LaConnector::pgemm_host<cplxdb>('N', 'N', n_lower_, n_, n_, 1.0, left.ptr(),
+                                        lower_orbitals_, u.ptr(), operators, 0.0, result.ptr(),
+                                        lower_bands_);
         return result;
     }
 
@@ -96,9 +96,8 @@ public:
         for (const double value : diagonal)
             imaginary_diagonal = std::max(imaginary_diagonal, finite_magnitude(value));
         auto result = init_local_mat<cplxdb>(lower_bands_, MAJOR::COL);
-        ScalapackConnector::pgemm_f('C', 'N', n_lower_, n_, n_, 1.0, u.ptr(), 1, 1, operators.desc,
-                                    xu.ptr(), 1, 1, operators.desc, 0.0, result.ptr(), 1, 1,
-                                    lower_bands_.desc);
+        LaConnector::pgemm_host<cplxdb>('C', 'N', n_lower_, n_, n_, 1.0, u.ptr(), operators,
+                                        xu.ptr(), operators, 0.0, result.ptr(), lower_bands_);
         return result;
     }
 
@@ -150,9 +149,8 @@ private:
     Matz multiply(const Matz &x, const Matz &u) const
     {
         auto result = init_local_mat<cplxdb>(operators, MAJOR::COL);
-        ScalapackConnector::pgemm_f('N', 'N', n_, n_, n_, 1.0, x.ptr(), 1, 1, operators.desc,
-                                    u.ptr(), 1, 1, operators.desc, 0.0, result.ptr(), 1, 1,
-                                    operators.desc);
+        LaConnector::pgemm_host<cplxdb>('N', 'N', n_, n_, n_, 1.0, x.ptr(), operators, u.ptr(),
+                                        operators, 0.0, result.ptr(), operators);
         return result;
     }
 
@@ -229,7 +227,7 @@ librpa_int::NativeVelocityResult librpa_int::build_native_velocity(
     velocity = make_headwing_velocity(mf, world_grid, kpoint_groups, all_pairs);
     velocity.native = true;
 
-    const FrameProjector projector(grids.grid, n, velocity.n_lower, velocity.pairs);
+    const FrameProjector projector(grids.grid, world_grid, n, velocity.n_lower, velocity.pairs);
     const auto &desc = projector.operators;
     const auto distribute = [&](const LibrpaLocalizedEntries &entries, const Completion completion)
     { return BlochOperator(comm, grids, desc, entries, completion, mf.get_n_spinor()); };

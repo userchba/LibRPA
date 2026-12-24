@@ -2716,44 +2716,6 @@ void zero_strict_upper_triangle(T *mat_ptr, const ArrayDesc &desc)
 }
 
 template <typename T>
-class DirectWcScratch
-{
-public:
-    DirectWcScratch(const ArrayDesc &desc, std::size_t min_count)
-        : count_(std::max<std::size_t>(1, min_count))
-#ifdef LIBRPA_USE_DDLA
-          , handle_(desc.ddla_handle())
-#endif
-    {
-#ifdef LIBRPA_USE_DDLA
-        if (handle_ != nullptr)
-        {
-            ddla_buf_ = std::make_unique<ddla::vector<T>>(handle_, count_);
-            return;
-        }
-#endif
-        (void)desc;
-        host_buf_.assign(count_, T{});
-    }
-
-    T *data()
-    {
-#ifdef LIBRPA_USE_DDLA
-        if (handle_ != nullptr) return ddla_buf_->data();
-#endif
-        return host_buf_.data();
-    }
-
-private:
-    std::size_t count_;
-#ifdef LIBRPA_USE_DDLA
-    ddla::DdlaHandle_t handle_ = nullptr;
-    std::unique_ptr<ddla::vector<T>> ddla_buf_;
-#endif
-    std::vector<T> host_buf_;
-};
-
-template <typename T>
 void compute_standard_wc_direct(
     const int n_abf,
     const T *v_ptr,
@@ -2785,7 +2747,7 @@ void compute_standard_wc_direct(
         if ((lo < 0 ? lo : hi) == 0)
         {
             zero_strict_upper_triangle(work_lu_ptr, desc);
-            DirectWcScratch<T> e_buf(desc, mat_raw);
+            LaConnector::Buffer<T> e_buf(desc, mat_raw);
             T *e_ptr = e_buf.data();
             LaConnector::pgemm('N', 'N', n_abf, n_abf, n_abf, T(1), chi0_wc_ptr, 1, 1, desc,
                                work_lu_ptr, 1, 1, desc, T(0), e_ptr, 1, 1, desc);
@@ -2840,7 +2802,7 @@ void compute_standard_wc_direct(
         desc_1x1.set_ddla_handle(desc.ddla_handle());
 #endif
         const std::size_t vec_raw = static_cast<std::size_t>(desc_u0.lld()) * desc_u0.n_loc();
-        DirectWcScratch<T> p_vec(desc_u0, vec_raw),
+        LaConnector::Buffer<T> p_vec(desc_u0, vec_raw),
             s_1x1(desc_1x1, static_cast<std::size_t>(desc_1x1.lld()) * desc_1x1.n_loc());
         LaConnector::pgemm('N', 'N', n_abf, 1, n_abf, T(1), work_lu_ptr, 1, 1, desc,
                            u0_ptr, 1, 1, desc_u0, T(0), p_vec.data(), 1, 1, desc_u0);

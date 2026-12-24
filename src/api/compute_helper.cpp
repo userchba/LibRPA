@@ -376,6 +376,8 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
     const bool kpoint_groups =
         !use_full_bz_frame &&
         (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || ds->eigvecs_kpara_2d_ready());
+    // The world grid selects the backend of the products.
+    initialize_ds_global_ddla(*ds, opts);
     global::profiler.start("native_velocity", "Native velocity matrix");
     if (kpoint_groups) ds->redistribute_eigvecs_kpara_2d();
     auto result = build_native_velocity(
@@ -403,7 +405,6 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
     if (!prepare_optical) return;
 
     // Preserve the numerical grid/head/wing lifecycle behind the public API.
-    initialize_ds_global_ddla(*ds, opts);
     initialize_ds_tfgrids(*ds, opts);
     initialize_ds_headwing(*ds, opts,
                            opts.option_dielect_func == 3 || opts.option_dielect_func == 53);

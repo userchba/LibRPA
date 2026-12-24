@@ -43,6 +43,12 @@
   momentum matrices, cRPA) and from the public setters: every rank reads and keeps only
   its own band pairs. `LibrpaOpticalResult.velocity_ri` is now always null. The
   reconstruction from IBZ wave functions accepts `use_kpara_scf_eigvec = true`.
+- Replaced the contractions of the analytic wing, one of which transformed the RI
+  coefficients to bands for each auxiliary function, with one distributed algorithm for
+  all k meshes, spins, spinors and occupations. The wing, the native velocity and the
+  QSGW state matrices now use DDLA on the GPU, DDLA on the CPU or ScaLAPACK, as
+  selected for the world grid. `eigensolver_method = ddla` also applies to the QSGW
+  Hamiltonian.
 - Added `output_chi0_rf` and `output_chi0_static` (default off) to export the
   bare chi0 of `task = rpa` and single-shot `task = g0w0` in the full auxiliary
   basis, also with `use_shrink_abfs = t`: at the grid node of smallest |omega|,

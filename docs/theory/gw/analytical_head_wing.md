@@ -223,7 +223,7 @@ $|\star(\mathbf k)|n_{\rm ibz}/N_k$ of its correct value: below one at
 $\Gamma$, where the star is a single point ($29/512$ for an $8\times8\times8$
 mesh of a cubic cell with $n_{\rm ibz}=29$), and above one at general points
 where the star is large ($48\times29/512$ for a star of 48).
-`cal_head_symmetric` and `cal_wing_symmetric` therefore use $1/|\star|$ in the
+`cal_head_symmetric` and `add_wing_symmetric` therefore use $1/|\star|$ in the
 collinear case only when the stored occupations carry the star multiplicity,
 selected by `ibz_occupations_star_weighted`. The native ABACUS input branch and
 the public head/wing builder, whose occupations are set through

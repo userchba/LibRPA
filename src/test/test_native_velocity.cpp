@@ -20,6 +20,7 @@
 #include "../utils/constants.h"
 #include "dense_velocity.h"
 #include "mpi_test_config.h"
+#include "test_backend.h"
 
 namespace
 {
@@ -349,6 +350,7 @@ void test_model(const Model &model, const MpiCommHandler &comm, const std::strin
     BlacsCtxtHandler world_grid(comm.comm);
     world_grid.init();
     world_grid.set_square_grid();
+    librpa_test::init_test_backend(world_grid);
     for (int n_groups = 0; n_groups <= std::min(comm.nprocs, model.nk); ++n_groups)
     {
         // Zero is the world grid.
@@ -477,6 +479,7 @@ int main(int argc, char **argv)
     try
     {
         const auto &comm = global::mpi_comm_global_h;
+        librpa_test::read_test_backend(argc, argv);
         test_model(Model(1, 1, 13, {2, 2, 1}), comm, "one spin");
         test_model(Model(2, 1, 11, {3, 1, 1}), comm, "two spins");
         test_model(Model(1, 2, 8, {1, 2, 2}), comm, "spinor");

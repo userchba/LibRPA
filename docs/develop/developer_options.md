@@ -148,23 +148,27 @@ s-only Coulomb block are outside this contract, including arbitrary complex
 rephasings of s functions that produce such a block. Removing the old
 imaginary-part diagnostic does not extend the supported input representation.
 
-### Full-BZ Gamma wing contraction
+### Distributed wing contraction
 
-For one exact Gamma point with a closed shell (one spin, scalar orbitals
-and occupations 2 followed by 0), the GPU k-BLACS path can sum over
-band pairs before projecting onto the real auxiliary coefficients.
-For each frequency and Cartesian component it forms
-`D = conj(U_occ) F transpose(U_empty)`, where
-`F[m,n] = velocity[n,m] / (gap[m,n]^2 + omega^2)`.
-The one-sided coefficients multiply `D + transpose(D)`. The conjugation
-of the final contracted value is separate. Replacing the transpose with
-an adjoint changes the result for complex wavefunctions.
+Every wing uses one algorithm: any k mesh, spin, spinor and occupation, with or
+without k-star symmetry, on the world grid or on the k-point process groups. It sums
+over the band pairs before it projects on the auxiliary functions, so the number of
+distributed products follows the frequencies and axes and not the auxiliary functions.
+For bands `i < j` with occupations `f` and energy difference `e`,
 
-Check for `Gamma wing DDLA AO channels=` in each rank log. Time the
-contraction with `Gamma wing AO contraction` and the enclosing preparation
-and contraction with `headwing_transform_Cs2mnk_kblacs_para`. The general
-path remains available for constrained bands, partial occupations, other
-grids and insufficient workspace. No new input flag is required.
+`A[i,j] = f_i (1 - f_j) v[j,i] / (e^2 + omega^2)`,
+`B[i,j] = f_j (1 - f_i) v[j,i] / (e^2 + omega^2)`,
+`M = u (u A^T)^H + (u B^T) u^H`,
+
+and the wing is `sum_pq C[p,q](mu) M[q,p] + conj(C[p,q](mu) M^H[q,p])` with the
+Fourier-transformed RI coefficients `C`. Each spinor component adds its own `M`.
+`B` is nonzero only for partial occupations.
+
+The products call `LaConnector`. The backend is the one of the world grid: DDLA on the
+GPU with `use_gpu = true`, DDLA on the CPU with `linear_algorithm = ddla` or
+`eigensolver_method = ddla`, and ScaLAPACK otherwise. The native velocity and the QSGW
+state matrices use the same rule. The timer `Distributed wing contraction` covers the
+products; `headwing_Cs_ijk_redist` covers the communication of `C`.
 
 ## `use_mixed_type_ddla`
 

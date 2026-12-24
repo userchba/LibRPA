@@ -224,7 +224,7 @@ void test_fixed_reference_updates_live_wfc_from_mf0_each_iteration()
     hamiltonian[0][0](1, 0) = cplxdb(0.0, -0.4);
     hamiltonian[0][0](1, 1) = 2.0;
 
-    // The grids have no DDLA handle, so this option must not select DDLA.
+    // This option selects DDLA only on grids with a DDLA handle.
     const auto result = diagonalize_in_reference_basis(live, reference, hamiltonian, "ddla");
     const Matz& unitary = result.at(0).at(0);
     const Matz unitary_transpose = transpose(unitary, false);

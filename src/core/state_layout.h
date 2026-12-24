@@ -19,15 +19,17 @@ using SpinKMatrixMap = std::map<int, std::map<int, Matz>>;
 class StateLayout
 {
 public:
-    //! world contains every rank of grid. The caller keeps the arguments alive.
+    //! Collective in each k-point group. world contains every rank of grid. The caller
+    //! keeps both alive.
     StateLayout(const BlacsCtxtHandler &world, const KPointBlacsParallelContext &grid,
                 const ArrayDesc &wfc);
 
     const BlacsCtxtHandler &world;
     const KPointBlacsParallelContext &grid;
     //! AO x state for one spinor component. A row-major ComplexMatrix
-    //! [state, AO] has the same storage.
-    const ArrayDesc &wfc;
+    //! [state, AO] has the same storage. The matrices are in host memory; the
+    //! descriptors have the backend of world for their products.
+    ArrayDesc wfc;
     //! state x state, with the band blocks of wfc.
     ArrayDesc states;
 
