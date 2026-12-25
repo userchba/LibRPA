@@ -4131,7 +4131,9 @@ void diele_func::compute_gamma_headwing_wc_direct(
                        chi0_wc_ptr, 1, 1, desc, C_ZERO, m_lu_ptr, 1, 1, desc);
     LaConnector::pgemm('N', 'N', n, n, n, C_ONE, m_lu_ptr, 1, 1, desc,
                        v_perp_ptr, 1, 1, desc, C_ZERO, chi0_wc_ptr, 1, 1, desc);
-    const std::size_t mat_raw = static_cast<std::size_t>(desc.lld()) * desc.n_loc();
+    // lld() is 1 without local rows, but the local part is then empty.
+    const std::size_t mat_raw =
+        desc.m_loc() == 0 ? 0 : static_cast<std::size_t>(desc.lld()) * desc.n_loc();
     if (mat_raw > 0) scale_gamma_local_chunked(Z(-1.0, 0.0), m_lu_ptr, mat_raw, desc);
     LaConnector::pdam(1.0, m_lu_ptr, desc);
 

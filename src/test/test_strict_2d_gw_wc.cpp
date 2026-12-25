@@ -385,13 +385,17 @@ int main(int argc, char **argv)
         test_complete_wc(blacs_h, identity, gpu, false, kpara);
         test_complete_wc(blacs_h, rotation, gpu, false, kpara);
         test_complete_wc(blacs_h, rotation, gpu, false, kpara, true);
+        // Two channels on three ranks leave one rank without local rows.
+        Matz pair(2, 2, MAJOR::COL);
+        pair(0, 0) = pair(1, 1) = 1.0;
+        test_complete_wc(blacs_h, pair, gpu, false, kpara);
         if (gpu)
         {
             test_complete_wc(blacs_h, identity, true, true, kpara);
             test_complete_wc(blacs_h, rotation, true, true, kpara);
         }
         if (gpu && blacs_h.myid == 0)
-            std::cout << "STRICT_2D_GW_GPU_FULL_CALLER_PASS cases=5" << std::endl;
+            std::cout << "STRICT_2D_GW_GPU_FULL_CALLER_PASS cases=6" << std::endl;
     }
     global::finalize_global_io();
     global::finalize_global_mpi();

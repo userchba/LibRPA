@@ -253,9 +253,11 @@ if(LIBRPA_USE_LIBRI)
   config_test(test_strict_2d_gw_wc 4)
   target_compile_options(test_strict_2d_gw_wc PRIVATE -UNDEBUG)
   add_test(NAME test_strict_2d_gw_wc_serial COMMAND $<TARGET_FILE:test_strict_2d_gw_wc>)
+  add_test(NAME test_strict_2d_gw_wc_empty_rank
+    COMMAND mpirun -np 3 $<TARGET_FILE:test_strict_2d_gw_wc>)
   add_test(NAME test_strict_2d_gw_wc_kpara
     COMMAND mpirun -np 4 $<TARGET_FILE:test_strict_2d_gw_wc> --kpara)
-  set_tests_properties(test_strict_2d_gw_wc test_strict_2d_gw_wc_serial test_strict_2d_gw_wc_kpara
+  set_tests_properties(test_strict_2d_gw_wc test_strict_2d_gw_wc_serial test_strict_2d_gw_wc_empty_rank test_strict_2d_gw_wc_kpara
     PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 60)
   set_tests_properties(test_strict_2d_gw_wc_kpara PROPERTIES PROCESSORS 4)
 endif()
@@ -417,6 +419,9 @@ if(LIBRPA_USE_LIBRI)
     config_test(${target} 1)
     add_test(NAME ${target}_mpi COMMAND mpirun -np 4 $<TARGET_FILE:${target}>)
   endforeach()
+  # One of three ranks has no local rows of the two-function auxiliary basis.
+  add_test(NAME test_crpa_screening_empty_rank
+    COMMAND mpirun -np 3 $<TARGET_FILE:test_crpa_screening>)
   if(LIBRPA_USE_LIBGDLA)
     foreach(np IN ITEMS 1 4)
       add_test(NAME test_crpa_gdla_soc_np${np}

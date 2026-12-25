@@ -129,6 +129,8 @@
   Coulomb matrix, as the square-root path does. Before this fix it kept them. This changed
   cRPA, and G0W0 and QSGW with `use_fullcoul_eps` equal to `use_fullcoul_wc`, when the
   Coulomb matrix is not positive definite.
+- The direct Wc solver no longer writes out of bounds on MPI ranks without local matrix
+  rows. ScaLAPACK runs of small systems could stop, for example with 2 or 3 ranks.
 - QSGW creates the DDLA handle before the first head/wing build, as G0W0 and RPA do. The
   first update used the slow wing path on GPU builds.
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex

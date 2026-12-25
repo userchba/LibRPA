@@ -2731,7 +2731,9 @@ void compute_standard_wc_direct(
     int *ipiv_work)
 {
     using global::profiler;
-    const std::size_t mat_raw = static_cast<std::size_t>(desc.lld()) * desc.n_loc();
+    // lld() is 1 without local rows, but the local part is then empty.
+    const std::size_t mat_raw =
+        desc.m_loc() == 0 ? 0 : static_cast<std::size_t>(desc.lld()) * desc.n_loc();
 
     // Optional SPD Cholesky path for non-Gamma V: factor V = L L^H, E = I - L^H chi0 L,
     // solve E X = L^H chi0 L, then Wc = L X L^H. Falls back to LU if V is not strictly SPD.
