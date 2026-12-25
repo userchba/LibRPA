@@ -140,6 +140,9 @@
   rows. ScaLAPACK runs of small systems could stop, for example with 2 or 3 ranks.
 - QSGW creates the DDLA handle before the first head/wing build, as G0W0 and RPA do. The
   first update used the slow wing path on GPU builds.
+- QSGW with `qsgw_update_hartree = t`, the default, no longer stops with an invalid device
+  address on GPU builds. The projection of the updated Hartree matrix passed a host
+  matrix to the GPU product.
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex
   macroscopic head values in the internal Wc interface. Before this fix,
   the Gamma square roots dropped imaginary Coulomb entries, and Cholesky

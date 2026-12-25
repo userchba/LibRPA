@@ -150,9 +150,10 @@ std::vector<cplxdb> StateLayout::rotated_diagonal(const Matz &u, const Matz &m) 
 
 ArrayDesc StateLayout::aos() const
 {
-    ArrayDesc result(grid.blacs_h);
+    // The backend of wfc, not of world, which can get a handle after this layout.
+    ArrayDesc result = wfc;
+    result.reset_handler(grid.blacs_h);
     result.init(wfc.m(), wfc.m(), wfc.mb(), wfc.mb(), 0, 0);
-    LaConnector::select_backend(result, grid.blacs_h, world);
     return result;
 }
 
