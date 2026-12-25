@@ -1661,28 +1661,28 @@ void G0W0::build_spacetime(
         const auto &freq_nodes = tfg.get_freq_nodes();
         const auto &time_nodes = tfg.get_time_nodes();
         std::vector<int> owned_k;
-        std::vector<const cplxdb *> src_ptrs;
+        std::vector<cplxdb *> src_ptrs;
         int nr_loc = ad_Wc.m_loc(), nc_loc = ad_Wc.n_loc();
         MAJOR maj = MAJOR::COL;
         for (int k = 0; k < ngrids; ++k)
         {
             if (use_tau_group_gw && (k % tau_group->n_groups != tau_group->group_id)) continue;
-            const auto &m = Wc_freq_q.at(freq_nodes[k]).at(q0);
+            auto &m = Wc_freq_q.at(freq_nodes[k]).at(q0);
             if (owned_k.empty()) { nr_loc = m.nr(); nc_loc = m.nc(); maj = m.major(); }
             owned_k.push_back(k);
             src_ptrs.push_back(m.ptr());
         }
         const std::size_t n_elem = std::size_t(nr_loc) * nc_loc;
         const int n_owned = as_int(owned_k.size());
-        std::vector<Matz> partial_tau(ngrids);
-        std::vector<cplxdb *> dst_ptrs(ngrids, nullptr);
-        for (int it = 0; it < ngrids; ++it)
-        {
-            partial_tau[it] = Matz(nr_loc, nc_loc, maj);
-            dst_ptrs[it] = partial_tau[it].ptr();
-        }
         if (use_tau_group_gw)
         {
+            std::vector<Matz> partial_tau(ngrids);
+            std::vector<cplxdb *> dst_ptrs(ngrids, nullptr);
+            for (int it = 0; it < ngrids; ++it)
+            {
+                partial_tau[it] = Matz(nr_loc, nc_loc, maj);
+                dst_ptrs[it] = partial_tau[it].ptr();
+            }
             // Overlap each tau CT with non-blocking inter-group MPI_Ireduce across all roots.
             std::vector<MPI_Request> reqs;
             reqs.reserve(ngrids * 2);
@@ -1718,21 +1718,26 @@ void G0W0::build_spacetime(
         }
         else
         {
-#pragma omp parallel for schedule(static) if(n_elem >= 4096)
-            for (std::size_t idx = 0; idx < n_elem; ++idx)
+            // The time tiles take the storage of the frequency tiles.
+#pragma omp parallel if(n_elem >= 4096)
             {
-                for (int it = 0; it < ngrids; ++it)
+                std::vector<cplxdb> w(ngrids);
+#pragma omp for schedule(static)
+                for (std::size_t idx = 0; idx < n_elem; ++idx)
                 {
-                    cplxdb acc{0.0, 0.0};
-                    for (int ok = 0; ok < n_owned; ++ok)
-                        acc += weights(it, owned_k[ok]) * src_ptrs[ok][idx];
-                    dst_ptrs[it][idx] = acc;
+                    for (int k = 0; k < ngrids; ++k) w[k] = src_ptrs[k][idx];
+                    for (int it = 0; it < ngrids; ++it)
+                    {
+                        cplxdb acc{0.0, 0.0};
+                        for (int k = 0; k < ngrids; ++k) acc += weights(it, k) * w[k];
+                        src_ptrs[it][idx] = acc;
+                    }
                 }
             }
+            for (int it = 0; it < ngrids; ++it)
+                Wc_tau_blacs_small[time_nodes[it]] = std::move(Wc_freq_q.at(freq_nodes[it]).at(q0));
             Wc_freq_q.clear();
             release_free_mem();
-            for (int it = 0; it < ngrids; ++it)
-                Wc_tau_blacs_small[time_nodes[it]] = std::move(partial_tau[it]);
         }
 
         wc_unfold_proj = std::make_unique<DistributedAbfProjection>(

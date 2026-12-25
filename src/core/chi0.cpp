@@ -2470,11 +2470,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                          << std::endl;
     }
 
-    if (use_shrink_chi && !use_delayed_ft_shrink)
-    {
-        // Prepare relevant ComplexMatrix objects for the FT work layout.
-        create_chi0_q_blocks(chi0_q_work, freq_nodes, qlist_chi0, atpairs_chi0, atbasis_abf);
-    }
     const auto &lat_array = this->pbc.latvec_array;
 
     const auto &period_array = this->pbc.period_array;
@@ -2714,6 +2709,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         && (gdla_rpa || gdla_periodic_rpa)
 #endif
         ;
+    if (use_shrink_chi && !use_delayed_ft_shrink && !use_direct_2d_shrink_chi0)
+    {
+        // Prepare relevant ComplexMatrix objects for the FT work layout.
+        // The direct 2D path keeps chi0(q, w) in BLACS tiles only.
+        create_chi0_q_blocks(chi0_q_work, freq_nodes, qlist_chi0, atpairs_chi0, atbasis_abf);
+    }
     std::unique_ptr<DistributedAbfProjection> direct_chi0_proj;
     direct_2d::BlacsAtomScatterPlan direct_chi0_scatter;
     std::map<double, std::map<Vector3_Order<double>, Matz>> direct_chi0_q_blacs;
