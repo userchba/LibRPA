@@ -1,6 +1,7 @@
 #pragma once
 #include <complex>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,20 @@ struct CorrEnergy
 ComplexMatrix build_dense_symmetry_hermitian_matrix_from_local_blocks(
     const symmetry_atom_block_matrix_map_t &local_blocks, const std::map<atom_t, size_t> &atom_nabf,
     bool hermitize_diagonal_atom_blocks);
+
+//! Upper atom pairs of the representative operator that this rank needs to restore `targets`.
+//! With expand_star, `targets` grows to the pairs reached by all star members. Collective.
+std::set<atpair_t> required_symmetry_source_pairs(const MpiCommHandler &comm,
+                                                  const SymmetryKStar &star,
+                                                  const Vector3_Order<double> &q_frac,
+                                                  std::set<atpair_t> &targets, bool expand_star);
+
+//! Sum the distributed atom blocks and return only the `required` upper pairs. Collective.
+//! Instantiated for symmetry_atom_block_matrix_map_t and atom_mapping<ComplexMatrix>::pair_t_old.
+template <class Blocks>
+symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
+    const MpiCommHandler &comm, const Blocks &blocks, const std::map<atom_t, size_t> &sizes,
+    const std::set<atpair_t> &required);
 
 CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &chi0, const atpair_k_cplx_mat_t &coulmat);
 

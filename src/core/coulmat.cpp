@@ -11,6 +11,7 @@
 #include "../math/utils_matrix_mpi.h"
 #include "symmetry_context.h"
 #include "coulmat.h"
+#include "epsilon.h"
 #ifdef LIBRPA_USE_FFTW
 #include "../math/spatial_fft.h"
 #endif
@@ -115,117 +116,30 @@ static librpa_int::symmetry_atom_block_matrix_map_t collect_symmetry_abf_ibz_blo
     return blocks_ibz;
 }
 
-static std::vector<int> build_symmetry_atom_offsets(const std::map<atom_t, size_t>& atom_nabf)
+// One rank restores both orientations of an atom pair. Largest pairs go first, each to the
+// least loaded rank, so all ranks derive the same balanced ownership without communication.
+static std::set<atpair_t> build_symmetry_local_target_atom_pairs(
+    const MpiCommHandler& comm_h, const std::map<atom_t, size_t>& atom_nabf,
+    const bool return_ordered_atom_pair)
 {
-    std::vector<int> offsets(atom_nabf.size() + 1, 0);
-    for (std::size_t atom = 0; atom < atom_nabf.size(); ++atom)
-    {
-        offsets[atom + 1] = offsets[atom]
-                            + static_cast<int>(atom_nabf.at(static_cast<atom_t>(atom)));
-    }
-    return offsets;
-}
+    std::vector<std::pair<std::size_t, atpair_t>> pairs;
+    for (const auto& [i, ni] : atom_nabf)
+        for (const auto& [j, nj] : atom_nabf)
+            if (i <= j)
+                pairs.push_back({ni * nj * (return_ordered_atom_pair && i != j ? 2 : 1), {i, j}});
+    std::sort(pairs.rbegin(), pairs.rend());
 
-static ComplexMatrix build_dense_symmetry_hermitian_matrix_from_local_blocks(
-    const librpa_int::symmetry_atom_block_matrix_map_t& local_blocks,
-    const std::map<atom_t, size_t>& atom_nabf)
-{
-    const auto offsets = build_symmetry_atom_offsets(atom_nabf);
-    ComplexMatrix dense(offsets.back(), offsets.back());
-    for (const auto& atom_i_pair : local_blocks)
+    std::set<atpair_t> targets;
+    std::vector<std::size_t> load(comm_h.nprocs, 0);
+    for (const auto& [size, pair] : pairs)
     {
-        const int row_offset = offsets.at(static_cast<std::size_t>(atom_i_pair.first));
-        const int expected_nrows = static_cast<int>(atom_nabf.at(atom_i_pair.first));
-        for (const auto& atom_j_pair : atom_i_pair.second)
-        {
-            const int col_offset = offsets.at(static_cast<std::size_t>(atom_j_pair.first));
-            const int expected_ncols = static_cast<int>(atom_nabf.at(atom_j_pair.first));
-            const auto& block = atom_j_pair.second;
-            if (block.nr != expected_nrows || block.nc != expected_ncols)
-            {
-                std::ostringstream oss;
-                oss << "Dense V(q) symmetry restore block dimension mismatch for atom pair ("
-                    << atom_i_pair.first << "," << atom_j_pair.first << "): block=" << block.nr
-                    << "x" << block.nc << ", expected=" << expected_nrows << "x"
-                    << expected_ncols;
-                throw std::runtime_error(oss.str());
-            }
-            for (int row = 0; row < block.nr; ++row)
-            {
-                for (int col = 0; col < block.nc; ++col)
-                {
-                    const auto value = block(row, col);
-                    dense(row_offset + row, col_offset + col) = value;
-                    if (atom_i_pair.first != atom_j_pair.first)
-                    {
-                        dense(col_offset + col, row_offset + row) = std::conj(value);
-                    }
-                }
-            }
-        }
+        const auto owner = std::min_element(load.begin(), load.end());
+        *owner += size;
+        if (owner - load.begin() != comm_h.myid) continue;
+        targets.insert(pair);
+        if (return_ordered_atom_pair) targets.insert({pair.second, pair.first});
     }
-    return dense;
-}
-
-static librpa_int::symmetry_atom_block_matrix_map_t build_symmetry_blocks_from_dense_matrix(
-    const ComplexMatrix& dense_matrix,
-    const std::map<atom_t, size_t>& atom_nabf)
-{
-    const auto offsets = build_symmetry_atom_offsets(atom_nabf);
-    librpa_int::symmetry_atom_block_matrix_map_t atom_blocks;
-    for (std::size_t atom_i = 0; atom_i < atom_nabf.size(); ++atom_i)
-    {
-        const int row_offset = offsets.at(atom_i);
-        const int nrows = static_cast<int>(atom_nabf.at(static_cast<atom_t>(atom_i)));
-        for (std::size_t atom_j = atom_i; atom_j < atom_nabf.size(); ++atom_j)
-        {
-            const int col_offset = offsets.at(atom_j);
-            const int ncols = static_cast<int>(atom_nabf.at(static_cast<atom_t>(atom_j)));
-            ComplexMatrix block(nrows, ncols);
-            for (int row = 0; row < nrows; ++row)
-            {
-                for (int col = 0; col < ncols; ++col)
-                {
-                    block(row, col) = dense_matrix(row_offset + row, col_offset + col);
-                }
-            }
-            atom_blocks[static_cast<atom_t>(atom_i)][static_cast<atom_t>(atom_j)] =
-                std::move(block);
-        }
-    }
-    return atom_blocks;
-}
-
-static librpa_int::symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
-    const MpiCommHandler& comm_h,
-    const librpa_int::symmetry_atom_block_matrix_map_t& blocks_ibz_local,
-    const std::map<atom_t, size_t>& atom_nabf)
-{
-    if (comm_h.nprocs <= 1)
-    {
-        return blocks_ibz_local;
-    }
-
-    const auto dense_local =
-        build_dense_symmetry_hermitian_matrix_from_local_blocks(blocks_ibz_local, atom_nabf);
-    ComplexMatrix dense_global(dense_local.nr, dense_local.nc);
-    allreduce_ComplexMatrix(dense_local, dense_global, comm_h.comm);
-    return build_symmetry_blocks_from_dense_matrix(dense_global, atom_nabf);
-}
-
-static std::set<std::pair<atom_t, atom_t>> build_symmetry_full_target_atom_pairs(
-    const std::map<atom_t, size_t>& atom_nabf, const bool return_ordered_atom_pair)
-{
-    std::set<std::pair<atom_t, atom_t>> target_atom_pairs;
-    for (std::size_t atom_i = 0; atom_i != atom_nabf.size(); ++atom_i)
-    {
-        const std::size_t atom_j_begin = return_ordered_atom_pair ? 0 : atom_i;
-        for (std::size_t atom_j = atom_j_begin; atom_j != atom_nabf.size(); ++atom_j)
-        {
-            target_atom_pairs.insert({static_cast<atom_t>(atom_i), static_cast<atom_t>(atom_j)});
-        }
-    }
-    return target_atom_pairs;
+    return targets;
 }
 
 static std::complex<double> build_ft_vq_phase(const PeriodicBoundaryData& pbc,
@@ -255,13 +169,16 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
     }
 
     const auto target_atom_pairs =
-        build_symmetry_full_target_atom_pairs(atom_nabf, return_ordered_atom_pair);
+        build_symmetry_local_target_atom_pairs(comm_h, atom_nabf, return_ordered_atom_pair);
     // Keep the phase convention and symmetry rotation of each q-star member.
     // Only the real part of V(R) is used, including on the direct fallback.
-    for (const auto& [i, j] : target_atom_pairs)
+    const auto allocate_pair = [&](const atpair_t& pair) -> auto&
+    {
+        auto& blocks = blocks_by_R_real[pair.first][pair.second];
         for (const auto& R : pbc.Rlist)
-            blocks_by_R_real[i][j][R] =
-                std::make_shared<matrix>(atom_nabf.at(i), atom_nabf.at(j));
+            blocks[R] = std::make_shared<matrix>(atom_nabf.at(pair.first), atom_nabf.at(pair.second));
+        return blocks;
+    };
 
     auto add_member = [&](const Vector3_Order<double>& q,
                           const symmetry_atom_block_matrix_map_t& blocks)
@@ -287,7 +204,11 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
     const bool stage_grid = pbc.Rlist.size() == ctx.count_kstar_members();
     std::vector<Vector3_Order<double>> qs;
     std::vector<symmetry_atom_block_matrix_map_t> members;
+#else
+    constexpr bool stage_grid = false;
 #endif
+    if (!stage_grid)
+        for (const auto& pair : target_atom_pairs) allocate_pair(pair);
 
     const auto full_grid_member_targets =
         build_symmetry_full_grid_kstar_member_kfrac_targets(ctx, pbc.kfrac_list);
@@ -302,13 +223,18 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
         const auto q_ibz_frac = pbc.kfrac_list.at(static_cast<std::size_t>(star_mapping.iq_ibz));
         auto blocks_ibz =
             collect_symmetry_abf_ibz_blocks_for_q(blocks_by_q_ibz, q_ibz_internal);
-        blocks_ibz = gather_symmetry_ibz_blocks_collective(comm_h, blocks_ibz, atom_nabf);
+        auto rotation_atom_pairs = target_atom_pairs;
+        const auto required =
+            required_symmetry_source_pairs(comm_h, star, q_ibz_frac, rotation_atom_pairs, true);
+        if (comm_h.nprocs > 1)
+            blocks_ibz =
+                gather_symmetry_ibz_blocks_collective(comm_h, blocks_ibz, atom_nabf, required);
         if (blocks_ibz.empty())
         {
             continue;
         }
         blocks_ibz = librpa_int::symmetrize_symmetry_ibz_kspace_operator_blocks(
-            ctx, abf_layouts, q_ibz_frac, blocks_ibz, atom_nabf, &target_atom_pairs);
+            ctx, abf_layouts, q_ibz_frac, blocks_ibz, atom_nabf, &rotation_atom_pairs);
         if (star.members.size() != star_mapping.member_q_bz_keys.size())
         {
             throw std::runtime_error(
@@ -366,13 +292,14 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
         // or incomplete q mesh must keep the explicit phase sum.
         if (!fft.q_to_r_real(pbc.Rlist, src, dst, 0))
         {
+            for (const auto& pair : target_atom_pairs) allocate_pair(pair);
             for (std::size_t m = 0; m < members.size(); ++m)
                 add_member(qs[m], members[m]);
             return blocks_by_R_real;
         }
         for (const auto& [i, j] : target_atom_pairs)
         {
-            auto& result = blocks_by_R_real.at(i).at(j);
+            auto& result = allocate_pair({i, j});
             const auto& shape = *result.at(pbc.Rlist.front());
             for (std::size_t m = 0; m < members.size(); ++m)
             {
@@ -391,6 +318,9 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
             }
             if (!fft.q_to_r_real(pbc.Rlist, src, dst, shape.size))
                 throw std::logic_error("Validated EXX q-star FFT layout changed");
+            // Release the staged q blocks before the next pair allocates its V(R).
+            for (auto& member : members)
+                if (const auto row = member.find(i); row != member.end()) row->second.erase(j);
         }
         printf_comm_root(comm_h, "EXX symmetry V(q) -> V(R): FFTW (%zu grid points)\n", qs.size());
     }
@@ -489,11 +419,9 @@ atpair_R_mat_t FT_Vq(const MpiCommHandler &comm_h,
                      const atpair_k_cplx_mat_t &coulmat_k,
                      const PeriodicBoundaryData &pbc,
                      bool return_ordered_atom_pair,
-                     const bool use_symmetry_context,
-                     bool* result_is_replicated)
+                     const bool use_symmetry_context)
 {
     atpair_R_mat_t coulmat_R;
-    if (result_is_replicated) *result_is_replicated = false;
 
     const auto &Rlist = pbc.Rlist;
     const auto &latvec = pbc.latvec;
@@ -506,7 +434,6 @@ atpair_R_mat_t FT_Vq(const MpiCommHandler &comm_h,
     {
         global::lib_printf_root(
             "EXX symmetry accumulates full-sector `V(R)` directly from IBZ q-stars\n");
-        if (result_is_replicated) *result_is_replicated = true;
         return accumulate_symmetry_abf_full_sector_vr(
             comm_h, symmetry_context, basis_abf, coulmat_k, pbc,
             return_ordered_atom_pair);

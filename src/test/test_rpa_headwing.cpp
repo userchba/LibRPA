@@ -3702,43 +3702,46 @@ void assert_wq_rspace_maps_close(
     }
 }
 
+// `actual` is distributed with one owner per block. `expected` is complete on every rank.
 void assert_vr_rspace_maps_close(const atpair_R_mat_t &actual,
                                  const atpair_R_mat_t &expected)
 {
-    assert(actual.size() == expected.size());
+    const auto comm = librpa_int::global::mpi_comm_global_h.comm;
+    int n_actual = 0, n_expected = 0;
+    for (const auto &[atom_i, row] : actual)
+        for (const auto &[atom_j, blocks] : row) n_actual += static_cast<int>(blocks.size());
     for (const auto &[atom_i, expected_row] : expected)
-    {
-        assert(actual.count(atom_i) != 0);
-        assert(actual.at(atom_i).size() == expected_row.size());
         for (const auto &[atom_j, expected_Rs] : expected_row)
-        {
-            assert(actual.at(atom_i).count(atom_j) != 0);
-            assert(actual.at(atom_i).at(atom_j).size() == expected_Rs.size());
             for (const auto &[R, expected_block_ptr] : expected_Rs)
             {
-                assert(actual.at(atom_i).at(atom_j).count(R) != 0);
-                const auto &actual_block = *actual.at(atom_i).at(atom_j).at(R);
+                ++n_expected;
                 const auto &expected_block = *expected_block_ptr;
-                if (actual_block.nr != expected_block.nr || actual_block.nc != expected_block.nc)
-                    throw std::runtime_error("V(R) atom block dimensions differ");
-                for (int i = 0; i != expected_block.nr; ++i)
+                librpa_int::matrix block(expected_block.nr, expected_block.nc);
+                int owners = actual.count(atom_i) && actual.at(atom_i).count(atom_j) &&
+                             actual.at(atom_i).at(atom_j).count(R);
+                if (owners)
                 {
-                    for (int j = 0; j != expected_block.nc; ++j)
-                    {
-                        if (std::abs(actual_block(i, j) - expected_block(i, j)) >= 1e-12)
-                        {
-                            std::cerr << "V(R) atom_pair=(" << atom_i << "," << atom_j
-                                      << ") R=(" << R.x << "," << R.y << "," << R.z
-                                      << ") block=(" << i << "," << j << ") actual="
-                                      << actual_block(i, j) << " expected=" << expected_block(i, j)
-                                      << std::endl;
-                        }
-                        assert(std::abs(actual_block(i, j) - expected_block(i, j)) < 1e-12);
-                    }
+                    const auto &local = *actual.at(atom_i).at(atom_j).at(R);
+                    if (local.nr != block.nr || local.nc != block.nc)
+                        throw std::runtime_error("V(R) atom block dimensions differ");
+                    block = local;
                 }
+                MPI_Allreduce(MPI_IN_PLACE, &owners, 1, MPI_INT, MPI_SUM, comm);
+                assert(owners == 1);
+                MPI_Allreduce(MPI_IN_PLACE, block.c, block.size, MPI_DOUBLE, MPI_SUM, comm);
+                for (int i = 0; i != block.nr; ++i)
+                    for (int j = 0; j != block.nc; ++j)
+                    {
+                        if (std::abs(block(i, j) - expected_block(i, j)) >= 1e-12)
+                            std::cerr << "V(R) atom_pair=(" << atom_i << "," << atom_j << ") R=("
+                                      << R.x << "," << R.y << "," << R.z << ") block=(" << i << ","
+                                      << j << ") actual=" << block(i, j)
+                                      << " expected=" << expected_block(i, j) << std::endl;
+                        assert(std::abs(block(i, j) - expected_block(i, j)) < 1e-12);
+                    }
             }
-        }
-    }
+    MPI_Allreduce(MPI_IN_PLACE, &n_actual, 1, MPI_INT, MPI_SUM, comm);
+    assert(n_actual == n_expected);
 }
 
 void test_bn_qstar_wq_to_wr_matches_explicit_full_bz_for_mesh(

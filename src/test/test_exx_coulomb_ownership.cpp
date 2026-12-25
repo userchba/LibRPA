@@ -94,10 +94,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
             vq[0][0][q] = v;
         }
     }
-    bool replicated = false;
-    const auto vr = FT_Vq(comm, basis, ctx, vq, pbc, true, qstar, &replicated);
-    if (replicated != qstar)
-        throw std::runtime_error("Unexpected Fourier output ownership receipt");
+    const auto vr = FT_Vq(comm, basis, ctx, vq, pbc, true, qstar);
     // Use square BLACS groups: two ranks form two 1x1 groups, while four
     // ranks exercise the production 2x2 BLACS layout.
     const KPointBlacsProcessShape shape =
@@ -118,7 +115,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
     if (comm.is_root()) std::filesystem::create_directories(exx.output_dir);
     comm.barrier();
     exx.output_exx_mat_r = true;
-    exx.build(routing, basis, cs, vr, replicated);
+    exx.build(routing, basis, cs, vr);
 
     // Decode the file of one (bra, ket) channel, compare it with the in-memory blocks, and
     // return the sum over ranks of the R = 0 element, with the sign of the file.
@@ -288,14 +285,11 @@ static std::vector<double> exchange_mirror(const int nk, const bool use_symmetry
             cs.data_libri[i][{i, {0, 0, 0}}] = c;
         }
 
-    bool replicated = false;
-    const auto vr = FT_Vq(comm, basis, ctx, vq, pbc, true, use_symmetry, &replicated);
-    if (replicated)
-        throw std::runtime_error("Coulomb blocks of an unreduced mesh must stay distributed");
+    const auto vr = FT_Vq(comm, basis, ctx, vq, pbc, true, use_symmetry);
     KPointBlacsParallelContext kctx({1, comm.nprocs}, comm.comm, nk);
     const auto desc = kctx.create_array_desc(1, n_atoms, 1, 1);
     Exx exx(mf, basis, pbc, ctx, kctx, kctx, desc, desc, false, use_symmetry);
-    exx.build(LIBRPA_ROUTING_LIBRI, basis, cs, vr, replicated);
+    exx.build(LIBRPA_ROUTING_LIBRI, basis, cs, vr);
 
     std::vector<double> h(n_atoms * n_atoms, 0.0);
     if (const auto* channel = find_channel(exx.exx_IJR, 0, 0))
@@ -403,10 +397,10 @@ int main(int argc, char** argv)
                   std::abs(full_sector - direct) > 1e-11 || std::abs(reduced - direct) > 1e-11;
 #ifdef LIBRPA_USE_LIBGDLA
         check_gamma_spins();
-        // Identity q-stars produce replicated V(R), even though the exchange
-        // contraction itself needs no real-space symmetry reduction.
+        // Identity q-stars take the symmetry route of FT_Vq, although the
+        // exchange contraction needs no real-space symmetry reduction.
         const double gdla = exchange(false, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
-        const double replicated = exchange(true, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
+        const double gdla_identity = exchange(true, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
         const double gdla_reduced = exchange(true, false, true, 1, LIBRPA_ROUTING_LIBGDLA);
         const double gdla_spinor = exchange(false, false, false, 2, LIBRPA_ROUTING_LIBGDLA);
         // Inversion and time reversal act differently on the complex spinor.
@@ -420,7 +414,7 @@ int main(int argc, char** argv)
         failure |= !(std::abs(spinor_ir - 2.0 * (4.0 / 3.0) * 0.36) <= 1e-11 &&
                      std::abs(gdla_spinor_ir - spinor_ir) <= 1e-11 &&
                      std::abs(gdla - direct) <= 1e-11 &&
-                     std::abs(replicated - direct) <= 1e-11 &&
+                     std::abs(gdla_identity - direct) <= 1e-11 &&
                      std::abs(gdla_reduced - reduced) <= 1e-11 &&
                      std::abs(gdla_spinor - spinor) <= 1e-11);
 #endif

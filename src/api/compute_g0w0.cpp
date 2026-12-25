@@ -780,14 +780,13 @@ void librpa_int::api::build_gw_sigma_for_task(
         const auto &coul = opts.use_fullcoul_exx ? pds->vq : pds->vq_cut;
         profiler.start("ft_vq_cut", opts.use_fullcoul_exx ? "Fourier transform full Coulomb"
                                                       : "Fourier transform truncated Coulomb");
-        bool coul_mat_is_replicated = false;
         const auto VR = librpa_int::FT_Vq(
             pds->comm_h, basis_aux_exx, pds->symmetry_context, coul, pds->pbc, true,
-            opts.use_symmetry_exx == LIBRPA_SWITCH_ON, &coul_mat_is_replicated);
+            opts.use_symmetry_exx == LIBRPA_SWITCH_ON);
         profiler.stop("ft_vq_cut");
 
         profiler.start("g0w0_exx_real_work");
-        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated,
+        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR,
                           opts.use_gpu == LIBRPA_SWITCH_ON);
         // pds->p_exx->build_KS_kgrid_blacs(pds->blacs_h);
         profiler.stop("g0w0_exx_real_work");

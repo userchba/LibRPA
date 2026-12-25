@@ -265,8 +265,8 @@ if(LIBRPA_USE_LIBRI)
   set_tests_properties(test_strict_2d_gw_wc_kpara PROPERTIES PROCESSORS 4)
 endif()
 
-# The q-star Coulomb ownership receipt must be partitioned exactly once before
-# the additive LibRI communication. Use square BLACS groups: two ranks form
+# Each restored Coulomb block must enter the additive LibRI communication exactly
+# once. Use square BLACS groups: two ranks form
 # two 1x1 groups, while four ranks exercise the production 2x2 BLACS layout.
 if(LIBRPA_USE_LIBRI)
   config_test(test_exx_coulomb_ownership 1)

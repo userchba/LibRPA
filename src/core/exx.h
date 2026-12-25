@@ -83,11 +83,11 @@ class Exx
             bool is_mf_eigvec_k_distributed,
             bool use_symmetry_context_in = true);
 
-        //! Build and store the real-space exchange matrix
+        //! Build and store the real-space exchange matrix. The blocks of `coul_mat` are
+        //! summed over ranks, so each full-sector contribution must have one owner.
         void build(const LibrpaParallelRouting routing,
                    const AtomicBasis &atbasis_abf, const Cs_LRI &Cs,
                    const atpair_R_mat_t& coul_mat,
-                   bool coul_mat_is_replicated = false,
                    bool use_gpu = false);
 
         void build_KS_kgrid();

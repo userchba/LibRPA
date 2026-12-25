@@ -414,7 +414,7 @@ ComplexMatrix build_dense_symmetry_hermitian_matrix_from_local_blocks(
     return dense;
 }
 
-static std::set<atpair_t> required_symmetry_source_pairs(
+std::set<atpair_t> required_symmetry_source_pairs(
     const MpiCommHandler& comm, const SymmetryKStar& star, const Vector3_Order<double>& q_frac,
     std::set<atpair_t>& targets, bool expand_star)
 {
@@ -436,7 +436,7 @@ static std::set<atpair_t> required_symmetry_source_pairs(
 
 // Collect additive contributions only for the upper atom pairs consumed by this rank.
 template <class Blocks>
-static symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
+symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
     const MpiCommHandler& comm, const Blocks& blocks, const std::map<atom_t, size_t>& sizes,
     const std::set<atpair_t>& required)
 {
@@ -507,6 +507,10 @@ static symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
 #endif
     return result;
 }
+
+template symmetry_atom_block_matrix_map_t gather_symmetry_ibz_blocks_collective(
+    const MpiCommHandler&, const symmetry_atom_block_matrix_map_t&,
+    const std::map<atom_t, size_t>&, const std::set<atpair_t>&);
 
 static abf_rspace_dense_block_map_t allocate_symmetry_full_wr_storage(
     const std::set<std::pair<atom_t, atom_t>>& target_atom_pairs,

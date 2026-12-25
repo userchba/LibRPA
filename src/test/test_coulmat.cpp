@@ -124,6 +124,35 @@ SymmetryContext make_single_atom_antiunitary_context(const PeriodicBoundaryData&
     return ctx;
 }
 
+// Sum a distributed V(R) over ranks. Each block of the q-star route must have one owner.
+atpair_R_mat_t collect_unique_vr(const atpair_R_mat_t& local, const AtomicBasis& basis,
+                                 const PeriodicBoundaryData& pbc, const bool ordered)
+{
+    const auto& comm = global::mpi_comm_global_h;
+    atpair_R_mat_t result;
+    int n_pairs = 0, n_local = 0;
+    for (atom_t i = 0; i != static_cast<atom_t>(basis.n_atoms); ++i)
+        for (atom_t j = ordered ? 0 : i; j != static_cast<atom_t>(basis.n_atoms); ++j)
+        {
+            ++n_pairs;
+            const bool owned = local.count(i) && local.at(i).count(j);
+            n_local += owned;
+            for (const auto& R : pbc.Rlist)
+            {
+                int owners = owned && local.at(i).at(j).count(R);
+                auto block = std::make_shared<matrix>(basis[i], basis[j]);
+                if (owners) *block = *local.at(i).at(j).at(R);
+                MPI_Allreduce(MPI_IN_PLACE, &owners, 1, MPI_INT, MPI_SUM, comm.comm);
+                assert(owners == 1);
+                MPI_Allreduce(MPI_IN_PLACE, block->c, block->size, MPI_DOUBLE, MPI_SUM, comm.comm);
+                result[i][j][R] = block;
+            }
+        }
+    // No rank keeps the complete matrix if another rank can take a pair.
+    if (comm.nprocs > 1 && basis.n_atoms > 1) assert(n_local < n_pairs);
+    return result;
+}
+
 void assert_full_vr_matches_full(const atpair_R_mat_t& actual, const atpair_R_mat_t& expected,
                                  const double tolerance = 1e-12)
 {
@@ -188,16 +217,13 @@ void test_vq_to_full_vr_inversion_matches_full_bz()
     add_scalar_vq_blocks(vq_full, pbc_full.klist.at(2), inversion_blocks);
 
     SymmetryContext no_symmetry;
-    bool full_result_replicated = true;
     const auto expected = FT_Vq(global::mpi_comm_global_h, basis_abf, no_symmetry, vq_full,
-                                pbc_full, false, false, &full_result_replicated);
-    bool symmetry_result_replicated = false;
+                                pbc_full, false, false);
     const auto actual = FT_Vq(global::mpi_comm_global_h, basis_abf, symmetry_context, vq_symmetry,
-                              pbc_symmetry, false, true, &symmetry_result_replicated);
+                              pbc_symmetry, false, true);
 
-    assert(!full_result_replicated);
-    assert(symmetry_result_replicated);
-    assert_full_vr_matches_full(actual, expected);
+    assert_full_vr_matches_full(collect_unique_vr(actual, basis_abf, pbc_symmetry, false),
+                                expected);
 }
 
 void test_vq_to_full_vr_antiunitary_matches_full_bz()
@@ -225,7 +251,8 @@ void test_vq_to_full_vr_antiunitary_matches_full_bz()
     const auto actual = FT_Vq(global::mpi_comm_global_h, basis_abf, symmetry_context, vq_symmetry,
                               pbc_symmetry, false, true);
 
-    assert_full_vr_matches_full(actual, expected);
+    assert_full_vr_matches_full(collect_unique_vr(actual, basis_abf, pbc_symmetry, false),
+                                expected);
 }
 
 void test_qstar_to_real_reordered_and_translated_cells()
@@ -252,10 +279,8 @@ void test_qstar_to_real_reordered_and_translated_cells()
 
     auto check = [&]()
     {
-        bool replicated = false;
-        const auto result = FT_Vq(global::mpi_comm_global_h, basis, ctx, vq, pbc, true, true,
-                                  &replicated);
-        assert(replicated);
+        const auto result = collect_unique_vr(
+            FT_Vq(global::mpi_comm_global_h, basis, ctx, vq, pbc, true, true), basis, pbc, true);
         for (const auto& r : pbc.Rlist)
         {
             const auto phase = std::polar(1.0, -TWO_PI * r.x / 3.0);
@@ -275,6 +300,68 @@ void test_qstar_to_real_reordered_and_translated_cells()
     check();
     pbc.Rlist.pop_back();
     check();
+}
+
+void test_distributed_qstar_with_unequal_atoms()
+{
+    // The inversion exchanges atoms 0 <-> 1 and 2 <-> 3, so a target pair needs source
+    // blocks of other owners. The two species have different block sizes.
+    const auto pbc_full = make_full_pbc();
+    const auto pbc = make_reduced_pbc();
+    SymmetryContext ctx;
+    ctx.set_crystal_structure(pbc.latvec, pbc.G, {{0, 0}, {1, 0}, {2, 1}, {3, 1}},
+                              {{0, {0.25, 0, 0}}, {1, {0.75, 0, 0}},
+                               {2, {0.1, 0, 0}}, {3, {0.9, 0, 0}}});
+    SymmetryOperation identity, inversion;
+    identity.rotation.Identity();
+    identity.translation = {0, 0, 0};
+    inversion.rotation = Matrix3(-1, 0, 0, 0, 1, 0, 0, 0, 1);
+    inversion.translation = {0, 0, 0};
+    ctx.set_rspace_operations({identity, inversion});
+    ctx.set_available();
+    ctx.build_periodic_mappings(pbc, pbc.Rlist);
+    ctx.build_rsh_rotations(
+        {-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M, LIBRPA_RSH_COEFF_1_M}, 0);
+    ctx.build_kstar_member_rotations(0);
+    AtomicBasis basis(std::vector<std::size_t>{2, 2, 5, 5});
+    basis.set_l_shells({{0, 0}, {0, 0}, std::vector<int>(5, 0), std::vector<int>(5, 0)});
+
+    const int partner[4] = {1, 0, 3, 2};
+    const auto raw = [](int i, int j, int a, int b, bool gamma)
+    {
+        return std::complex<double>(1.0 / (1 + i + 2 * j + a + 3 * b),
+                                    gamma ? 0.0 : 0.1 * (i + 1) + 0.03 * a - 0.07 * b * (j + 1));
+    };
+    // Hermitian V(q), and also inversion symmetric at Gamma.
+    const auto value = [&](int i, int j, int a, int b, bool gamma)
+    {
+        auto z = raw(i, j, a, b, gamma) + std::conj(raw(j, i, b, a, gamma));
+        if (gamma)
+            z += raw(partner[i], partner[j], a, b, true) + raw(partner[j], partner[i], b, a, true);
+        return z;
+    };
+    const auto& comm = global::mpi_comm_global_h;
+    atpair_k_cplx_mat_t vq, vq_full;
+    int ipair = 0;
+    for (int i = 0; i != 4; ++i)
+        for (int j = i; j != 4; ++j, ++ipair)
+            for (int iq = 0; iq != 3; ++iq)
+            {
+                // q = 2/3 is the inversion image of the representative q = 1/3.
+                const int si = iq == 2 ? partner[i] : i, sj = iq == 2 ? partner[j] : j;
+                auto block = std::make_shared<ComplexMatrix>(basis[i], basis[j]);
+                for (int a = 0; a != block->nr; ++a)
+                    for (int b = 0; b != block->nc; ++b)
+                        (*block)(a, b) = value(si, sj, a, b, iq == 0);
+                vq_full[i][j][pbc_full.klist.at(iq)] = block;
+                if (iq < 2 && ipair % comm.nprocs == comm.myid) vq[i][j][pbc.klist.at(iq)] = block;
+            }
+    for (const bool ordered : {false, true})
+    {
+        const auto expected = FT_Vq(comm, basis, {}, vq_full, pbc_full, ordered, false);
+        const auto actual = FT_Vq(comm, basis, ctx, vq, pbc, ordered, true);
+        assert_full_vr_matches_full(collect_unique_vr(actual, basis, pbc, ordered), expected);
+    }
 }
 
 void test_ordered_vq_with_time_reversal()
@@ -299,10 +386,7 @@ void test_ordered_vq_with_time_reversal()
     vq[0][1][q] = v;
     vq[0][1][edge] = w;
     auto transform = [&](bool ordered) {
-        bool replicated = true;
-        auto vr = FT_Vq(global::mpi_comm_global_h, basis, {}, vq, pbc, ordered, false, &replicated);
-        assert(!replicated);
-        return vr;
+        return FT_Vq(global::mpi_comm_global_h, basis, {}, vq, pbc, ordered, false);
     };
     assert(!transform(false).count(1));
     const auto vr = transform(true);
@@ -339,6 +423,7 @@ int main(int argc, char* argv[])
     test_qstar_to_real_reordered_and_translated_cells();
     test_ordered_vq_with_time_reversal();
     test_vq_to_full_vr_inversion_matches_full_bz();
+    test_distributed_qstar_with_unequal_atoms();
     test_vq_to_full_vr_antiunitary_matches_full_bz();
 
     global::finalize_global_io();

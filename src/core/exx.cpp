@@ -581,7 +581,6 @@ void Exx::write_rspace_matrices_binary() const
 void Exx::build(const LibrpaParallelRouting routing,
                 const AtomicBasis &atbasis_abf, const Cs_LRI &Cs,
                 const atpair_R_mat_t &coul_mat,
-                const bool coul_mat_is_replicated,
                 [[maybe_unused]] bool use_gpu)
 {
     using std::endl;
@@ -790,13 +789,6 @@ void Exx::build(const LibrpaParallelRouting routing,
     // initialize Coulomb matrix
     global::profiler.start("build_real_space_exx_2", "Prepare EXX Coulomb blocks");
 
-    // V(R) always holds full-sector blocks. Only the receipt from FT_Vq tells
-    // whether every rank has all of them. Do not infer it from the local blocks:
-    // a distributed rank can hold irreducible-sector representatives only.
-    const bool use_replicated_symmetry_exx_coulomb = coul_mat_is_replicated && comm_h.nprocs > 1;
-    if (use_replicated_symmetry_exx_coulomb)
-        global::lib_printf_root("Partitioning replicated EXX Coulomb blocks before additive communication\n");
-
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<double>>> V_libri;
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<cplxdb>>> V_libri_cplx;
 
@@ -830,64 +822,31 @@ void Exx::build(const LibrpaParallelRouting routing,
     }
     else
     {
-        if (use_replicated_symmetry_exx_coulomb)
+        // Contributions of different ranks are additive in the tensor backends.
+        for (const auto &I_JRV: coul_mat)
         {
-            for (const auto& IJR : dispatch_vector_prod(
-                     get_atom_pair(coul_mat), Rlist, comm_h.myid, comm_h.nprocs, true, true))
+            const auto I = I_JRV.first;
+            for (const auto &J_RV: I_JRV.second)
             {
-                const auto I = IJR.first.first;
-                const auto J = IJR.first.second;
-                const auto& R = IJR.second;
-                if (coul_mat.count(I) == 0 || coul_mat.at(I).count(J) == 0
-                    || coul_mat.at(I).at(J).count(R) == 0)
+                const auto J = J_RV.first;
+                for (const auto &R_V: J_RV.second)
                 {
-                    continue;
-                }
-                const auto& V = coul_mat.at(I).at(J).at(R);
-                std::array<int, 3> Ra{R.x, R.y, R.z};
-                if (use_complex_exx_r)
-                {
-                    auto pv = std::make_shared<std::valarray<cplxdb>>(V->size);
-                    for (size_t i = 0; i < V->size; ++i)
-                        (*pv)[i] = cplxdb(V->c[i], 0.0);
-                    V_libri_cplx[I][{J, Ra}] =
-                        RI::Tensor<cplxdb>({size_t(V->nr), size_t(V->nc)}, pv);
-                }
-                else
-                {
-                    auto pv = std::make_shared<std::valarray<double>>(V->c, V->size);
-                    V_libri[I][{J, Ra}] =
-                        RI::Tensor<double>({size_t(V->nr), size_t(V->nc)}, pv);
-                }
-            }
-        }
-        else
-        {
-            for (const auto &I_JRV: coul_mat)
-            {
-                const auto I = I_JRV.first;
-                for (const auto &J_RV: I_JRV.second)
-                {
-                    const auto J = J_RV.first;
-                    for (const auto &R_V: J_RV.second)
+                    const auto &R = R_V.first;
+                    const auto &V = R_V.second;
+                    std::array<int,3> Ra{R.x,R.y,R.z};
+                    if (use_complex_exx_r)
                     {
-                        const auto &R = R_V.first;
-                        const auto &V = R_V.second;
-                        std::array<int,3> Ra{R.x,R.y,R.z};
-                        if (use_complex_exx_r)
-                        {
-                            auto pv = std::make_shared<std::valarray<cplxdb>>(V->size);
-                            for (size_t i = 0; i < V->size; ++i)
-                                (*pv)[i] = cplxdb(V->c[i], 0.0);
-                            V_libri_cplx[I][{J, Ra}] =
-                                RI::Tensor<cplxdb>({size_t(V->nr), size_t(V->nc)}, pv);
-                        }
-                        else
-                        {
-                            auto pv = std::make_shared<std::valarray<double>>(V->c, V->size);
-                            V_libri[I][{J, Ra}] =
-                                RI::Tensor<double>({size_t(V->nr), size_t(V->nc)}, pv);
-                        }
+                        auto pv = std::make_shared<std::valarray<cplxdb>>(V->size);
+                        for (size_t i = 0; i < V->size; ++i)
+                            (*pv)[i] = cplxdb(V->c[i], 0.0);
+                        V_libri_cplx[I][{J, Ra}] =
+                            RI::Tensor<cplxdb>({size_t(V->nr), size_t(V->nc)}, pv);
+                    }
+                    else
+                    {
+                        auto pv = std::make_shared<std::valarray<double>>(V->c, V->size);
+                        V_libri[I][{J, Ra}] =
+                            RI::Tensor<double>({size_t(V->nr), size_t(V->nc)}, pv);
                     }
                 }
             }
