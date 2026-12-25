@@ -11,7 +11,6 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <tuple>
 
 #include "../../io/fs.h"
 #include "../../io/global_io.h"
@@ -20,7 +19,6 @@
 #include "../../utils/profiler.h"
 #include "qp_diagnostics.h"
 #include "band_remap.h"
-#include "../hartree.h"
 #include "../meanfield_mpi.h"
 #include "band_output.h"
 #include "checkpoint.h"
@@ -142,7 +140,6 @@ struct StateMesh
     const StateLayout& layout;
     MeanField& live;
     const std::vector<Vector3_Order<double>>& kpoints;
-    int first_hartree_k;
 
     const MeanField reference;
     const SpinKMatrixMap reference_hamiltonian;
@@ -150,16 +147,16 @@ struct StateMesh
 
     // The current iteration. rotation is U in C_live = C_reference U.
     SpinKMatrixMap hamiltonian, rotation, delta_hartree, exchange;
+    std::map<int, Matz> delta_hartree_ao;
     SigmaMatrixMap sigma;
 
     StateMesh(IterationChannel channel_in, const StateLayout& layout_in, MeanField& live_in,
-              const std::vector<Vector3_Order<double>>& kpoints_in, int first_hartree_k_in)
+              const std::vector<Vector3_Order<double>>& kpoints_in)
         : channel(channel_in),
           name(channel_in == IterationChannel::Grid ? "grid" : "band"),
           layout(layout_in),
           live(live_in),
           kpoints(kpoints_in),
-          first_hartree_k(first_hartree_k_in),
           reference(live_in),
           reference_hamiltonian(build_reference_hamiltonian(layout_in, live_in))
     {
@@ -459,86 +456,10 @@ void Task::set_input(TaskInput input)
     input_.inplane_area_bohr2 = normalization[0];
     input_.auxiliary_monopole_norm_squared = normalization[1];
     if (controls_.qsgw_update_hartree)
-    {
-#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
-        throw LIBRPA_INVALID_ARGUMENT(
-            "QSGW Hartree feedback requires LibRI Hartree support");
-#else
-        const auto& comm = dataset_->comm_h;
-        const auto& aux =
-            enabled(options_.use_shrink_abfs) ? dataset_->basis_aux_shrink : dataset_->basis_aux;
-        collective_root_stage(
-            comm, "QSGW Hartree input",
-            [&]
-            {
-                if (!input_.hartree_coulomb_q0 || !input_.hartree_cs_raw ||
-                    input_.hartree_cs_raw->data_libri.empty())
-                    throw LIBRPA_INVALID_ARGUMENT(
-                        "QSGW Hartree requires a dedicated G0=0 q0 metric and unwrapped Cs on "
-                        "root");
-                const auto& v = *input_.hartree_coulomb_q0;
-                if (v.nr() != static_cast<int>(aux.nb_total) || v.nc() != v.nr())
-                    throw LIBRPA_INVALID_ARGUMENT(
-                        "QSGW Hartree metric does not match the selected auxiliary basis");
-                for (const auto& row : input_.hartree_cs_raw->data_libri)
-                    for (const auto& entry : row.second)
-                    {
-                        const auto& t = entry.second;
-                        if (row.first < 0 || row.first >= static_cast<int>(aux.n_atoms) ||
-                            entry.first.first < 0 ||
-                            entry.first.first >= static_cast<int>(aux.n_atoms) ||
-                            t.shape.size() != 3 || !t.data ||
-                            t.shape[0] != aux.get_atom_nb(row.first) ||
-                            t.shape[1] != dataset_->basis_wfc.get_atom_nb(row.first) ||
-                            t.shape[2] != dataset_->basis_wfc.get_atom_nb(entry.first.first) ||
-                            t.data->size() != t.shape[0] * t.shape[1] * t.shape[2])
-                            throw LIBRPA_INVALID_ARGUMENT(
-                                "QSGW Hartree raw Cs has an incompatible tensor");
-                    }
-            });
-        const int naux = static_cast<int>(aux.nb_total);
-        Matz metric(naux, naux, MAJOR::ROW);
-        if (comm.is_root())
-            for (int i = 0; i != naux; ++i)
-                for (int j = 0; j != naux; ++j) metric(i, j) = (*input_.hartree_coulomb_q0)(i, j);
-        comm.bcast(metric.ptr(), metric.size(), 0);
-        input_.hartree_coulomb_q0 = std::move(metric);
-        using RawBlock = std::tuple<int, libri_types<int, int>::TAC, RI::Tensor<double>>;
-        std::vector<RawBlock> source;
-        if (comm.is_root())
-            for (const auto& i : input_.hartree_cs_raw->data_libri)
-                for (const auto& jr : i.second) source.emplace_back(i.first, jr.first, jr.second);
-        int count = static_cast<int>(source.size());
-        comm.bcast(&count, 1, 0);
-        if (!comm.is_root()) input_.hartree_cs_raw.emplace();
-        input_.hartree_cs_raw->use_libri = true;
-        for (int block = 0; block != count; ++block)
-        {
-            int header[8]{};
-            if (comm.is_root())
-            {
-                const auto& key = std::get<1>(source[block]);
-                const auto& tensor = std::get<2>(source[block]);
-                header[0] = std::get<0>(source[block]);
-                header[1] = key.first;
-                for (int d = 0; d != 3; ++d) header[2 + d] = key.second[d];
-                for (int d = 0; d != 3; ++d) header[5 + d] = static_cast<int>(tensor.shape[d]);
-            }
-            comm.bcast(header, 8, 0);
-            RI::Tensor<double> tensor({static_cast<std::size_t>(header[5]),
-                                       static_cast<std::size_t>(header[6]),
-                                       static_cast<std::size_t>(header[7])});
-            if (comm.is_root())
-                std::copy(std::get<2>(source[block]).ptr(),
-                          std::get<2>(source[block]).ptr() + tensor.data->size(), tensor.ptr());
-            comm.bcast(tensor.ptr(), tensor.data->size(), 0);
-            if (!comm.is_root())
-                input_.hartree_cs_raw
-                    ->data_libri[header[0]][{header[1], {header[2], header[3], header[4]}}] =
-                    std::move(tensor);
-        }
-#endif
-    }
+        check_hartree_input(input_.hartree, dataset_->basis_wfc,
+                            enabled(options_.use_shrink_abfs) ? dataset_->basis_aux_shrink
+                                                              : dataset_->basis_aux,
+                            dataset_->comm_h);
     input_set_ = true;
 }
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
@@ -733,20 +654,22 @@ void Task::run()
                              [&] { dataset->initialize_symmetry(true); });
     validate_qsgw_reference(*dataset, grid_layout, band_layout ? &*band_layout : nullptr, opts);
 
-    StateMesh grid(IterationChannel::Grid, grid_layout, dataset->mf, dataset->pbc.kfrac_list, 0);
+    StateMesh grid(IterationChannel::Grid, grid_layout, dataset->mf, dataset->pbc.kfrac_list);
     std::optional<StateMesh> band;
     std::vector<StateMesh*> meshes{&grid};
     if (compute_band)
     {
         dataset->mf_band.get_efermi() = grid.reference.get_efermi();
         band.emplace(IterationChannel::Band, *band_layout, dataset->mf_band,
-                     dataset->kfrac_band_list, grid.reference.get_n_kpoints());
+                     dataset->kfrac_band_list);
         meshes.push_back(&*band);
     }
+    const AtomicBasis& hartree_basis_aux =
+        enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
     // Capture the DFT density before checkpoint restoration or any live update.
-    // Each matrix owns separate storage; subsequent signed differences never mutate it.
-    const auto hartree_reference_density =
-        controls_.qsgw_update_hartree ? dataset->build_hartree_density() : std::vector<Matz>{};
+    const auto hartree_reference_density = controls_.qsgw_update_hartree
+                                               ? hartree_density(grid.layout, grid.reference)
+                                               : std::map<int, Matz>{};
     // Use the full SCF mesh as well as the loaded count: one IBZ representative
     // of a multi-k mesh must not enter the single-k supercell branch.
     const bool single_kpoint =
@@ -852,8 +775,9 @@ void Task::run()
         &reference_velocity,
         &dataset->pbc.period,
         &dataset->pbc.latvec,
-        controls_.qsgw_update_hartree ? &*input_.hartree_coulomb_q0 : nullptr,
-        controls_.qsgw_update_hartree ? &*input_.hartree_cs_raw : nullptr,
+        controls_.qsgw_update_hartree ? &input_.hartree : nullptr,
+        &dataset->basis_wfc,
+        &hartree_basis_aux,
         opts.option_bvk_remap,
         controls_.qsgw_update_hartree ? &hartree_remap : nullptr};
     int starting_iteration = 0;
@@ -880,50 +804,47 @@ void Task::run()
     for (auto* mesh : meshes)
         mesh->rotation = reference_basis_rotation(mesh->layout, mesh->live, mesh->reference);
 
-    std::map<int, Matz> delta_hartree_ao;
     double density_delta_frobenius = 0.0;
-    std::vector<Vector3_Order<double>> hartree_kpoints = grid.kpoints;
-    if (band)
-        hartree_kpoints.insert(hartree_kpoints.end(), band->kpoints.begin(), band->kpoints.end());
     const auto evaluate_hartree = [&]
     {
         if (!controls_.qsgw_update_hartree) return;
-        auto density = dataset->build_hartree_density();
-        double norm2 = 0.0;
-        for (std::size_t k = 0; k != density.size(); ++k)
-            for (std::size_t n = 0; n != density[k].size(); ++n)
+        auto density = hartree_density(grid.layout, grid.live);
+        double local = 0.0;
+        for (auto& [k, matrix] : density)
+        {
+            const cplxdb* reference = hartree_reference_density.at(k).ptr();
+            for (std::size_t n = 0; n != matrix.size(); ++n)
             {
-                density[k].ptr()[n] -= hartree_reference_density[k].ptr()[n];
-                norm2 += std::norm(density[k].ptr()[n]);
+                matrix.ptr()[n] -= reference[n];
+                local += std::norm(matrix.ptr()[n]);
             }
-        density_delta_frobenius = std::sqrt(norm2);
-        Cs_LRI unique_cs;
-        unique_cs.use_libri = true;
-        if (comm.is_root()) unique_cs = *input_.hartree_cs_raw;
-        const auto& aux =
-            enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
-        delta_hartree_ao = compute_hartree_ao_k(
-            dataset->basis_wfc, aux, unique_cs, *input_.hartree_coulomb_q0, dataset->pbc, density,
-            comm, &hartree_kpoints, hartree_remap, opts.parallel_routing, enabled(opts.use_gpu));
-        for (auto* mesh : meshes)
-            mesh->delta_hartree = project_spatial_operator(
-                mesh->layout,
-                [&](const int k) -> const Matz&
-                { return delta_hartree_ao.at(mesh->first_hartree_k + k); },
-                mesh->reference);
+        }
+        comm.allreduce(&local, &density_delta_frobenius, 1, MPI_SUM);
+        density_delta_frobenius = std::sqrt(density_delta_frobenius);
+        std::vector<HartreeTarget> targets;
+        for (const auto* mesh : meshes) targets.push_back({mesh->layout, mesh->kpoints});
+        auto result =
+            compute_hartree_ao(dataset->basis_wfc, hartree_basis_aux, input_.hartree, dataset->pbc,
+                               grid.layout, density, hartree_remap, targets);
+        for (std::size_t i = 0; i != meshes.size(); ++i)
+        {
+            auto& mesh = *meshes[i];
+            mesh.delta_hartree_ao = std::move(result[i]);
+            mesh.delta_hartree =
+                project_spatial_operator(mesh.layout, mesh.delta_hartree_ao, mesh.reference);
+        }
     };
 
     MatrixTrace matrix_trace(controls_.qsgw_write_iteration_matrices);
     const auto report_hartree = [&](int state, const char* phase)
     {
         if (!controls_.qsgw_update_hartree) return;
-        std::ostringstream out;
-        out << std::scientific << std::setprecision(17);
         const double electrons = physical_electron_count(grid.live, dataset->pbc.weight_k);
-        const auto write_matrix =
-            [&](const StateMesh& mesh, const int spin, const int k, const Matz& matrix)
+        const auto write_matrix = [&](const StateMesh& mesh, const int spin, const int k,
+                                      const Matz& ao, const Matz& matrix)
         {
-            const auto& ao = delta_hartree_ao.at(mesh.first_hartree_k + k);
+            std::ostringstream out;
+            out << std::scientific << std::setprecision(17);
             double am = 0, af = 0, km = 0, kf = 0, kd = 0;
             for (std::size_t n = 0; n != ao.size(); ++n)
             {
@@ -949,26 +870,33 @@ void Task::run()
                     << ',' << electrons << ',' << density_delta_frobenius << '\n';
             };
             row("summary", 0, 0, 0.0);
-            if (mesh.channel == IterationChannel::Band)
-            {
+            if (mesh.channel == IterationChannel::Band || !controls_.qsgw_write_iteration_matrices)
                 for (int i = 0; i != matrix.nr(); ++i)
                     row("ks_diagonal", i + 1, i + 1, matrix(i, i));
-                return;
+            else
+            {
+                for (int i = 0; i != ao.nr(); ++i)
+                    for (int j = 0; j != ao.nc(); ++j) row("ao", i + 1, j + 1, ao(i, j));
+                for (int i = 0; i != matrix.nr(); ++i)
+                    for (int j = 0; j != matrix.nc(); ++j) row("ks", i + 1, j + 1, matrix(i, j));
             }
-            for (int i = 0; i != ao.nr(); ++i)
-                for (int j = 0; j != ao.nc(); ++j) row("ao", i + 1, j + 1, ao(i, j));
-            for (int i = 0; i != matrix.nr(); ++i)
-                for (int j = 0; j != matrix.nc(); ++j) row("ks", i + 1, j + 1, matrix(i, j));
+            output_text(OutputKind::Hartree, out.str(), state, 0, true);
         };
         for (const auto* mesh : meshes)
+        {
+            const auto& layout = mesh->layout;
+            const ArrayDesc aos = layout.aos();
             for (int spin = 0; spin < mesh->n_spins(); ++spin)
-                for (int k = 0; k < mesh->layout.n_kpoints(); ++k)
+                for (int k = 0; k < layout.n_kpoints(); ++k)
                 {
-                    const Matz matrix = mesh->layout.gather(mesh->delta_hartree, spin, k);
-                    if (comm.is_root()) write_matrix(*mesh, spin, k, matrix);
+                    const Matz matrix = layout.gather(mesh->delta_hartree, spin, k);
+                    const Matz ao = layout.gather(
+                        layout.grid.owns_kpoint(k) ? mesh->delta_hartree_ao.at(k).ptr() : nullptr,
+                        aos, k);
+                    collective_root_stage(comm, "QSGW Delta Hartree output",
+                                          [&] { write_matrix(*mesh, spin, k, ao, matrix); });
                 }
-        collective_root_stage(comm, "QSGW Delta Hartree output",
-                              [&] { output_text(OutputKind::Hartree, out.str(), state, 0, true); });
+        }
         for (const auto* mesh : meshes)
             matrix_trace.matrices(*mesh, state, std::string("delta_vh_") + phase,
                                   mesh->delta_hartree);

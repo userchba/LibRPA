@@ -308,6 +308,21 @@ void validate_symmetry_band_weights(const StateLayout &layout, const MeanField &
     }
 }
 
+void drop_duplicate_eigenvectors(MeanField &mf, const MpiCommHandler &comm)
+{
+    for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+        for (int component = 0; component < mf.get_n_spinor(); ++component)
+        {
+            std::vector<int> owner(mf.get_n_kpoints(), comm.nprocs);
+            for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                if (mf.find_wfc(spin, component, k)) owner[k] = comm.myid;
+            comm.allreduce(MPI_IN_PLACE, owner.data(), mf.get_n_kpoints(), MPI_MIN);
+            for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                if (owner[k] != comm.myid && mf.find_wfc(spin, component, k))
+                    mf.get_eigenvectors()[spin][component].erase(k);
+        }
+}
+
 void redistribute_meanfield_eigvecs_kblacs(
     MeanField &mf, const KPointBlacsParallelContext &kblacs_ctxt,
     const ArrayDesc &desc_wfc_src, const ArrayDesc &desc_wfc_dst,

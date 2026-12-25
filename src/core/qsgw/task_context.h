@@ -49,9 +49,6 @@ struct TaskContext
     const AtomicBasis& basis_aux;
     const AtomicBasis& basis_aux_shrink;
     const BasisConvention& basis_convention;
-    // The API owner handles dense or k-BLACS wavefunctions and MPI ownership.
-    std::function<std::vector<Matz>()> build_hartree_density;
-
     std::function<void()> invalidate_compute_objects;
     // Move the wave functions of mf and mf_band to their k-point groups.
     std::function<void()> distribute_eigenvectors, distribute_band_eigenvectors;

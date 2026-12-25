@@ -9,18 +9,17 @@ the same scalar spatial operator for both collinear spins.
 This endpoint is a one-shot build and comparison. It does not update a QSGW
 Hamiltonian or introduce a Hartree inner self-consistency loop.
 
-## Build support
+## Implementation
 
-The default build prepares the unmodified LibRI revision
-`ab81ac939d820b1350c1e00f0e09e8e1edfc3d96`. No separate LibRI installation or auxiliary-potential
-extension is needed. With `LIBRPA_USE_LIBRI=ON`, CMake checks for
-`RI/physics/Hartree.h` in the resolved headers, including external headers.
-This header enables the LibRI backend for standalone Hartree and QSGW
-feedback. With `LIBRPA_USE_LIBGDLA=ON`, both can use LibGDLA's
-`PeriodicHartree` with the same directed coefficient data. The LibGDLA
-algorithm keeps coefficients distributed and reduces the auxiliary charge
-and the final AO matrices.
-See {ref}`Installation <install-local-dependencies>` for dependency selection.
+LibRPA has one Hartree implementation. It is available in every build and does not use
+LibRI or LibGDLA contractions, so `libri_option` does not change the result.
+
+All matrices are distributed. Each rank reads and stores a part of the RI coefficients
+and of the atom-pair blocks of the metric. The density and the Hartree matrices are
+block-cyclic in the process group of their k point. Only the auxiliary charge and
+potential, two vectors of the size of the auxiliary basis, are complete on every rank.
+The contractions run on the CPU. The density uses the distributed matrix product of the
+world grid: ScaLAPACK, or DDLA on the CPU or GPU.
 
 Band-path matrices use the ordinary mesh Hartree result: inverse Fourier
 transform to AO real-space blocks, then the same atom-pair BvK image averaging
@@ -70,7 +69,8 @@ exported DFT state to ABACUS's post-SCF Hartree operator for that state.
 `prefix_coul_hartree` has no preset/default fallback. Its files must contain
 the **bare three-dimensional Coulomb auxiliary matrix at zero lattice
 momentum transfer**, with the reciprocal-space `G=0` term set to zero. That
-choice fixes the background/potential convention. A single q=0 v1 file is
+choice fixes the background/potential convention. The matrix must be real, because
+the localized AO and auxiliary functions are real. A single q=0 v1 file is
 sufficient; the task does not require Coulomb files at every nonzero q. The
 metric must match the selected full/shrunk auxiliary basis and the RI
 coefficients. Supplying this prefix asserts that physical kernel convention;
@@ -83,8 +83,7 @@ The first implementation requires a complete Gamma-centered BZ mean-field grid, 
 three-dimensional periodic geometry, and no atomic-position Bloch phase
 (`bloch_ratom=0`). The producer's remaining Bloch convention must match the
 computation API and native comparison; these restrictions are not a claim of
-support for arbitrary basis gauges. Select `parallel_routing = libri` and set
-`libri_option` to `libri` (default) or `libgdla`.
+support for arbitrary basis gauges. Select `parallel_routing = libri`.
 `parallel_routing=auto` selects `libri` before any data input. Explicit `rtau`
 and `atompair` routes are rejected collectively at that point. The `rtau`
 setter uses a different coefficient representation that this Hartree backend
@@ -147,13 +146,14 @@ prefix_lri_coeff_hartree = v1_Cs_hartree_shrinked_data_
 Use `v1_Cs_hartree_data_` for the full, unshrunk auxiliary basis. The raw-C
 prefix must match the auxiliary basis selected by `use_shrink_abfs`;
 the coefficients are folded consistently onto the integration mesh. Band paths
-use the resulting AO operator with the EXX BvK interpolation convention. The supported public
-route uses LibRI or LibGDLA, bare 3D Coulomb, a complete unshifted Gamma-containing mesh,
+use the resulting AO operator with the EXX BvK interpolation convention. The feedback
+needs `parallel_routing = libri`, bare 3D Coulomb, a complete unshifted Gamma-containing mesh,
 and `bloch_ratom=0`. Disabled behavior retains its previous requirements.
 
 `qsgw_hartree.csv` reports the entering and post-update density differences,
-AO/fixed-initial-KS matrix norms and grid matrices; path output contains KS
-diagonals. A fresh DFT entering state has zero correction by definition. After
+AO/fixed-initial-KS matrix norms and KS diagonals. With
+`qsgw_write_iteration_matrices = true`, it has the complete AO and KS matrices of the
+grid instead of the grid diagonals. A fresh DFT entering state has zero correction by definition. After
 one QSGW update, the reported updated-state value is the correction for the
 next Hamiltonian; its evaluation does not perform a second GW build.
 

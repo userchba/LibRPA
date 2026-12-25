@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
@@ -9,7 +10,6 @@
 #include "../mpi/collective_stage.h"
 #include "instance_manager.h"
 #include "dataset_helper.h"
-#include "hartree_input.h"
 #include "gw_response_helper.h"
 #include "librpa_compute.h"
 #include "options.h"
@@ -25,22 +25,6 @@ namespace
 {
 using namespace librpa_int;
 using namespace librpa_int::qsgw;
-
-//! The API accepts complete eigenvectors on several ranks. Keep those of the lowest rank.
-void drop_duplicate_eigenvectors(MeanField& mf, const MpiCommHandler& comm)
-{
-    for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-        for (int component = 0; component < mf.get_n_spinor(); ++component)
-        {
-            std::vector<int> owner(mf.get_n_kpoints(), comm.nprocs);
-            for (int k = 0; k < mf.get_n_kpoints(); ++k)
-                if (mf.find_wfc(spin, component, k)) owner[k] = comm.myid;
-            comm.allreduce(MPI_IN_PLACE, owner.data(), mf.get_n_kpoints(), MPI_MIN);
-            for (int k = 0; k < mf.get_n_kpoints(); ++k)
-                if (owner[k] != comm.myid && mf.find_wfc(spin, component, k))
-                    mf.get_eigenvectors()[spin][component].erase(k);
-        }
-}
 
 std::string copied(const char* text, const char* fallback) { return text ? text : fallback; }
 Matz decode_matrix(const LibrpaQsgwMatrix& source)
@@ -67,28 +51,29 @@ SpinKMatrixMap decode_matrices(int count, const LibrpaQsgwMatrix* source)
     }
     return result;
 }
-Cs_LRI decode_hartree_lri(const LibrpaQsgwInput& source, const AtomicBasis& basis_wfc)
+//! The Hartree blocks of this rank. check_hartree_input checks them against the bases.
+HartreeInput decode_hartree(const LibrpaQsgwInput& source)
 {
-#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
-    (void)source;
-    (void)basis_wfc;
-    throw LIBRPA_INVALID_ARGUMENT(
-        "QSGW Hartree feedback requires LibRI Hartree support");
-#else
-    if (source.n_hartree_lri_blocks < 0 ||
+    if (source.n_hartree_coulomb_blocks < 0 || source.n_hartree_lri_blocks < 0 ||
+        (source.n_hartree_coulomb_blocks && !source.hartree_coulomb_blocks) ||
         (source.n_hartree_lri_blocks && !source.hartree_lri_blocks))
-        throw LIBRPA_INVALID_ARGUMENT("QSGW unwrapped Hartree LRI blocks are incomplete");
-    Cs_LRI result;
-    result.use_libri = true;
+        throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree block lists are incomplete");
+    HartreeInput result;
+    result.cs.use_libri = true;
+    for (int index = 0; index < source.n_hartree_coulomb_blocks; ++index)
+    {
+        const auto& block = source.hartree_coulomb_blocks[index];
+        if (block.n_aux_i <= 0 || block.n_aux_j <= 0 || !block.values)
+            throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree metric dimensions are invalid");
+        matrix v(block.n_aux_i, block.n_aux_j);
+        std::copy_n(block.values, v.size, v.c);
+        if (!result.coulomb_q0.emplace(std::pair(block.atom_i, block.atom_j), std::move(v)).second)
+            throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree metric repeats an atom pair");
+    }
     for (int index = 0; index < source.n_hartree_lri_blocks; ++index)
     {
         const auto& block = source.hartree_lri_blocks[index];
-        if (block.atom_i < 0 || block.atom_j < 0 ||
-            static_cast<std::size_t>(block.atom_i) >= basis_wfc.n_atoms ||
-            static_cast<std::size_t>(block.atom_j) >= basis_wfc.n_atoms || block.n_aos_i <= 0 ||
-            block.n_aos_j <= 0 || block.n_aux_i <= 0 || !block.values ||
-            static_cast<std::size_t>(block.n_aos_i) != basis_wfc[block.atom_i] ||
-            static_cast<std::size_t>(block.n_aos_j) != basis_wfc[block.atom_j])
+        if (block.n_aos_i <= 0 || block.n_aos_j <= 0 || block.n_aux_i <= 0 || !block.values)
             throw LIBRPA_INVALID_ARGUMENT("QSGW unwrapped Hartree LRI dimensions are invalid");
         const auto ni = static_cast<std::size_t>(block.n_aos_i);
         const auto nj = static_cast<std::size_t>(block.n_aos_j);
@@ -97,22 +82,15 @@ Cs_LRI decode_hartree_lri(const LibrpaQsgwInput& source, const AtomicBasis& basi
         for (std::size_t i = 0; i < ni; ++i)
             for (std::size_t j = 0; j < nj; ++j)
                 for (std::size_t mu = 0; mu < nmu; ++mu)
-                {
-                    const double value = block.values[(i * nj + j) * nmu + mu];
-                    if (!std::isfinite(value))
-                        throw LIBRPA_INVALID_ARGUMENT(
-                            "QSGW unwrapped Hartree LRI value is nonfinite");
-                    tensor(mu, i, j) = value;
-                }
+                    tensor(mu, i, j) = block.values[(i * nj + j) * nmu + mu];
         const std::array<int, 3> r{block.translation[0], block.translation[1],
                                    block.translation[2]};
-        if (!result.data_libri[block.atom_i]
+        if (!result.cs.data_libri[block.atom_i]
                  .emplace(std::make_pair(block.atom_j, r), std::move(tensor))
                  .second)
             throw LIBRPA_INVALID_ARGUMENT("QSGW unwrapped Hartree LRI repeats a physical key");
     }
     return result;
-#endif
 }
 }  // namespace
 
@@ -190,11 +168,6 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
             input.interband_velocity = controls->interband_velocity != 0;
             input.expand_ibz = controls->expand_ibz != 0;
             input.qsgw_update_hartree = controls->update_hartree != 0;
-#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
-            if (input.qsgw_update_hartree)
-                throw LIBRPA_INVALID_ARGUMENT(
-                    "QSGW Hartree feedback requires LibRI Hartree support");
-#endif
             if (input.qsgw_min_iter < 1 || input.qsgw_max_iter < input.qsgw_min_iter ||
                 input.qsgw_unoccupied_keep < 0 ||
                 (input.qsgw_cut_mode != 0 && input.qsgw_cut_mode != 1) ||
@@ -222,7 +195,6 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         ds->symmetry_context, ds->tfg, ds->scfk_blacs_ctxt, ds->desc_wfc_kb,
         ds->bandk_blacs_ctxt, ds->desc_band_wfc_kb, ds->native_velocity,
         ds->basis_aux, ds->basis_aux_shrink, ds->basis_convention,
-        [ds] { return build_hartree_density_k(*ds); },
         [ds] { ds->invalidate_compute_objects(); },
         [ds]
         {
@@ -302,18 +274,10 @@ void librpa_set_qsgw_input(LibrpaQsgwTask* task, const LibrpaQsgwInput* local_in
                 for (const auto& position : source->position)
                     check_entries(position, source->dimension);
             }
+            input.hartree = decode_hartree(*local_input);
             if (!comm.is_root()) return;
             input.inplane_area_bohr2 = local_input->inplane_area_bohr2;
             input.auxiliary_monopole_norm_squared = local_input->auxiliary_monopole_norm_squared;
-            if (local_input->hartree_n_aux < 0 ||
-                (local_input->hartree_n_aux > 0 && !local_input->hartree_coulomb_q0_ri) ||
-                (local_input->hartree_n_aux == 0 && local_input->hartree_coulomb_q0_ri))
-                throw LIBRPA_INVALID_ARGUMENT("QSGW Hartree auxiliary metric is incomplete");
-            if (local_input->hartree_n_aux > 0)
-                input.hartree_coulomb_q0 = decode_matrix(
-                    {0, 0, local_input->hartree_n_aux, 1, local_input->hartree_coulomb_q0_ri});
-            if (local_input->n_hartree_lri_blocks != 0 || local_input->hartree_lri_blocks)
-                input.hartree_cs_raw = decode_hartree_lri(*local_input, task->dataset->basis_wfc);
         });
     auto root_shape = shape;
     comm.bcast(root_shape.data(), 4, 0);

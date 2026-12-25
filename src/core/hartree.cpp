@@ -1,25 +1,15 @@
 #include "hartree.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
-#include <complex>
-#include <limits>
-#include <memory>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 
-#include "../math/utils_matrix_mpi.h"
+#include "../math/la_connector.h"
+#include "../math/lapack_connector.h"
 #include "../mpi/collective_stage.h"
-
-#ifdef LIBRPA_USE_LIBGDLA
-#include <gdla/contractions/periodic_hartree.hpp>
-#include "gdla_backend.h"
-#endif
-#ifdef LIBRPA_LIBRI_HAS_HARTREE
-#include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
-#include <RI/physics/Hartree.h>
-#endif
+#include "bloch_operator.h"
 
 namespace librpa_int
 {
@@ -27,386 +17,313 @@ namespace
 {
 constexpr double two_pi = 6.283185307179586476925286766559;
 
-bool finite(const cplxdb& z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); }
-
-void check_matrix(const Matz& a, int n, const char* label)
+bool all_finite(const double* values, const std::size_t size)
 {
-    if (a.nr() != n || a.nc() != n)
-        throw std::invalid_argument(std::string(label) + " has an incompatible basis size");
-    double scale = 1.0, residual = 0.0;
-    for (int i = 0; i != n; ++i)
-        for (int j = 0; j != n; ++j)
+    return std::all_of(values, values + size, [](const double v) { return std::isfinite(v); });
+}
+
+void check_mesh(const PeriodicBoundaryData& pbc, const int n_kpoints)
+{
+    const auto& period = pbc.period_array;
+    if (*std::min_element(period.begin(), period.end()) <= 0 || n_kpoints <= 0 ||
+        static_cast<int>(pbc.kfrac_list.size()) != n_kpoints ||
+        pbc.get_n_cells_bvk() != n_kpoints)
+        throw std::invalid_argument("Hartree requires the complete regular full-BZ mesh");
+    std::set<std::array<int, 3>> residues;
+    for (const auto& k : pbc.kfrac_list)
+    {
+        const auto& k0 = pbc.kfrac_list[0];
+        const std::array<double, 3> difference{k.x - k0.x, k.y - k0.y, k.z - k0.z};
+        std::array<int, 3> residue{};
+        for (int axis = 0; axis != 3; ++axis)
         {
-            if (!finite(a(i, j)))
-                throw std::invalid_argument(std::string(label) + " contains nonfinite data");
-            scale = std::max(scale, std::abs(a(i, j)));
-            residual = std::max(residual, std::abs(a(i, j) - std::conj(a(j, i))));
+            const double index = difference[axis] * period[axis];
+            if (!(std::abs(index - std::round(index)) <= 1e-8))
+                throw std::invalid_argument("Hartree k points do not form a regular BvK mesh");
+            const int rounded = static_cast<int>(std::round(index));
+            residue[axis] = (rounded % period[axis] + period[axis]) % period[axis];
         }
-    if (residual > 1e-10 * scale)
-        throw std::invalid_argument(std::string(label) + " is not Hermitian");
+        if (!residues.insert(residue).second)
+            throw std::invalid_argument(
+                "Hartree full-BZ mesh contains equivalent duplicate k points");
+    }
 }
 
-void allreduce_matrix_in_place(Matz& a, const MpiCommHandler& comm)
+//! One RI block and its AO pairs in the list of real-space entries.
+struct PairBlock
 {
-    // Keep MPI counts bounded independently of the global AO dimension.
-    const std::size_t chunk = 1u << 23;
-    for (std::size_t begin = 0; begin < a.size(); begin += chunk)
-        comm.allreduce(MPI_IN_PLACE, a.ptr() + begin,
-                       static_cast<int>(std::min(chunk, a.size() - begin)), MPI_SUM);
-}
+    const RI::Tensor<double>* coefficients;
+    int aux_begin, n_aux, n_pairs;
+    //! exp(2 pi i k0.(R - image)) / n_images for each image of R.
+    std::vector<cplxdb> weights;
+    //! The entries [image][AO_I][AO_J] start here.
+    std::size_t first_entry;
+};
 }  // namespace
 
-std::map<int, Matz> compute_hartree_ao_k(
-    const AtomicBasis& basis_wfc, const AtomicBasis& basis_aux, const Cs_LRI& cs,
-    const Matz& coulomb_q0, const PeriodicBoundaryData& pbc,
-    const std::vector<Matz>& weighted_density_k, const MpiCommHandler& comm_h,
-    const std::vector<Vector3_Order<double>>* evaluation_kpoints,
-    const AtomPairBvKRemap<atom_t>& bvk_remap, LibrpaParallelRouting routing, bool use_gpu)
+void check_hartree_input(const HartreeInput& input, const AtomicBasis& basis_wfc,
+                         const AtomicBasis& basis_aux, const MpiCommHandler& comm)
 {
-#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
-    (void)basis_wfc;
-    (void)basis_aux;
-    (void)cs;
-    (void)coulomb_q0;
-    (void)pbc;
-    (void)weighted_density_k;
-    (void)comm_h;
-    (void)evaluation_kpoints;
-    (void)bvk_remap;
-    (void)routing;
-    (void)use_gpu;
-    throw std::runtime_error("Hartree requires LibRI with RI/physics/Hartree.h");
-#else
-    using Cell = std::array<int, 3>;
-    using Tensor = RI::Tensor<cplxdb>;
-    using TensorMap = std::map<int, std::map<std::pair<int, Cell>, Tensor>>;
-    const int nat = static_cast<int>(basis_wfc.n_atoms);
-    const int nao = static_cast<int>(basis_wfc.nb_total);
-    const int nk = static_cast<int>(pbc.kfrac_list.size());
-    std::vector<std::array<double, 3>> reduced_k;
-    std::array<double, 3> shift{};
-    TensorMap local_cs, ownership;
-    std::set<int> atoms;
+    const int n_atoms = static_cast<int>(basis_wfc.n_atoms);
+    const auto is_atom = [&](const int atom) { return atom >= 0 && atom < n_atoms; };
+    std::vector<int> owners;
     collective_all_stage(
-        comm_h, "Hartree input validation",
+        comm, "Hartree input",
         [&]
         {
-            if (nat <= 0 || basis_aux.n_atoms != basis_wfc.n_atoms || nao <= 0 ||
-                basis_aux.nb_total > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-                throw std::invalid_argument(
-                    "Hartree requires matching positive AO/auxiliary atom bases");
-            for (int atom = 0; atom != nat; ++atom)
+            if (n_atoms <= 0 || basis_aux.n_atoms != basis_wfc.n_atoms)
+                throw std::invalid_argument("Hartree requires matching AO and auxiliary bases");
+            owners.assign(static_cast<std::size_t>(n_atoms) * n_atoms, 0);
+            for (const auto& [pair, v] : input.coulomb_q0)
             {
-                if (!basis_wfc.get_atom_nb(atom) || !basis_aux.get_atom_nb(atom))
+                const auto [i, j] = pair;
+                if (!is_atom(i) || !is_atom(j) || i > j ||
+                    v.nr != static_cast<int>(basis_aux.get_atom_nb(i)) ||
+                    v.nc != static_cast<int>(basis_aux.get_atom_nb(j)))
                     throw std::invalid_argument(
-                        "Hartree requires nonempty AO and auxiliary bases on each atom");
-                atoms.insert(atom);
+                        "Hartree q=0 metric does not match the selected auxiliary basis");
+                if (!all_finite(v.c, v.size))
+                    throw std::invalid_argument("Hartree q=0 metric contains nonfinite data");
+                if (i == j)
+                    for (int row = 0; row != v.nr; ++row)
+                        for (int column = 0; column != row; ++column)
+                            if (std::abs(v(row, column) - v(column, row)) >
+                                1e-10 * std::max(1.0, std::abs(v(row, column))))
+                                throw std::invalid_argument("Hartree q=0 metric is not symmetric");
+                owners[static_cast<std::size_t>(i) * n_atoms + j] = 1;
             }
-            std::size_t count = 1;
-            for (int d = 0; d != 3; ++d)
-            {
-                if (pbc.period_array[d] <= 0)
-                    throw std::invalid_argument("Hartree BvK periods must be positive");
-                count *= pbc.period_array[d];
-            }
-            if (count != static_cast<std::size_t>(nk) || nk == 0 ||
-                weighted_density_k.size() != static_cast<std::size_t>(nk))
-                throw std::invalid_argument("Hartree requires the complete regular full-BZ mesh");
-            shift = {pbc.kfrac_list[0].x, pbc.kfrac_list[0].y, pbc.kfrac_list[0].z};
-            std::set<Cell> residues;
-            for (int k = 0; k != nk; ++k)
-            {
-                const std::array<double, 3> original{pbc.kfrac_list[k].x, pbc.kfrac_list[k].y,
-                                                     pbc.kfrac_list[k].z};
-                Cell residue{};
-                std::array<double, 3> reduced{};
-                for (int d = 0; d != 3; ++d)
+            for (const auto& [i, by_jr] : input.cs.data_libri)
+                for (const auto& [jr, c] : by_jr)
                 {
-                    const double index = (original[d] - shift[d]) * pbc.period_array[d];
-                    if (!std::isfinite(index) || std::abs(index - std::round(index)) > 1e-8)
+                    const int j = jr.first;
+                    if (!is_atom(i) || !is_atom(j) || c.shape.size() != 3 || !c.data ||
+                        c.shape[0] != basis_aux.get_atom_nb(i) ||
+                        c.shape[1] != basis_wfc.get_atom_nb(i) ||
+                        c.shape[2] != basis_wfc.get_atom_nb(j) ||
+                        c.data->size() != c.shape[0] * c.shape[1] * c.shape[2])
                         throw std::invalid_argument(
-                            "Hartree k points do not form a regular BvK mesh");
-                    const int index_int = static_cast<int>(std::round(index));
-                    residue[d] = (index_int % pbc.period_array[d] + pbc.period_array[d]) %
-                                 pbc.period_array[d];
-                    reduced[d] = static_cast<double>(residue[d]) / pbc.period_array[d];
+                            "Hartree RI coefficients do not match the AO and auxiliary bases");
+                    if (!all_finite(c.ptr(), c.data->size()))
+                        throw std::invalid_argument(
+                            "Hartree RI coefficients contain nonfinite data");
                 }
-                if (!residues.insert(residue).second)
-                    throw std::invalid_argument(
-                        "Hartree full-BZ mesh contains equivalent duplicate k points");
-                reduced_k.push_back(reduced);
-                check_matrix(weighted_density_k[k], nao, "Hartree weighted density");
-            }
-            check_matrix(coulomb_q0, static_cast<int>(basis_aux.nb_total), "Hartree q0 metric");
-            if (evaluation_kpoints)
-            {
-                if (evaluation_kpoints->empty())
-                    throw std::invalid_argument("Hartree evaluation k-point list is empty");
-                for (const auto& k : *evaluation_kpoints)
-                    if (!std::isfinite(k.x) || !std::isfinite(k.y) || !std::isfinite(k.z))
-                        throw std::invalid_argument("Hartree evaluation k points must be finite");
-            }
-            // Real localized AO/ABF input has a real symmetric q=0 metric.
-            for (int i = 0; i != coulomb_q0.nr(); ++i)
-                for (int j = 0; j != coulomb_q0.nc(); ++j)
-                    if (std::abs(coulomb_q0(i, j).imag()) >
-                        1e-10 * std::max(1.0, std::abs(coulomb_q0(i, j))))
-                        throw std::invalid_argument(
-                            "Hartree q0 metric must be real in the supplied real auxiliary basis");
-            for (const auto& i_entry : cs.data_libri)
-            {
-                const int i = i_entry.first;
-                if (i < 0 || i >= nat)
-                    throw std::invalid_argument("Hartree Cs has an invalid first atom");
-                for (const auto& jr_entry : i_entry.second)
-                {
-                    const int j = jr_entry.first.first;
-                    const auto& r = jr_entry.first.second;
-                    const auto& block = jr_entry.second;
-                    if (j < 0 || j >= nat || block.shape.size() != 3 ||
-                        block.shape[0] != basis_aux.get_atom_nb(i) ||
-                        block.shape[1] != basis_wfc.get_atom_nb(i) ||
-                        block.shape[2] != basis_wfc.get_atom_nb(j) || !block.data ||
-                        block.data->size() != block.shape[0] * block.shape[1] * block.shape[2])
-                        throw std::invalid_argument(
-                            "Hartree Cs does not match the supplied AO/auxiliary bases");
-                    Tensor converted(block.shape);
-                    const cplxdb phase = std::polar(
-                        1.0, two_pi * (shift[0] * r[0] + shift[1] * r[1] + shift[2] * r[2]));
-                    for (std::size_t n = 0; n != block.data->size(); ++n)
-                    {
-                        if (!std::isfinite((*block.data)[n]))
-                            throw std::invalid_argument("Hartree Cs contains nonfinite data");
-                        converted.ptr()[n] = phase * block.ptr()[n];
-                    }
-                    local_cs[i][jr_entry.first] = std::move(converted);
-                    if (routing != LIBRPA_ROUTING_LIBGDLA)
-                    {
-                        ownership[i][jr_entry.first] = Tensor({1});
-                        ownership[i][jr_entry.first].ptr()[0] = 1.0;
-                    }
-                }
-            }
         });
-    std::map<int, Matz> output;
-    if (routing == LIBRPA_ROUTING_LIBGDLA)
-    {
-#ifdef LIBRPA_USE_LIBGDLA
-        using Hartree = gdla::contractions::PeriodicHartree;
-        Hartree::Basis ao, aux;
-        Tensor metric;
-        std::vector<Tensor> density;
-        collective_all_stage(comm_h, "LibGDLA Hartree preparation", [&] {
-            for (int i : atoms)
-            {
-                ao[i] = basis_wfc.get_atom_nb(i);
-                aux[i] = basis_aux.get_atom_nb(i);
-            }
-            const auto m = basis_aux.nb_total;
-            metric = Tensor({m, m});
-            for (std::size_t i = 0; i < m; ++i)
-                for (std::size_t j = 0; j < m; ++j)
-                    metric(i, j) = coulomb_q0(i, j).real();
-            for (const auto& d : weighted_density_k)
-            {
-                Tensor t({basis_wfc.nb_total, basis_wfc.nb_total});
-                for (int i = 0; i < nao; ++i)
-                    for (int j = 0; j < nao; ++j) t(i, j) = d(i, j);
-                density.push_back(std::move(t));
-            }
+    comm.allreduce(MPI_IN_PLACE, owners.data(), static_cast<int>(owners.size()), MPI_SUM);
+    const int most = *std::max_element(owners.begin(), owners.end());
+    if (most == 0)
+        throw std::invalid_argument(
+            "Hartree requires a bare q=0 Coulomb metric with an explicit zero mode");
+    if (most > 1)
+        throw std::invalid_argument("Hartree q=0 metric blocks must have unique MPI ownership");
+    const auto blocks = gather_hartree_blocks(input, comm);
+    collective_root_stage(
+        comm, "Hartree RI coefficients",
+        [&]
+        {
+            if (blocks.empty())
+                throw std::invalid_argument("Hartree requires localized RI coefficients");
+            const auto repeated = [](const auto& a, const auto& b)
+            { return std::equal(a.begin(), a.end() - 1, b.begin()); };
+            if (std::adjacent_find(blocks.begin(), blocks.end(), repeated) != blocks.end())
+                throw std::invalid_argument("Hartree RI blocks must have unique MPI ownership");
         });
-        printf_comm_root(comm_h, "LibGDLA periodic Hartree backend=%s\n", gdla_contraction_device(use_gpu));
-        const auto h = Hartree::compute(comm_h.comm, ao, aux, reduced_k, local_cs, metric,
-                                        density, use_gpu);
-        collective_all_stage(comm_h, "LibGDLA Hartree output", [&] {
-            for (int k = 0; k < nk; ++k)
-            {
-                Matz t(nao, nao, MAJOR::COL);
-                for (int i = 0; i < nao; ++i)
-                    for (int j = 0; j < nao; ++j) t(i, j) = h[k](i, j);
-                output.emplace(k, std::move(t));
-            }
-        });
-#else
-        throw std::runtime_error("LibGDLA Hartree requested without LibGDLA support");
-#endif
-    }
-    else
-    {
-#ifdef LIBRPA_LIBRI_HAS_HARTREE
-        // LibRI's map communication adds contributions: duplicate input ownership
-        // would therefore change the physics.  Verify ownership before assembly.
-        ownership =
-            RI::Communicate_Tensors_Map_Judge::comm_map2_first(comm_h.comm, ownership, atoms, atoms);
-        collective_all_stage(
-            comm_h, "Hartree Cs ownership",
-            [&]
-            {
-                if (ownership.empty())
-                    throw std::invalid_argument("Hartree requires localized RI coefficients");
-                for (const auto& row : ownership)
-                    for (const auto& entry : row.second)
-                        if (entry.second.ptr()[0] != cplxdb(1.0))
-                            throw std::invalid_argument(
-                                "Hartree Cs blocks must have unique MPI ownership");
-            });
-        auto assembled_cs =
-            RI::Communicate_Tensors_Map_Judge::comm_map2_first(comm_h.comm, local_cs, atoms, atoms);
-        for (int k = 0; k != nk; ++k) output.emplace(k, Matz(nao, nao, MAJOR::COL));
+}
 
-        // The upstream I/J/k schedule applies V before globally reducing charge.
-        // Keep all atom pairs and split only k, so its reduction of V*M is exact.
-        // Only nonempty k groups participate, avoiding upstream empty-charge .at().
-        const int active_ranks = std::min(nk, comm_h.nprocs);
-        MPI_Comm active_comm = MPI_COMM_NULL;
-        MPI_Comm_split(comm_h.comm, comm_h.myid < active_ranks ? 0 : MPI_UNDEFINED, comm_h.myid,
-                       &active_comm);
-        std::unique_ptr<RI::Hartree<int, int, 3, cplxdb>> prepared;
-        std::map<int, std::map<int, std::map<int, Tensor>>> density;
-        try
+std::vector<std::array<int, 6>> gather_hartree_blocks(const HartreeInput& input,
+                                                      const MpiCommHandler& comm)
+{
+    std::vector<std::array<int, 6>> local;
+    for (const auto& [i, by_jr] : input.cs.data_libri)
+        for (const auto& [jr, c] : by_jr)
+            local.push_back({i, jr.first, jr.second[0], jr.second[1], jr.second[2], comm.myid});
+    const int count = static_cast<int>(6 * local.size());
+    std::vector<int> counts(comm.nprocs), begin(comm.nprocs + 1, 0);
+    MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, comm.comm);
+    std::partial_sum(counts.begin(), counts.end(), begin.begin() + 1);
+    std::vector<std::array<int, 6>> all(begin.back() / 6);
+    MPI_Gatherv(local.data(), count, MPI_INT, all.data(), counts.data(), begin.data(), MPI_INT, 0,
+                comm.comm);
+    std::sort(all.begin(), all.end());
+    return all;
+}
+
+std::map<int, Matz> hartree_density(const StateLayout& layout, const MeanField& mf)
+{
+    int n_occupied = 0;
+    collective_all_stage(
+        layout.comm(), "Hartree density",
+        [&]
         {
-            collective_all_stage(
-                comm_h, "LibRI Hartree preparation",
-                [&]
-                {
-                    if (active_comm == MPI_COMM_NULL) return;
-                    prepared.reset(new RI::Hartree<int, int, 3, cplxdb>);
-                    auto& hartree = *prepared;
-                    hartree.init(reduced_k);
-                    hartree.lrik.mpi_comm = active_comm;
-                    hartree.lrik.period = pbc.period_array;
-                    hartree.list_I.assign(atoms.begin(), atoms.end());
-                    hartree.list_J = hartree.list_I;
-                    hartree.list_IJ = hartree.list_I;
-                    for (int k = comm_h.myid; k < nk; k += active_ranks) hartree.k_indices.push_back(k);
-                    const Cell origin{0, 0, 0};
-                    TensorMap metric;
-                    for (int i = 0; i != nat; ++i)
+            layout.check(mf, "Hartree");
+            for (const auto& weight : mf.get_weight())
+                for (int k = 0; k != weight.nr; ++k)
+                    for (int band = 0; band != weight.nc; ++band)
                     {
-                        // Preserve an explicit zero onsite block even if a supplied
-                        // atom has no surviving sparse Cs, as required by upstream.
-                        if (assembled_cs[i].find({i, origin}) == assembled_cs[i].end())
-                            assembled_cs[i][{i, origin}] =
-                                Tensor({basis_aux.get_atom_nb(i), basis_wfc.get_atom_nb(i),
-                                        basis_wfc.get_atom_nb(i)});
-                        for (int j = 0; j != nat; ++j)
-                        {
-                            Tensor v({basis_aux.get_atom_nb(i), basis_aux.get_atom_nb(j)});
-                            for (std::size_t a = 0; a != v.shape[0]; ++a)
-                                for (std::size_t b = 0; b != v.shape[1]; ++b)
-                                    v(a, b) = coulomb_q0(basis_aux.get_global_index(i, a),
-                                                         basis_aux.get_global_index(j, b))
-                                                  .real();
-                            metric[i][{j, origin}] = std::move(v);
-                        }
+                        if (!std::isfinite(weight(k, band)) || weight(k, band) < 0.0)
+                            throw std::invalid_argument(
+                                "Hartree occupations must be finite and nonnegative");
+                        if (weight(k, band) > 0.0) n_occupied = std::max(n_occupied, band + 1);
                     }
-                    // At q=0 only sum_R V(R) matters; one R=0 block is exactly V(q=0).
-                    const std::map<std::string, double> flags{{"flag_comm", false},
-                                                              {"flag_filter", false}};
-                    hartree.lrik.set_tensors_map2(assembled_cs, {RI::Label::ab::a, RI::Label::ab::b},
-                                                  flags, "Cs_");
-                    hartree.lrik.set_tensors_map2(metric, {RI::Label::ab::a0b0}, flags, "Vs_");
-                    for (int i = 0; i != nat; ++i)
-                        for (int j = 0; j != nat; ++j)
-                            for (const int k : hartree.k_indices)
-                            {
-                                Tensor block({basis_wfc.get_atom_nb(i), basis_wfc.get_atom_nb(j)});
-                                for (std::size_t a = 0; a != block.shape[0]; ++a)
-                                    for (std::size_t b = 0; b != block.shape[1]; ++b)
-                                        // The official kernel divides by Nk once;
-                                        // physical stored wg already includes k weights.
-                                        block(a, b) =
-                                            static_cast<double>(nk) *
-                                            weighted_density_k[k](basis_wfc.get_global_index(i, a),
-                                                                  basis_wfc.get_global_index(j, b));
-                                density[i][j][k] = std::move(block);
-                            }
-                });
-            collective_all_stage(
-                comm_h, "LibRI Hartree contraction",
-                [&]
-                {
-                    if (!prepared) return;
-                    const auto blocks = prepared->cal_hartree(density);
-                    for (const auto& i : blocks)
-                        for (const auto& j : i.second)
-                            for (const auto& k : j.second)
-                                for (std::size_t a = 0; a != k.second.shape[0]; ++a)
-                                    for (std::size_t b = 0; b != k.second.shape[1]; ++b)
-                                        output.at(k.first)(basis_wfc.get_global_index(i.first, a),
-                                                           basis_wfc.get_global_index(j.first, b)) =
-                                            k.second(a, b);
-                });
-        }
-        catch (...)
-        {
-            if (active_comm != MPI_COMM_NULL) MPI_Comm_free(&active_comm);
-            throw;
-        }
-        if (active_comm != MPI_COMM_NULL) MPI_Comm_free(&active_comm);
-        for (auto& k : output) allreduce_matrix_in_place(k.second, comm_h);
-#else
-        throw std::runtime_error(
-            "LibRI Hartree is unavailable. Set parallel_routing=libri and libri_option=libgdla");
-#endif
-    }
-    if (evaluation_kpoints)
+        });
+    const auto& wfc = layout.wfc;
+    const ArrayDesc ao = layout.aos();
+    const int nao = wfc.m();
+    const cplxdb unused{};
+    std::map<int, Matz> result;
+    for (const int k : layout.grid.kpoints_local())
     {
-        std::map<int, Matz> interpolated;
-        for (std::size_t k = 0; k != evaluation_kpoints->size(); ++k)
-            interpolated.emplace(static_cast<int>(k), Matz(nao, nao, MAJOR::COL));
-        for (const auto& r : pbc.Rlist)
-        {
-            Matz hr(nao, nao, MAJOR::COL);
-            for (int k = 0; k != nk; ++k)
+        Matz density(ao.m_loc(), ao.n_loc(), MAJOR::COL);
+        for (int spin = 0; spin != mf.get_n_spins(); ++spin)
+            for (int spinor = 0; spinor != mf.get_n_spinor(); ++spinor)
             {
-                const auto& q = reduced_k[k];
-                const auto phase =
-                    std::polar(1.0 / nk, -two_pi * (q[0] * r.x + q[1] * r.y + q[2] * r.z));
-                for (int a = 0; a != nao; ++a)
-                    for (int b = 0; b != nao; ++b) hr(a, b) += phase * output.at(k)(a, b);
-            }
-            for (int i = 0; i != nat; ++i)
-                for (int j = 0; j != nat; ++j)
+                // A row-major [band, AO] block has the storage of a column-major AO x band one.
+                const ComplexMatrix& states = *mf.find_wfc(spin, spinor, k);
+                Matz weighted(wfc.m_loc(), wfc.n_loc(), MAJOR::COL);
+                for (int band = 0; band != states.nr; ++band)
                 {
-                    const auto* images = bvk_remap.find_R_bvk({i, j}, r);
-                    for (std::size_t k = 0; k != evaluation_kpoints->size(); ++k)
-                    {
-                        const auto& q = evaluation_kpoints->at(k);
-                        const auto phase_at = [&](const Vector3_Order<int>& image)
-                        {
-                            return std::polar(1.0, two_pi * ((q.x - shift[0]) * image.x +
-                                                             (q.y - shift[1]) * image.y +
-                                                             (q.z - shift[2]) * image.z));
-                        };
-                        cplxdb phase{};
-                        if (images && !images->empty())
-                        {
-                            for (const auto& image : *images) phase += phase_at(image);
-                            phase /= static_cast<double>(images->size());
-                        }
-                        else
-                            phase = phase_at(r);
-                        for (std::size_t a = 0; a != basis_wfc.get_atom_nb(i); ++a)
-                            for (std::size_t b = 0; b != basis_wfc.get_atom_nb(j); ++b)
-                            {
-                                const auto ia = basis_wfc.get_global_index(i, a);
-                                const auto jb = basis_wfc.get_global_index(j, b);
-                                interpolated.at(static_cast<int>(k))(ia, jb) += phase * hr(ia, jb);
-                            }
-                    }
+                    const double weight = mf.get_weight()[spin](k, wfc.indx_l2g_c(band));
+                    for (int i = 0; i != states.nc; ++i)
+                        weighted(i, band) = weight * states(band, i);
                 }
-        }
-        output = std::move(interpolated);
+                LaConnector::pgemm_host<cplxdb>(
+                    'N', 'C', nao, nao, n_occupied, 1.0, weighted.ptr(), wfc,
+                    states.c != nullptr ? states.c : &unused, wfc, 1.0, density.ptr(), ao);
+            }
+        result.emplace(k, std::move(density));
     }
-    collective_all_stage(comm_h, "Hartree result validation",
+    return result;
+}
+
+std::vector<std::map<int, Matz>> compute_hartree_ao(
+    const AtomicBasis& basis_wfc, const AtomicBasis& basis_aux, const HartreeInput& input,
+    const PeriodicBoundaryData& pbc, const StateLayout& layout,
+    const std::map<int, Matz>& density, const AtomPairBvKRemap<atom_t>& bvk_remap,
+    const std::vector<HartreeTarget>& targets)
+{
+    const auto& comm = layout.comm();
+    std::vector<PairBlock> blocks;
+    std::vector<LibrpaLocalizedEntry> entries;
+    collective_all_stage(
+        comm, "Hartree operator",
+        [&]
+        {
+            check_mesh(pbc, layout.n_kpoints());
+            const auto& k0 = pbc.kfrac_list[0];
+            for (const auto& [i, by_jr] : input.cs.data_libri)
+                for (const auto& [jr, c] : by_jr)
+                {
+                    const auto& [j, cell] = jr;
+                    const Vector3_Order<int> r(cell[0], cell[1], cell[2]);
+                    const Vector3_Order<int> folded = r % pbc.period;
+                    const auto* remapped = bvk_remap.find_R_bvk({i, j}, folded);
+                    const std::vector<Vector3_Order<int>> images =
+                        remapped != nullptr && !remapped->empty()
+                            ? *remapped
+                            : std::vector<Vector3_Order<int>>{folded};
+                    const int n_i = static_cast<int>(c.shape[1]);
+                    const int n_j = static_cast<int>(c.shape[2]);
+                    PairBlock block{&c,
+                                    static_cast<int>(basis_aux.get_global_index(i, 0)),
+                                    static_cast<int>(c.shape[0]),
+                                    n_i * n_j,
+                                    {},
+                                    entries.size()};
+                    const int row = static_cast<int>(basis_wfc.get_global_index(i, 0));
+                    const int column = static_cast<int>(basis_wfc.get_global_index(j, 0));
+                    for (const auto& image : images)
+                    {
+                        block.weights.push_back(std::polar(
+                            1.0 / images.size(),
+                            two_pi * (k0.x * (r.x - image.x) + k0.y * (r.y - image.y) +
+                                      k0.z * (r.z - image.z))));
+                        for (int a = 0; a != n_i; ++a)
+                            for (int b = 0; b != n_j; ++b)
+                                entries.push_back(
+                                    {row + a, column + b, {image.x, image.y, image.z}, {0.0, 0.0}});
+                    }
+                    blocks.push_back(std::move(block));
+                }
+        });
+
+    // D_ij(R) = sum_k e^{-ik.R} D_ij(k) at the AO pairs of the local RI blocks.
+    std::vector<cplxdb> density_r;
+    {
+        const KPointGrids grids(comm, layout.world, &layout.grid, layout.n_kpoints());
+        const ArrayDesc ao = layout.aos();
+        density_r = BlochOperator(comm, grids, ao, {entries.size(), entries.data()},
+                                  Completion::None, 1)
+                        .at_entries(density, pbc.kfrac_list);
+    }
+
+    // Q_mu = sum_k Tr[(C_mu(k) + C_mu(k)^dagger) D(k)] and Phi = V(q=0) Q.
+    const int n_aux = static_cast<int>(basis_aux.nb_total);
+    std::vector<double> charge(n_aux, 0.0), potential(n_aux, 0.0), pairs;
+    for (const auto& block : blocks)
+    {
+        pairs.assign(block.n_pairs, 0.0);
+        const cplxdb* d = density_r.data() + block.first_entry;
+        for (const cplxdb& weight : block.weights)
+            for (double& pair : pairs) pair += (weight * std::conj(*d++)).real();
+        LapackConnector::gemv('N', block.n_aux, block.n_pairs, 2.0, block.coefficients->ptr(),
+                              block.n_pairs, pairs.data(), 1, 1.0, charge.data() + block.aux_begin,
+                              1);
+    }
+    comm.allreduce(MPI_IN_PLACE, charge.data(), n_aux, MPI_SUM);
+    for (const auto& [pair, v] : input.coulomb_q0)
+    {
+        const auto i = basis_aux.get_global_index(pair.first, 0);
+        const auto j = basis_aux.get_global_index(pair.second, 0);
+        LapackConnector::gemv('N', v.nr, v.nc, 1.0, v.c, v.nc, charge.data() + j, 1, 1.0,
+                              potential.data() + i, 1);
+        if (i != j)
+            LapackConnector::gemv('T', v.nr, v.nc, 1.0, v.c, v.nc, charge.data() + i, 1, 1.0,
+                                  potential.data() + j, 1);
+    }
+    comm.allreduce(MPI_IN_PLACE, potential.data(), n_aux, MPI_SUM);
+
+    // H(k) = A(k) + A(k)^dagger with A_ij(R) = sum_mu C_mu,ij(R) Phi_mu.
+    for (const auto& block : blocks)
+    {
+        pairs.assign(block.n_pairs, 0.0);
+        LapackConnector::gemv('T', block.n_aux, block.n_pairs, 1.0, block.coefficients->ptr(),
+                              block.n_pairs, potential.data() + block.aux_begin, 1, 0.0,
+                              pairs.data(), 1);
+        auto* entry = entries.data() + block.first_entry;
+        for (const cplxdb& weight : block.weights)
+            for (const double value : pairs)
+            {
+                entry->value_ri[0] = weight.real() * value;
+                entry->value_ri[1] = weight.imag() * value;
+                ++entry;
+            }
+    }
+    std::vector<std::map<int, Matz>> result;
+    for (const auto& target : targets)
+    {
+        const auto& groups = target.layout.grid;
+        const KPointGrids grids(comm, target.layout.world, &groups, target.layout.n_kpoints());
+        const ArrayDesc ao = target.layout.aos();
+        const BlochOperator hartree(comm, grids, ao, {entries.size(), entries.data()},
+                                    Completion::AddAdjoint, 1);
+        auto& matrices = result.emplace_back();
+        for (int i = 0; i != grids.n_rounds(); ++i)
+        {
+            const auto round = grids.round(i);
+            Matz h = hartree.sum(round, target.kpoints, pbc.latvec);
+            if (round[grids.group] >= 0) matrices.emplace(round[grids.group], std::move(h));
+        }
+    }
+    collective_all_stage(comm, "Hartree result",
                          [&]
                          {
-                             for (const auto& k : output)
-                                 check_matrix(k.second, nao, "Hartree AO operator");
+                             for (const auto& matrices : result)
+                                 for (const auto& [k, h] : matrices)
+                                     if (!all_finite(reinterpret_cast<const double*>(h.ptr()),
+                                                     2 * h.size()))
+                                         throw std::runtime_error(
+                                             "Hartree AO operator contains nonfinite data");
                          });
-    return output;
-#endif
+    return result;
 }
 
 }  // namespace librpa_int

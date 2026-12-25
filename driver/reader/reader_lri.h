@@ -19,7 +19,8 @@ struct HartreeLriBlock
     std::vector<double> values;
 };
 
-// Root-local, lossless binary-v1 input with physical R retained. Does not set GW Cs.
+//! This rank's share of the lossless binary-v1 input, balanced by bytes, with physical R
+//! retained. Does not set GW Cs.
 std::vector<HartreeLriBlock> read_hartree_lri_blocks(ReaderContext &ctx,
                                                      const std::string &dir_path,
                                                      const std::string &prefix,

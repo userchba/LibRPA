@@ -138,33 +138,20 @@ SpinKMatrixMap prepare_vxc_in_fixed_state_basis(const StateLayout& layout,
 }
 
 SpinKMatrixMap project_spatial_operator(const StateLayout& layout,
-                                        const std::function<const Matz&(int)>& spatial,
+                                        const std::map<int, Matz>& spatial,
                                         const MeanField& reference)
 {
-    const int n_spins = reference.get_n_spins(), nao = layout.wfc.m();
-    const ArrayDesc ao = layout.aos();
+    const int n_spins = reference.get_n_spins();
     collective_all_stage(layout.comm(), "QSGW AO operator",
-                         [&]
-                         {
-                             layout.check(reference, "QSGW AO projection reference");
-                             for (const int k : layout.grid.kpoints_local())
-                                 validate_hermitian_matrix(spatial(k), nao, "QSGW AO operator");
-                         });
+                         [&] { layout.check(reference, "QSGW AO projection reference"); });
     SpinKMatrixMap result = zero_states(layout, n_spins);
     for (const int k : layout.grid.kpoints_local())
-    {
-        const Matz& full = spatial(k);
-        Matz block(ao.m_loc(), ao.n_loc(), MAJOR::COL);
-        for (int column = 0; column < block.nc(); ++column)
-            for (int row = 0; row < block.nr(); ++row)
-                block(row, column) = full(ao.indx_l2g_r(row), ao.indx_l2g_c(column));
         for (int spin = 0; spin < n_spins; ++spin)
             for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
             {
                 const cplxdb* c = coefficients(reference, spin, spinor, k);
-                layout.add_projection(c, block, c, result[spin][k]);
+                layout.add_projection(c, spatial.at(k), c, result[spin][k]);
             }
-    }
     validate_projected(layout, result);
     return result;
 }

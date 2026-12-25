@@ -1,6 +1,6 @@
 #pragma once
 
-#include <functional>
+#include <map>
 
 #include "../meanfield.h"
 #include "matrix_map.h"
@@ -26,9 +26,10 @@ SpinKMatrixMap prepare_vxc_in_fixed_state_basis(const StateLayout& layout,
                                                 const SpinKMatrixMap& input, VxcBasis basis,
                                                 const MeanField& reference);
 
-// spatial(k)(i, j) is the scalar, spin-diagonal AO operator of a local k point.
+// spatial has the scalar, spin-diagonal and Hermitian AO operator of each local k point,
+// distributed as layout.aos().
 SpinKMatrixMap project_spatial_operator(const StateLayout& layout,
-                                        const std::function<const Matz&(int)>& spatial,
+                                        const std::map<int, Matz>& spatial,
                                         const MeanField& reference);
 
 } // namespace qsgw

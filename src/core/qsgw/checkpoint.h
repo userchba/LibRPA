@@ -3,7 +3,7 @@
 
 #include "../bloch_operator.h"
 #include "../dielecmodel.h"
-#include "../ri.h"
+#include "../hartree.h"
 #include "../state_layout.h"
 #include "iteration_trace.h"
 namespace librpa_int::qsgw
@@ -32,10 +32,11 @@ struct CheckpointContext
     const DistributedVelocity* reference_velocity = nullptr;
     const Vector3_Order<int>* velocity_period = nullptr;
     const Matrix3* velocity_lattice = nullptr;
-    // Non-null together enables fixed-DFT-density Hartree feedback. Bind the
-    // physical kernel and unwrapped fit, rather than input filenames.
-    const Matz* hartree_coulomb_q0 = nullptr;
-    const Cs_LRI* hartree_cs_raw = nullptr;
+    // Non-null enables fixed-DFT-density Hartree feedback and needs the two bases. Bind
+    // the physical kernel and unwrapped fit, rather than input filenames.
+    const HartreeInput* hartree = nullptr;
+    const AtomicBasis* basis_wfc = nullptr;
+    const AtomicBasis* basis_aux = nullptr;
     int hartree_bvk_remap = 0;
     const AtomPairBvKRemap<atom_t>* hartree_remap = nullptr;
 };

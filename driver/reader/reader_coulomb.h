@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <complex>
 #include <string>
 #include <vector>
 
@@ -11,16 +10,20 @@
 namespace librpa::reader
 {
 
-struct HartreeCoulombQ0
+//! Real Gamma block of one atom pair in Hartree, row-major.
+struct HartreeCoulombBlock
 {
-    int dimension = 0;
-    std::vector<std::complex<double>> values;  // full row-major matrix, Hartree
+    int atom_i = 0, atom_j = 0;
+    int n_aux_i = 0, n_aux_j = 0;
+    std::vector<double> values;
 };
 
-// Root-local input operation; does not insert or replace the handler's GW V(q).
-HartreeCoulombQ0 read_hartree_coulomb_q0(ReaderContext &ctx, const std::string &dir_path,
-                                         const std::string &prefix, int reader_version,
-                                         bool use_shrink_basis);
+//! Rank-local input of the given atom pairs I <= J. An omitted zero block of the v1 format
+//! gives no block. Does not insert or replace the handler's GW V(q).
+std::vector<HartreeCoulombBlock> read_hartree_coulomb_q0(
+    ReaderContext &ctx, const std::string &dir_path, const std::string &prefix,
+    int reader_version, bool use_shrink_basis,
+    const std::vector<librpa_int::atpair_t> &local_atpair);
 
 bool check_coulomb_file_binary(const std::string &file_path);
 

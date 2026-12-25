@@ -201,7 +201,6 @@ void test_nonzero_hartree_feedback_and_qp_subtraction()
 
 void test_hartree_restart_preserves_dft_reference_and_live_operator()
 {
-#ifdef LIBRPA_USE_LIBRI
     using namespace librpa_int;
     using namespace librpa_int::qsgw;
     MeanField reference(1, 1, 2, 2, 1);
@@ -226,25 +225,43 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     SpinKMatrixMap empty;
     const std::vector<Vector3_Order<double>> points{{0.0, 0.0, 0.0}}, no_points;
     const std::vector<double> weights{1.0};
-    Matz metric(1, 1);
-    metric(0, 0) = 1.7;
-    Cs_LRI raw;
-    raw.use_libri = true;
-    RI::Tensor<double> c({1, 2, 2});
-    c(0, 0, 0) = 0.3;
-    c(0, 0, 1) = -0.11;
-    c(0, 1, 1) = 0.21;
-    raw.data_libri[0][{0, {3, 0, 0}}] = c;
     const DistributedStates states(reference);
     const auto& comm = states.layout.comm();
+    // Atoms with one AO and 1 or 2 auxiliary functions. The blocks go round the ranks.
+    const AtomicBasis ao(std::vector<std::size_t>{1, 1}), aux(std::vector<std::size_t>{1, 2});
+    const auto hartree_input = [&](const int first)
+    {
+        HartreeInput input;
+        int block = first;
+        const auto is_local = [&] { return block++ % comm.nprocs == comm.myid; };
+        for (const auto& [i, j] : {std::pair(0, 0), std::pair(0, 1), std::pair(1, 1)})
+        {
+            if (!is_local()) continue;
+            matrix v(static_cast<int>(aux[i]), static_cast<int>(aux[j]));
+            for (int p = 0; p != v.nr; ++p)
+                for (int q = 0; q != v.nc; ++q) v(p, q) = i == j ? 1.7 + p + q : 0.2 + 0.1 * q;
+            input.coulomb_q0.emplace(std::pair(i, j), std::move(v));
+        }
+        for (const int i : {0, 1})
+            for (const int r : {-1, 0, 3})
+            {
+                if (!is_local()) continue;
+                RI::Tensor<double> c({aux[i], 1, 1});
+                for (std::size_t p = 0; p != aux[i]; ++p) c(p, 0, 0) = 0.3 * r - 0.11 * p + i;
+                input.cs.data_libri[i][{1 - i, {r, 0, 0}}] = c;
+            }
+        return input;
+    };
+    const HartreeInput hartree = hartree_input(0);
     const auto local_reference = states.distribute(reference);
     const auto local_live = states.distribute(live);
     const auto local_vxc = states.distribute(vxc);
     CheckpointContext context{
         states.layout, local_reference, nullptr, nullptr, points, no_points, weights, local_vxc,
         empty,         0,               2,       0.0,     1.0,    8,         0};
-    context.hartree_coulomb_q0 = &metric;
-    context.hartree_cs_raw = &raw;
+    context.hartree = &hartree;
+    context.basis_wfc = &ao;
+    context.basis_aux = &aux;
     IterationSummary summary;
     summary.iteration = 2;
     summary.electron_count = 2.0;
@@ -258,6 +275,38 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     SpinKMatrixMap local_h, unused;
     const auto restored_summary =
         read_qsgw_checkpoint(path.string(), context, local_restored, nullptr, local_h, unused);
+
+    // A restart can have another distribution of the same Hartree input, but not another input.
+    const auto accepts = [&](const HartreeInput& input)
+    {
+        context.hartree = &input;
+        MeanField mf = local_reference;
+        SpinKMatrixMap h, unused_h;
+        try
+        {
+            read_qsgw_checkpoint(path.string(), context, mf, nullptr, h, unused_h);
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+        return true;
+    };
+    assert(accepts(hartree_input(1)));
+    HartreeInput changed = hartree_input(0);
+    for (auto& [pair, v] : changed.coulomb_q0)
+        if (pair == std::pair(0, 1)) v(0, 1) += 1e-3;
+    assert(!accepts(changed));
+    changed = hartree_input(0);
+    for (auto& [i, by_jr] : changed.cs.data_libri)
+        for (auto& [jr, c] : by_jr)
+            if (i == 1 && jr.second[0] == 3)
+            {
+                RI::Tensor<double> other({c.shape[0], c.shape[1], c.shape[2]});
+                for (std::size_t p = 0; p != c.shape[0]; ++p) other(p, 0, 0) = c(p, 0, 0) + 1e-3 * p;
+                c = other;
+            }
+    assert(!accepts(changed));
     if (comm.is_root()) std::filesystem::remove(path);
     const auto restored = states.collect(local_restored);
     const auto restored_h = states.collect(local_h);
@@ -274,7 +323,6 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
             assert_close(restored_h.at(0).at(0)(i, j), entering.at(0).at(0)(i, j));
         }
     }
-#endif
 }
 
 }  // namespace

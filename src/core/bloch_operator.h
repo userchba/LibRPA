@@ -60,6 +60,7 @@ enum class Completion
     Hermitian,      // S: conjugate lower triangle and real diagonal
     Position,       // r: conjugate for row >= column; the caller subtracts i dS there
     AntiHermitian,  // M(R) - M(-R)^dagger, to check H
+    AddAdjoint,     // M(R) + M(-R)^dagger
 };
 
 //! Process grids that evaluate the k points. All groups have the same grid shape.
@@ -92,6 +93,14 @@ private:
     std::vector<int> ranks_;
 };
 
+//! Exchange of the operator entries between the input ranks and the element owners.
+struct EntryRoute
+{
+    std::vector<int> send_size, send_begin, receive_size, receive_begin;
+    //! Position of each input entry in the send buffer.
+    std::vector<int> position;
+};
+
 //! Sparse real-space operator with its elements spread over all ranks. All
 //! translations of an element are on one rank, at the grid position of the
 //! element. A Bloch sum therefore only moves summed elements between k groups.
@@ -105,13 +114,26 @@ public:
     //! Collective over the groups. Sum e^{ik.R} M(R), or its derivative along one
     //! Cartesian axis, for the k point of each group. An idle group gets no matrix.
     Matz sum(const std::vector<int> &kpoints, const PeriodicBoundaryData &pbc,
-             int derivative = -1) const;
+             int derivative = -1) const
+    {
+        return sum(kpoints, pbc.kfrac_list, pbc.latvec, derivative);
+    }
+    Matz sum(const std::vector<int> &kpoints, const std::vector<Vector3_Order<double>> &kfrac,
+             const Matrix3 &lattice, int derivative = -1) const;
+    //! Collective. sum_k e^{-ik.R} M_ij(k) for each input entry (i, j, R), in the input order.
+    //! matrices has the local block of every k point of this group. Needs Completion::None.
+    std::vector<cplxdb> at_entries(const std::map<int, Matz> &matrices,
+                                   const std::vector<Vector3_Order<double>> &kfrac) const;
     //! Rank-local maximum of |M_ij(R)|, with the terms of one element and R added.
     double largest_element() const;
 
 private:
+    const MpiCommHandler &comm_;
     const KPointGrids &grids_;
     const ArrayDesc &desc_;
+    EntryRoute route_;
+    // The term of each received entry.
+    std::vector<int> term_;
     std::vector<Vector3_Order<int>> cells_;
     // Terms of the i-th owned element: [first_[i], first_[i + 1]).
     std::vector<std::size_t> first_;

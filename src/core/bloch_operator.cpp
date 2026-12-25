@@ -56,10 +56,11 @@ void complete_entry(const LibrpaLocalizedEntry &entry, const Completion completi
     std::swap(partner.row, partner.column);
     for (int &component : partner.translation) component = -component;
     partner.value_ri[1] = -partner.value_ri[1];
-    if (completion == Completion::AntiHermitian)
+    if (completion == Completion::AntiHermitian || completion == Completion::AddAdjoint)
     {
         emit(entry);
-        for (double &value : partner.value_ri) value = -value;
+        if (completion == Completion::AntiHermitian)
+            for (double &value : partner.value_ri) value = -value;
         emit(partner);
         return;
     }
@@ -76,7 +77,8 @@ void complete_entry(const LibrpaLocalizedEntry &entry, const Completion completi
 template <typename ForEach, typename Owner>
 std::vector<LibrpaLocalizedEntry> exchange(const MpiCommHandler &comm,
                                            const std::vector<long long> &counts,
-                                           const ForEach &for_each_term, const Owner &owner)
+                                           const ForEach &for_each_term, const Owner &owner,
+                                           EntryRoute &route)
 {
     std::vector<long long> receive_counts(comm.nprocs);
     MPI_Alltoall(counts.data(), 1, MPI_LONG_LONG, receive_counts.data(), 1, MPI_LONG_LONG,
@@ -93,9 +95,8 @@ std::vector<LibrpaLocalizedEntry> exchange(const MpiCommHandler &comm,
         }
         return total;
     };
-    std::vector<int> send_size, send_begin, receive_size, receive_begin;
-    const long long n_send = layout(counts, send_size, send_begin);
-    const long long n_receive = layout(receive_counts, receive_size, receive_begin);
+    const long long n_send = layout(counts, route.send_size, route.send_begin);
+    const long long n_receive = layout(receive_counts, route.receive_size, route.receive_begin);
     std::vector<LibrpaLocalizedEntry> send, received;
     collective_all_stage(comm, "Native operator exchange",
                          [&]
@@ -105,13 +106,19 @@ std::vector<LibrpaLocalizedEntry> exchange(const MpiCommHandler &comm,
                                      "Native operator has too many entries on one rank");
                              send.resize(n_send);
                              received.resize(n_receive);
+                             route.position.reserve(n_send);
                          });
-    auto next = send_begin;
-    for_each_term([&](const LibrpaLocalizedEntry &entry)
-                  { send[next[owner(entry)]++] = entry; });
+    auto next = route.send_begin;
+    for_each_term(
+        [&](const LibrpaLocalizedEntry &entry)
+        {
+            route.position.push_back(next[owner(entry)]++);
+            send[route.position.back()] = entry;
+        });
     const ByteType entry(sizeof(LibrpaLocalizedEntry));
-    MPI_Alltoallv(send.data(), send_size.data(), send_begin.data(), entry.type, received.data(),
-                  receive_size.data(), receive_begin.data(), entry.type, comm.comm);
+    MPI_Alltoallv(send.data(), route.send_size.data(), route.send_begin.data(), entry.type,
+                  received.data(), route.receive_size.data(), route.receive_begin.data(),
+                  entry.type, comm.comm);
     return received;
 }
 
@@ -216,7 +223,7 @@ std::vector<int> KPointGrids::round(const std::size_t i) const
 BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grids,
                              const ArrayDesc &desc, const LibrpaLocalizedEntries &input,
                              const Completion completion, const int n_spinor)
-    : grids_(grids), desc_(desc)
+    : comm_(comm), grids_(grids), desc_(desc)
 {
     const int n_spatial = desc.m() / n_spinor;
     // Input indices run over the spinor first, wave-function blocks over the AO first.
@@ -235,7 +242,7 @@ BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grid
             complete_entry(input.entries[i], completion, emit);
     };
     for_each_term([&](const LibrpaLocalizedEntry &entry) { ++counts[owner(entry)]; });
-    auto entries = exchange(comm, counts, for_each_term, owner);
+    auto entries = exchange(comm, counts, for_each_term, owner, route_);
 
     // Local storage offset and lattice vector give a summation order that
     // does not depend on the number of ranks.
@@ -249,7 +256,7 @@ BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grid
     struct Term
     {
         std::size_t offset;
-        int cell;
+        int cell, entry;
         cplxdb value;
     };
     std::vector<Term> terms;
@@ -259,6 +266,7 @@ BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grid
                                  desc.lld() +
                              desc.indx_g2l_r(position(entry.row)),
                          cells.at(translation(entry)),
+                         static_cast<int>(terms.size()),
                          {entry.value_ri[0], entry.value_ri[1]}});
     std::vector<LibrpaLocalizedEntry>().swap(entries);
     std::sort(terms.begin(), terms.end(), [](const Term &a, const Term &b)
@@ -266,8 +274,10 @@ BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grid
     std::vector<long long> offsets;
     cell_.reserve(terms.size());
     value_.reserve(terms.size());
+    term_.resize(terms.size());
     for (const auto &term : terms)
     {
+        term_[term.entry] = static_cast<int>(value_.size());
         if (offsets.empty() || offsets.back() != static_cast<long long>(term.offset))
         {
             offsets.push_back(term.offset);
@@ -297,7 +307,8 @@ BlochOperator::BlochOperator(const MpiCommHandler &comm, const KPointGrids &grid
         offsets_ = std::move(offsets);
 }
 
-Matz BlochOperator::sum(const std::vector<int> &kpoints, const PeriodicBoundaryData &pbc,
+Matz BlochOperator::sum(const std::vector<int> &kpoints,
+                        const std::vector<Vector3_Order<double>> &kfrac, const Matrix3 &lattice,
                         const int derivative) const
 {
     const long long n = static_cast<long long>(first_.size()) - 1;
@@ -315,8 +326,7 @@ Matz BlochOperator::sum(const std::vector<int> &kpoints, const PeriodicBoundaryD
         if (kpoints[group] < 0) continue;
         std::vector<cplxdb> weights;
         for (const auto &cell : cells_)
-            weights.push_back(
-                bloch_weight(pbc.kfrac_list[kpoints[group]], cell, pbc.latvec, derivative));
+            weights.push_back(bloch_weight(kfrac[kpoints[group]], cell, lattice, derivative));
         cplxdb *target = sums.data() + send_displacements[group];
 #pragma omp parallel for schedule(static)
         for (long long i = 0; i < n; ++i)
@@ -343,6 +353,61 @@ Matz BlochOperator::sum(const std::vector<int> &kpoints, const PeriodicBoundaryD
     auto result = init_local_mat<cplxdb>(desc_, MAJOR::COL);
     result.zero_out();
     for (std::size_t i = 0; i != offsets_.size(); ++i) result.ptr()[offsets_[i]] = sums[i];
+    return result;
+}
+
+std::vector<cplxdb> BlochOperator::at_entries(
+    const std::map<int, Matz> &matrices, const std::vector<Vector3_Order<double>> &kfrac) const
+{
+    const long long n = static_cast<long long>(first_.size()) - 1;
+    std::vector<cplxdb> sums(value_.size());
+    for (int i = 0; i != grids_.n_rounds(); ++i)
+    {
+        const std::vector<int> kpoints = grids_.round(i);
+        // Each active group sends its local block to the owners of the terms.
+        std::vector<cplxdb> elements(kpoints[grids_.group] >= 0 ? offsets_.size() : 0);
+        for (std::size_t j = 0; j != elements.size(); ++j)
+            elements[j] = matrices.at(kpoints[grids_.group]).ptr()[offsets_[j]];
+        std::vector<int> receive_counts, receive_displacements;
+        int n_active = 0;
+        for (const int ik : kpoints)
+        {
+            receive_displacements.push_back(static_cast<int>(n) * n_active);
+            receive_counts.push_back(ik < 0 ? 0 : static_cast<int>(n));
+            n_active += ik >= 0;
+        }
+        if (grids_.across)
+        {
+            const std::vector<int> send_counts =
+                elements.empty() ? std::vector<int>(counts_.size(), 0) : counts_;
+            std::vector<cplxdb> received(n * n_active);
+            MPI_Alltoallv(elements.data(), send_counts.data(), displacements_.data(),
+                          mpi_datatype<cplxdb>::value, received.data(), receive_counts.data(),
+                          receive_displacements.data(), mpi_datatype<cplxdb>::value,
+                          grids_.across->comm);
+            elements.swap(received);
+        }
+        for (std::size_t group = 0; group != kpoints.size(); ++group)
+        {
+            if (kpoints[group] < 0) continue;
+            std::vector<cplxdb> weights;
+            const auto &k = kfrac[kpoints[group]];
+            for (const auto &cell : cells_)
+                weights.push_back(std::conj(localized_operator::phase(k, cell)));
+            const cplxdb *source = elements.data() + receive_displacements[group];
+#pragma omp parallel for schedule(static)
+            for (long long element = 0; element < n; ++element)
+                for (std::size_t term = first_[element]; term != first_[element + 1]; ++term)
+                    sums[term] += weights[cell_[term]] * source[element];
+        }
+    }
+    std::vector<cplxdb> outgoing(term_.size()), incoming(route_.position.size());
+    for (std::size_t i = 0; i != outgoing.size(); ++i) outgoing[i] = sums[term_[i]];
+    MPI_Alltoallv(outgoing.data(), route_.receive_size.data(), route_.receive_begin.data(),
+                  mpi_datatype<cplxdb>::value, incoming.data(), route_.send_size.data(),
+                  route_.send_begin.data(), mpi_datatype<cplxdb>::value, comm_.comm);
+    std::vector<cplxdb> result(incoming.size());
+    for (std::size_t i = 0; i != result.size(); ++i) result[i] = incoming[route_.position[i]];
     return result;
 }
 

@@ -449,30 +449,13 @@ if(LIBRPA_USE_LIBRI)
   config_test(test_crpa_model 1)
 endif()
 
-if(LIBRPA_LIBRI_HAS_HARTREE OR LIBRPA_USE_LIBGDLA)
-  config_test(test_hartree 1)
-  if(LIBRPA_USE_LIBGDLA)
-    foreach(np IN ITEMS 1 2 4)
-      add_test(NAME test_hartree_gdla_np${np}
-        COMMAND mpirun -np ${np} $<TARGET_FILE:test_hartree> --gdla)
-      if(LIBRPA_USE_DDLA AND (LIBRPA_USE_CUDA OR LIBRPA_USE_HIP) AND NOT np EQUAL 2)
-        add_test(NAME test_hartree_gdla_gpu_np${np}
-          COMMAND mpirun -np ${np} $<TARGET_FILE:test_hartree> --gdla --gpu)
-        set_tests_properties(test_hartree_gdla_gpu_np${np} PROPERTIES PROCESSORS ${np}
-          ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
-      endif()
-      set_tests_properties(test_hartree_gdla_np${np} PROPERTIES PROCESSORS ${np}
-        ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
-    endforeach()
-  endif()
-  add_test(NAME test_hartree_mpi2 COMMAND mpirun -np 2 $<TARGET_FILE:test_hartree>)
-  add_test(NAME test_hartree_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_hartree>)
-  if(NOT LIBRPA_LIBRI_HAS_HARTREE)
-    set_tests_properties(test_hartree test_hartree_mpi2 test_hartree_mpi4 PROPERTIES DISABLED TRUE)
-  endif()
-  set_tests_properties(test_hartree test_hartree_mpi2 test_hartree_mpi4
-    PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
-endif()
+config_test(test_hartree 4)
+foreach(np IN ITEMS 1 2 6)
+  add_test(NAME test_hartree_np${np} COMMAND mpirun -np ${np} $<TARGET_FILE:test_hartree>)
+endforeach()
+set_tests_properties(test_hartree test_hartree_np1 test_hartree_np2 test_hartree_np6
+  PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
+config_backend_tests(test_hartree)
 
 config_test(test_abf_transform 4)
 add_test(NAME test_abf_transform_np1 COMMAND $<TARGET_FILE:test_abf_transform>)

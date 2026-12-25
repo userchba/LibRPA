@@ -58,6 +58,10 @@ void validate_symmetry_band_weights(
 //! Shared block-size cap for permanent k-BLACS WFC layouts and their GEMM workspaces.
 constexpr int wfc_gemm_block_size_opt = 128;
 
+//! Collective. The API accepts complete eigenvectors on several ranks. Keep those of the
+//! lowest rank.
+void drop_duplicate_eigenvectors(MeanField &mf, const MpiCommHandler &comm);
+
 //! Redistribute every locally owned k-point wave function from one k-BLACS
 //! layout to another and replace MeanField::wfc with the destination blocks.
 void redistribute_meanfield_eigvecs_kblacs(

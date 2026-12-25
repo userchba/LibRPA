@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "task_context.h"
-#include "../ri.h"
+#include "../hartree.h"
 #include "headwing_velocity.h"
 #include "librpa_options.h"
 #include "task_extension.h"
@@ -64,9 +64,9 @@ struct TaskInput
     SpinKMatrixMap vxc, vxc_band;
     VxcBasis vxc_basis = VxcBasis::State;
     std::optional<NativeOperators> native_operators;
+    // This rank's part of the Hartree feedback input.
+    HartreeInput hartree;
     // Rank 0 gives the next members.
-    std::optional<Matz> hartree_coulomb_q0;
-    std::optional<Cs_LRI> hartree_cs_raw;
     double inplane_area_bohr2 = 0.0, auxiliary_monopole_norm_squared = 0.0;
 };
 class Task

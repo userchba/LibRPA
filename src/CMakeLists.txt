@@ -153,7 +153,6 @@ list(APPEND lib_sources
         core/epsilon.cpp
         core/exx.cpp
         core/hartree.cpp
-        api/hartree_input.cpp
         core/geometry.cpp
         core/gw.cpp
         core/meanfield.cpp

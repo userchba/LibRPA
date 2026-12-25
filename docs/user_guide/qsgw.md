@@ -31,13 +31,13 @@ Other routes are rejected. This works with `libri_option = libri` and
 `libri_option = libgdla`. For a symmetry-reduced SCF mesh, provide the magnetic
 symmetry data and enable `use_symmetry = true`.
 
-Every rank reads its own part of the wavefunction, velocity, Vxc and H(R), S(R)
-and r(R) files. API callers can supply complete wavefunctions on every rank or
+Every rank reads its own part of the wavefunction, velocity, Vxc, Hartree, and H(R),
+S(R) and r(R) files. API callers can supply complete wavefunctions on every rank or
 only the block of the rank. The checkpoint is one file. Rank zero writes and reads
-it, and holds one matrix of one k point at a time.
+it, and holds one matrix of one k point, the metric rows of one atom or one RI block at
+a time.
 
-These data are still complete on every rank: eigenvalues and occupations; the
-density matrices, AO operators and RI inputs of the Hartree feedback; and the
+These data are still complete on every rank: eigenvalues and occupations, and the
 wavefunctions of a coupled cRPA calculation, during that calculation only.
 
 ## Hartree density feedback
@@ -81,7 +81,7 @@ selected by `use_shrink_abfs`. For a full-basis run, use the producer's full
 dedicated prefixes are required whenever feedback is enabled; neither has a
 fallback to the ordinary GW input.
 
-Periodic feedback requires LibRI or LibGDLA, a complete regular Gamma-containing
+Periodic feedback requires a complete regular Gamma-containing
 three-dimensional SCF grid, and `bloch_ratom=0`; the library task checks these
 constraints collectively. AUTO selects LibRI before data
 input; explicit RTAU and atom-pair routes are rejected collectively. Supply the
@@ -89,11 +89,15 @@ matching band-path E/C/Vxc payload when the path channel is enabled.
 
 `qsgw_hartree.csv` reports the entering/updated Hartree difference for the grid
 and optional band channel, with AO and projected maximum/Frobenius diagnostics
-in eV. Enabling feedback does not establish material accuracy or convergence.
+in eV, and the diagonals in the initial KS basis. With
+`qsgw_write_iteration_matrices = true`, it has the complete AO and KS matrices of the
+grid instead of the grid diagonals. These take about 100 bytes for each element.
+Enabling feedback does not establish material accuracy or convergence.
 
 For library clients, `LibrpaQsgwControls.update_hartree` enables the same task
 through the C API and the C++ `Handler::create_qsgw_task` wrapper. Supply the
-dedicated root matrix and `LibrpaQsgwLriBlock` array in `LibrpaQsgwInput`; the
+`LibrpaQsgwCoulombBlock` and `LibrpaQsgwLriBlock` arrays in `LibrpaQsgwInput`, with
+each block on exactly one rank; the
 task copies these inputs independently of the handler's GW data. The existing
 Fortran module exposes standalone Hartree calculation but does not yet expose
 the opaque QSGW task API.

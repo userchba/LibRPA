@@ -429,9 +429,8 @@ The latter creates an opaque task with `librpa_create_qsgw_task`;
 Initialize its controls with `librpa_init_qsgw_controls`, prepare its numerical
 state, supply Vxc/native-operator buffers with `librpa_set_qsgw_input`, then run
 `librpa_run_qsgw_task`. The same loaded grid/path and EXX/GW options apply.
-Every rank passes its own Vxc matrices, each on exactly one rank, and its own share
-of the H/S/r nonzeros; the setter copies them. The Hartree inputs are read on rank
-zero. All collective task calls involve the handler communicator. Keep the handler alive
+Every rank passes its own Vxc matrices and blocks of the Hartree input, each on exactly
+one rank, and its own share of the H/S/r nonzeros; the setter copies them. All collective task calls involve the handler communicator. Keep the handler alive
 until task deletion. After preparation preserve the SCF eigenframe/grid; finish
 band/Coulomb/velocity input before running. Do not modify or reenter the handler
 during a run or its output callbacks.

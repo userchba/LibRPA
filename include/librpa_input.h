@@ -620,6 +620,13 @@ typedef struct
     int n_aos_i, n_aos_j, n_aux_i;
     const double* values;
 } LibrpaQsgwLriBlock;
+/** One atom pair of the bare q=0 auxiliary Coulomb matrix in Hartree, real and
+ * row-major [aux_i][aux_j]. */
+typedef struct
+{
+    int atom_i, atom_j, n_aux_i, n_aux_j;
+    const double* values;
+} LibrpaQsgwCoulombBlock;
 typedef struct
 {
     /** The Vxc matrices of this rank. Each spin and k point is on exactly one
@@ -632,16 +639,17 @@ typedef struct
      * value zero declares an R block without nonzeros, which the export keeps.
      * The strict-2D values of this member are not used. */
     const LibrpaDistributedVelocityInput* native_operators;
-    /** The next members are read on handler rank zero. */
+    /** Read on handler rank zero. */
     double inplane_area_bohr2, auxiliary_monopole_norm_squared;
-    /** Optional dedicated bare q=0 auxiliary Coulomb metric, in Hartree.
-     * Full row-major interleaved complex matrix, copied from root. Supplying
-     * it asserts the 3D bare kernel with G=0 set to zero, matched to the
-     * selected full/shrunk auxiliary basis. Never substitutes for GW V(q). */
-    int hartree_n_aux;
-    const double* hartree_coulomb_q0_ri;
-    /** Dedicated unwrapped coefficients in the same auxiliary basis as the
-     * Hartree metric. Copied from root; independent of folded GW input. */
+    /** This rank's part of the dedicated Hartree input. Every block is on exactly
+     * one rank, and any rank can supply it.
+     * The bare q=0 auxiliary Coulomb metric has atom_i <= atom_j. An absent pair is
+     * zero. Supplying it asserts the 3D bare kernel with G=0 set to zero, matched to
+     * the selected full/shrunk auxiliary basis. Never substitutes for GW V(q). */
+    int n_hartree_coulomb_blocks;
+    const LibrpaQsgwCoulombBlock* hartree_coulomb_blocks;
+    /** Unwrapped coefficients in the same auxiliary basis as the metric,
+     * independent of the folded GW input. */
     int n_hartree_lri_blocks;
     const LibrpaQsgwLriBlock* hartree_lri_blocks;
 } LibrpaQsgwInput;

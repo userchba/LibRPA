@@ -669,9 +669,13 @@ std::vector<HartreeLriBlock> read_hartree_lri_blocks(ReaderContext &ctx,
     if (files.empty())
         throw std::runtime_error("No unwrapped Hartree LRI files found with prefix " + prefix);
     const auto &auxiliary = use_shrink_basis ? ctx.state.nbs_aux_shrink : ctx.state.nbs_aux;
-    const auto tasks = make_Cs_binary_v1_read_tasks(files, 0.0, ctx.state.nbs_wfc, auxiliary);
+    const auto tasks = select_Cs_binary_v1_tasks_for_rank(
+        make_Cs_binary_v1_read_tasks(files, 0.0, ctx.state.nbs_wfc, auxiliary), ctx.comm.myid,
+        ctx.comm.nprocs);
     std::vector<HartreeLriBlock> result;
     result.reserve(tasks.size());
+    ifstream input;
+    string opened;
     for (const auto &task : tasks)
     {
         HartreeLriBlock block;
@@ -683,7 +687,11 @@ std::vector<HartreeLriBlock> read_hartree_lri_blocks(ReaderContext &ctx,
         block.n_aux_i = task.n_mu;
         block.values.resize(checked_streamoff_to_size(task.nbytes, task.file_path) /
                             sizeof(double));
-        ifstream input(task.file_path, std::ios::binary);
+        if (task.file_path != opened)
+        {
+            input = ifstream(task.file_path, std::ios::binary);
+            opened = task.file_path;
+        }
         input.seekg(task.block.offset);
         input.read(reinterpret_cast<char *>(block.values.data()), task.nbytes);
         if (!input.good())

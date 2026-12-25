@@ -397,12 +397,10 @@ void read_ri(const string &dir_path, librpa::ParallelRouting &routing, bool hart
         auto trangular_loc_atpair = librpa_int::dispatch_upper_triangular_tasks(
             n_atoms, blacs_h.myid, blacs_h.nprows, blacs_h.npcols, blacs_h.myprow, blacs_h.mypcol);
         for (auto &iap : trangular_loc_atpair) local_atpair.push_back(iap);
-        if (hartree)
-            read_Vq_full(dir_path, coulomb_prefix, false,
-                         driver::driver_params.version_coul_reader, use_shrink_abfs);
-        else
-            read_Vq_row(dir_path, coulomb_prefix, driver::opts.vq_threshold, local_atpair, false,
-                        driver::driver_params.version_coul_reader, use_shrink_abfs);
+        // The Hartree metric keeps all its elements.
+        read_Vq_row(dir_path, coulomb_prefix, hartree ? 0.0 : driver::opts.vq_threshold,
+                    local_atpair, false, driver::driver_params.version_coul_reader,
+                    use_shrink_abfs);
         profiler.stop("driver_read_Vq");
     }
     else
@@ -1292,13 +1290,13 @@ std::vector<librpa::reader::HartreeLriBlock> read_hartree_lri_blocks(const std::
     return librpa::reader::read_hartree_lri_blocks(ctx, dir_path, prefix, use_shrink_basis);
 }
 
-librpa::reader::HartreeCoulombQ0 read_hartree_coulomb_q0(const std::string &dir_path,
-                                                         const std::string &prefix,
-                                                         int reader_version, bool use_shrink_basis)
+std::vector<librpa::reader::HartreeCoulombBlock> read_hartree_coulomb_q0(
+    const std::string &dir_path, const std::string &prefix, int reader_version,
+    bool use_shrink_basis, const std::vector<librpa_int::atpair_t> &local_atpair)
 {
     auto ctx = driver_reader_context();
     return librpa::reader::read_hartree_coulomb_q0(ctx, dir_path, prefix, reader_version,
-                                                   use_shrink_basis);
+                                                   use_shrink_basis, local_atpair);
 }
 
 size_t read_Vq_full(const std::string &dir_path, const std::string &vq_fprefix, bool is_cut_coulomb,

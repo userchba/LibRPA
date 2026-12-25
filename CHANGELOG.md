@@ -32,6 +32,10 @@
   `native_operators` as `LibrpaDistributedVelocityInput`. `LibrpaQsgwOutput` gives a
   Hamiltonian one R block for each callback. Recompile library clients.
 
+- `librpa_set_qsgw_input` reads the Hartree input from every rank instead of rank zero,
+  with each block on exactly one rank. The metric is a list of real atom-pair blocks,
+  `LibrpaQsgwCoulombBlock`, instead of one complex matrix. Recompile library clients.
+
 ### Added
 
 - Distributed the native G0W0/cRPA velocity (`option_velocity = native`): every rank
@@ -96,6 +100,12 @@
 - Reduced the memory and the redistributions of Gamma-only G0W0 on the direct 2D route
   (`use_shrink_abfs = t` with LibGDLA). For 288 hBN atoms on 16 nodes with 4 ranks each,
   the host peak of a node is 51 GiB instead of 61 GiB.
+- Distributed `task = hartree` and the QSGW Hartree feedback. A rank reads and stores only
+  its part of the metric, the RI coefficients, the densities and the Hartree matrices. One
+  implementation replaces the LibRI and LibGDLA contractions, and it is also available in
+  builds without them. Checkpoints stay compatible in both directions.
+- `qsgw_hartree.csv` has the complete AO and KS matrices of the grid only with
+  `qsgw_write_iteration_matrices = true`, and the KS diagonals otherwise.
 - Restricted real FP64 Wc screening to eligible Gamma-only meshes, including scalar head-only corrections. Every q on a multi-k mesh now uses complex FP64 throughout screening.
 
 - Aligned backend adapters with the released LibDDLA public interfaces and

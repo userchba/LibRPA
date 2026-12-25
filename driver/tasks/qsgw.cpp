@@ -165,19 +165,21 @@ void driver::task_qsgw()
     controls.state_high = driver_params.i_state_high;
     controls.interband_velocity = driver_params.constants_choice == "aims";
     controls.expand_ibz = driver_params.crpa_enabled;
-    std::optional<librpa::reader::HartreeCoulombQ0> hartree_metric;
+    std::vector<librpa::reader::HartreeCoulombBlock> hartree_metric;
     std::vector<librpa::reader::HartreeLriBlock> hartree_lri;
     if (controls.update_hartree)
-        collective_root_stage(mpi_comm_global_h, "QSGW dedicated Hartree metric input",
-                   [&]
-                   {
-                       hartree_metric = read_hartree_coulomb_q0(
-                           driver_params.input_dir, driver_params.prefix_coul_hartree,
-                           driver_params.version_coul_reader, get_bool(opts.use_shrink_abfs));
-                       hartree_lri = read_hartree_lri_blocks(driver_params.input_dir,
-                                                             driver_params.prefix_lri_coeff_hartree,
-                                                             get_bool(opts.use_shrink_abfs));
-                   });
+        collective_all_stage(
+            mpi_comm_global_h, "QSGW dedicated Hartree metric input",
+            [&]
+            {
+                hartree_metric = read_hartree_coulomb_q0(
+                    driver_params.input_dir, driver_params.prefix_coul_hartree,
+                    driver_params.version_coul_reader, get_bool(opts.use_shrink_abfs),
+                    local_atpair);
+                hartree_lri = read_hartree_lri_blocks(driver_params.input_dir,
+                                                      driver_params.prefix_lri_coeff_hartree,
+                                                      get_bool(opts.use_shrink_abfs));
+            });
     auto task = h.create_qsgw_task(opts, controls);
     librpa_prepare_qsgw_task(task.get());
     librpa_get_meanfield_dimensions(handler, 0, &ns, &nk, &nstates, &naos, &nspinor);
@@ -226,6 +228,7 @@ void driver::task_qsgw()
     }
     librpa::reader::VxcMatrices vxc, vxc_band;
     std::vector<LibrpaQsgwMatrix> vxc_views, band_views;
+    std::vector<LibrpaQsgwCoulombBlock> hartree_metric_views;
     std::vector<LibrpaQsgwLriBlock> hartree_lri_views;
     LibrpaQsgwInput input{};
     collective_all_stage(
@@ -253,23 +256,22 @@ void driver::task_qsgw()
             input.vxc_band = band_views.data();
             input.vxc_in_ao_basis = driver_params.qsgw_vxc_basis == "nao";
             if (native) input.native_operators = &native->input();
-            if (hartree_metric)
-            {
-                input.hartree_n_aux = hartree_metric->dimension;
-                input.hartree_coulomb_q0_ri =
-                    reinterpret_cast<const double*>(hartree_metric->values.data());
-                for (const auto& block : hartree_lri)
-                    hartree_lri_views.push_back(
-                        {block.atom_i,
-                         block.atom_j,
-                         {block.translation[0], block.translation[1], block.translation[2]},
-                         block.n_aos_i,
-                         block.n_aos_j,
-                         block.n_aux_i,
-                         block.values.data()});
-                input.n_hartree_lri_blocks = static_cast<int>(hartree_lri_views.size());
-                input.hartree_lri_blocks = hartree_lri_views.data();
-            }
+            for (const auto& block : hartree_metric)
+                hartree_metric_views.push_back({block.atom_i, block.atom_j, block.n_aux_i,
+                                                block.n_aux_j, block.values.data()});
+            input.n_hartree_coulomb_blocks = static_cast<int>(hartree_metric_views.size());
+            input.hartree_coulomb_blocks = hartree_metric_views.data();
+            for (const auto& block : hartree_lri)
+                hartree_lri_views.push_back(
+                    {block.atom_i,
+                     block.atom_j,
+                     {block.translation[0], block.translation[1], block.translation[2]},
+                     block.n_aos_i,
+                     block.n_aos_j,
+                     block.n_aux_i,
+                     block.values.data()});
+            input.n_hartree_lri_blocks = static_cast<int>(hartree_lri_views.size());
+            input.hartree_lri_blocks = hartree_lri_views.data();
             if (comm.is_root() && update_head && get_bool(opts.use_2d_dielectric))
             {
                 const auto metadata = read_strict_2d_coulomb_head_metadata(
@@ -279,6 +281,9 @@ void driver::task_qsgw()
             }
         });
     librpa_set_qsgw_input(task.get(), &input);
+    // The task has its own copy.
+    hartree_metric = {};
+    hartree_lri = {};
     OutputFiles outputs{opts.output_dir, ns};
     librpa_set_qsgw_output_sink(
         task.get(), [](const LibrpaQsgwOutput* event, void* context)

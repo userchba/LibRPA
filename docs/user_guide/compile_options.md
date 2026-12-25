@@ -129,7 +129,7 @@ head and RPA calculations without an analytic wing remain available without LibR
 ### `LIBRPA_USE_LIBGDLA`
 
 Builds optional LibGDLA backends for Γ-point and periodic χ₀, EXX,
-correlation self-energy, cRPA response and Hartree contractions. The spinor route requires real and
+correlation self-energy and cRPA response contractions. The spinor route requires real and
 complex FP64 specializations of `PeriodicPolarizability` and `PeriodicGW`.
 For crystal symmetry use a package that exposes `supports_output_sectors`
 and `GW::use_periodic_atom_pairs`. Rebuild LibRPA after changing LibGDLA
@@ -171,10 +171,9 @@ selects the device. Check the backend log for each contraction.
   rejects unsupported contractions, including unavailable output sectors.
 - Both the total and excluded cRPA responses follow the selected backend.
   A reused total response keeps its original values.
-- Standalone and QSGW Hartree use the same backend choice. Use a LibGDLA
-  package with `periodic_hartree.hpp`. Keep `LIBRPA_USE_LIBRI=ON` for
-  tensor storage and shared communication. The default automatic route
-  for Hartree and standalone cRPA remains LibRI.
+- Keep `LIBRPA_USE_LIBRI=ON` for tensor storage and shared communication.
+  The default automatic route for standalone cRPA remains LibRI. Hartree
+  matrices do not use either backend.
 - EXX uses bare V and the spin density matrix. LibRPA applies the exchange
   sign and KS rotation. Both backends use `libri_exx_threshold_C`,
   `libri_exx_threshold_V` and `libri_exx_threshold_D`.
@@ -676,7 +675,7 @@ Headers matching the pinned upstream tree are used directly (`pinned`). LibRI ha
 If no target or path is supplied, LibRPA prepares managed headers.
 During configuration, a compile check instantiates `RI::LRI<int,int,3,double>` with the selected LibComm and cereal headers to test that the three work together.
 If this check fails, configuration stops and reports all three sources.
-The separate check for fine-grained locks remains optional. Hartree support depends on `RI/physics/Hartree.h` being available in the selected include directories.
+The separate check for fine-grained locks remains optional.
 
 ```sh
 cmake -B build -DLIBRI_INCLUDE_DIR=/path/to/LibRI/include

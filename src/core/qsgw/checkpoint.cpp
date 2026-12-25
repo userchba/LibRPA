@@ -282,7 +282,7 @@ bool native_velocity_checkpoint(const CheckpointContext& context)
 
 bool hartree_checkpoint(const CheckpointContext& context)
 {
-    return context.hartree_coulomb_q0 != nullptr;
+    return context.hartree != nullptr;
 }
 
 // Collective. After it, the writer has nothing left to throw between two gathers.
@@ -310,11 +310,8 @@ void check_input(const CheckpointContext& context)
             }
             require(context.cut_mode == 0 || context.cut_mode == 1,
                     "QSGW checkpoint cut mode must be 0 or 1");
-            require((context.hartree_coulomb_q0 != nullptr) == (context.hartree_cs_raw != nullptr),
+            require(!hartree_checkpoint(context) || (context.basis_wfc && context.basis_aux),
                     "Incomplete QSGW Hartree checkpoint context");
-#ifndef LIBRPA_USE_LIBRI
-            require(!hartree_checkpoint(context), "Hartree checkpoint requires LibRI");
-#endif
             if (!live_velocity_checkpoint(context)) return;
             if (native_velocity_checkpoint(context))
             {
@@ -532,6 +529,68 @@ std::vector<std::int32_t> hartree_images(const CheckpointContext& context)
     return values;
 }
 
+// The next two functions are collective. They call use on rank 0, in the order of the file.
+
+// Complete rows of the q=0 metric, one atom at a time.
+template <typename Use>
+void for_each_metric_panel(const CheckpointContext& context, const Use& use)
+{
+    const auto& comm = context.layout.comm();
+    const auto& basis = *context.basis_aux;
+    for (int atom = 0; atom != static_cast<int>(basis.n_atoms); ++atom)
+    {
+        matrix panel(static_cast<int>(basis.get_atom_nb(atom)), static_cast<int>(basis.nb_total));
+        for (const auto& [pair, v] : context.hartree->coulomb_q0)
+        {
+            if (pair.first != atom && pair.second != atom) continue;
+            const bool upper = pair.first == atom;
+            const int begin = static_cast<int>(
+                basis.get_global_index(upper ? pair.second : pair.first, 0));
+            for (int row = 0; row != panel.nr; ++row)
+                for (int column = 0; column != (upper ? v.nc : v.nr); ++column)
+                    panel(row, begin + column) = upper ? v(row, column) : v(column, row);
+        }
+        comm.reduce(MPI_IN_PLACE, panel.c, static_cast<int>(panel.size), 0, MPI_SUM);
+        if (comm.is_root()) use(std::vector<cplxdb>(panel.c, panel.c + panel.size));
+    }
+}
+
+// The RI blocks listed by gather_hartree_blocks, one at a time.
+template <typename Use>
+void for_each_ri_block(const CheckpointContext& context,
+                       const std::vector<std::array<int, 6>>& blocks, const Use& use)
+{
+    constexpr int tag = 19321;
+    const auto& comm = context.layout.comm();
+    const auto& local = context.hartree->cs.data_libri;
+    if (!comm.is_root())
+    {
+        for (const auto& [i, by_jr] : local)
+            for (const auto& [jr, c] : by_jr)
+                MPI_Send(c.ptr(), static_cast<int>(c.data->size()), MPI_DOUBLE, 0, tag, comm.comm);
+        return;
+    }
+    std::vector<double> received;
+    for (const auto& block : blocks)
+    {
+        const std::array<std::size_t, 3> shape{context.basis_aux->get_atom_nb(block[0]),
+                                               context.basis_wfc->get_atom_nb(block[0]),
+                                               context.basis_wfc->get_atom_nb(block[1])};
+        const std::size_t size = shape[0] * shape[1] * shape[2];
+        const double* values = nullptr;
+        if (block[5] == comm.myid)
+            values = local.at(block[0]).at({block[1], {block[2], block[3], block[4]}}).ptr();
+        else
+        {
+            received.resize(size);
+            MPI_Recv(received.data(), static_cast<int>(size), MPI_DOUBLE, block[5], tag, comm.comm,
+                     MPI_STATUS_IGNORE);
+            values = received.data();
+        }
+        use(block, shape, values);
+    }
+}
+
 // HRT1: physical spin-summed weighted density, bare 3D G0=0 q0 metric in Ha,
 // both unwrapped LRI endpoints, native +k.R Fourier convention, frozen DFT P0.
 // Reuse the immutable reference mean field already stored in write_context.
@@ -541,25 +600,21 @@ void write_hartree_context(std::ostream& output, const CheckpointContext& contex
     const auto images = hartree_images(context);
     put(output, std::uint64_t(images.size()));
     for (const auto value : images) put(output, value);
-#ifdef LIBRPA_USE_LIBRI
     put(output, HARTREE_TAG);
-    const auto& v = *context.hartree_coulomb_q0;
-    put(output, std::int32_t(v.nr()));
-    for (int i = 0; i != v.nr(); ++i)
-        for (int j = 0; j != v.nc(); ++j) put(output, v(i, j));
-    std::uint64_t count = 0;
-    for (const auto& i : context.hartree_cs_raw->data_libri) count += i.second.size();
-    put(output, count);
-    for (const auto& i : context.hartree_cs_raw->data_libri)
-        for (const auto& jr : i.second)
-        {
-            put(output, std::int32_t(i.first));
-            put(output, std::int32_t(jr.first.first));
-            for (int r : jr.first.second) put(output, std::int32_t(r));
-            for (auto n : jr.second.shape) put(output, std::uint64_t(n));
-            for (double value : *jr.second.data) put(output, value);
-        }
-#endif
+    put(output, std::int32_t(context.basis_aux->nb_total));
+    for_each_metric_panel(context, [&](const std::vector<cplxdb>& panel)
+                          { put(output, panel.data(), panel.size()); });
+    const auto blocks = gather_hartree_blocks(*context.hartree, context.layout.comm());
+    put(output, std::uint64_t(blocks.size()));
+    for_each_ri_block(context, blocks,
+                      [&](const std::array<int, 6>& block, const std::array<std::size_t, 3>& shape,
+                          const double* values)
+                      {
+                          for (int i = 0; i != 5; ++i) put(output, std::int32_t(block[i]));
+                          for (const auto n : shape) put(output, std::uint64_t(n));
+                          for (std::size_t i = 0; i != shape[0] * shape[1] * shape[2]; ++i)
+                              put(output, values[i]);
+                      });
 }
 
 void check_hartree_context(Reader& input, const CheckpointContext& context)
@@ -572,33 +627,26 @@ void check_hartree_context(Reader& input, const CheckpointContext& context)
     for (const auto value : images)
         input.require(input.get<std::int32_t>() == value,
                       "QSGW checkpoint Hartree BvK images differ");
-#ifdef LIBRPA_USE_LIBRI
     input.require(input.get<std::uint32_t>() == HARTREE_TAG,
                   "QSGW checkpoint Hartree kernel convention differs from the input");
-    const auto& v = *context.hartree_coulomb_q0;
-    input.expect_integer(v.nr());
-    for (int i = 0; i != v.nr(); ++i)
-        for (int j = 0; j != v.nc(); ++j)
-        {
-            input.expect(v(i, j).real());
-            input.expect(v(i, j).imag());
-        }
-    std::uint64_t count = 0;
-    for (const auto& i : context.hartree_cs_raw->data_libri) count += i.second.size();
-    input.require(input.get<std::uint64_t>() == count,
+    input.expect_integer(static_cast<std::int32_t>(context.basis_aux->nb_total));
+    for_each_metric_panel(context, [&](const std::vector<cplxdb>& panel)
+                          { input.expect(panel.data(), panel.size()); });
+    const auto blocks = gather_hartree_blocks(*context.hartree, context.layout.comm());
+    input.require(input.get<std::uint64_t>() == blocks.size(),
                   "QSGW checkpoint raw Hartree Cs support differs from the input");
-    for (const auto& i : context.hartree_cs_raw->data_libri)
-        for (const auto& jr : i.second)
-        {
-            input.expect_integer(i.first);
-            input.expect_integer(jr.first.first);
-            for (int r : jr.first.second) input.expect_integer(r);
-            for (auto n : jr.second.shape)
-                input.require(input.get<std::uint64_t>() == n,
-                              "QSGW checkpoint Hartree tensor shape differs from input");
-            for (double value : *jr.second.data) input.expect(value);
-        }
-#endif
+    for_each_ri_block(context, blocks,
+                      [&](const std::array<int, 6>& block, const std::array<std::size_t, 3>& shape,
+                          const double* values)
+                      {
+                          for (int i = 0; i != 5; ++i) input.expect_integer(block[i]);
+                          for (const auto n : shape)
+                              input.require(
+                                  input.get<std::uint64_t>() == n,
+                                  "QSGW checkpoint Hartree tensor shape differs from input");
+                          for (std::size_t i = 0; i != shape[0] * shape[1] * shape[2]; ++i)
+                              input.expect(values[i]);
+                      });
 }
 
 // Versions 8/9 retain the v3/v5 payload and identify shifted cut mode 1

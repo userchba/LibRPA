@@ -35,7 +35,6 @@ def run(args, name, directory, route):
     log = (work / "run.log").read_text()
     required = ["libRPA finished successfully", "parallel_routing = libri", "libri_option = " + route]
     if route == "libgdla":
-        required.append("LibGDLA periodic Hartree backend=" + args.backend)
         if name.startswith("qsgw"):
             required += ["Time for LibGDLA G0W0 setup", "LibGDLA periodic EXX backend=" + args.backend,
                          "LibGDLA periodic chi0 backend=" + args.backend,
