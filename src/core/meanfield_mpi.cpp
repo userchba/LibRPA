@@ -1990,6 +1990,15 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
                                    {ispin, ispinor_bra, ik}, desc_wfc, wfc_gemm_workspace,
                                    gf_k, desc_dm,
                                    kblacs_ctxt.blacs_h);
+            if (ispinor_bra == ispinor_ket && n_aos > 0)
+            {
+                Matz gf_k_sym(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL);
+                if (n_elem > 0) std::copy_n(gf_k.ptr(), n_elem, gf_k_sym.ptr());
+                ScalapackConnector::pgeadd_f('C', n_aos, n_aos,
+                                             cplxdb(0.5, 0.0), gf_k.ptr(), 1, 1, desc_dm.desc,
+                                             cplxdb(0.5, 0.0), gf_k_sym.ptr(), 1, 1, desc_dm.desc);
+                gf_k = std::move(gf_k_sym);
+            }
             global::profiler.start("gf_pack_kmat", LIBRPA_VERBOSE_DEBUG);
             if (plan)
                 plan->pack(ik_local, gf_k, kmat);
