@@ -577,6 +577,13 @@ public:
         std::complex<double> *chi0_wc_ptr, std::complex<double> *m_lu_ptr,
         const ArrayDesc &desc, const std::string &direct_solver,
         int *ipiv_work, bool strict_2d_mode, bool reuse_body = false);
+    void compute_gamma_headwing_wc_direct_real(
+        int ifreq, double lambda0,
+        const double *u0_ptr, const ArrayDesc &desc_u0,
+        const double *v_perp_ptr,
+        double *chi0_wc_ptr, double *m_lu_ptr,
+        const ArrayDesc &desc, const std::string &direct_solver,
+        int *ipiv_work, bool strict_2d_mode, bool reuse_body = false);
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
         const RpaHeadwingSettings &settings);

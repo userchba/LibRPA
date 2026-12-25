@@ -2916,8 +2916,11 @@ WcFreqQResult compute_Wc_freq_q_impl(
         int global_separate_coulomb = 0;
         comm_h.allreduce(&local_separate_coulomb, &global_separate_coulomb, 1, MPI_MAX);
         shared_coulomb = global_separate_coulomb == 0;
-        use_real_gamma = gamma_only && !use_full_headwing && !restore_chi0 &&
-            chi0.mf.get_n_spinor() == 1;
+        const bool allow_direct_real_headwing = use_full_headwing &&
+            global::dev_opts.use_direct_wc && shared_coulomb &&
+            sqrt_coulomb_threshold <= 0.0 && option_dielect_func != 53;
+        use_real_gamma = gamma_only && (!use_full_headwing || allow_direct_real_headwing) &&
+            !restore_chi0 && chi0.mf.get_n_spinor() == 1;
     }
 #endif
     global::lib_printf_root(use_real_gamma ? "Calculating Gamma-only Wc with real FP64 matrices\n"
@@ -3345,6 +3348,12 @@ WcFreqQResult compute_Wc_freq_q_impl(
             if (use_real_gamma)
             {
                 gather_coulomb(coulmat_eps, "bare Coulomb", 1.0, real_transfer, real_s, false);
+                if (gamma_full_headwing && work_desc.use_ddla_linear())
+                {
+                    reuse_gamma_body = gamma_wc_symmetric(real_s.ptr(), real_work.ptr(), work_desc);
+                    global::lib_printf_root("Direct Gamma Wc wings: %s\n",
+                        reuse_gamma_body ? "reuse solved body" : "separate solves (non-Hermitian Coulomb)");
+                }
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
                 if (use_gpu_replace_scalapack)
                 {
@@ -3360,7 +3369,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     if (real_count > 0) LaConnector::copy_local(real_s_ptr, real_work_ptr, real_count, work_desc);
                     LaConnector::synchronize(work_desc);
                 }
-                if (gamma_head_only)
+                if (gamma_head_only || gamma_full_headwing)
                 {
                     real_head = init_local_mat<double>(desc_gamma_head, MAJOR::COL);
                     real_u0_ptr = real_head.ptr();
@@ -3373,6 +3382,14 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     }
 #endif
                     solve_gamma_head(real_s_ptr, real_work_ptr, real_u0_ptr);
+                    if (gamma_full_headwing)
+                    {
+                        LaConnector::pgemm('N', 'T', n_abf, n_abf, 1, -direct_lambda0,
+                            real_u0_ptr, 1, 1, desc_gamma_head,
+                            real_u0_ptr, 1, 1, desc_gamma_head,
+                            1.0, real_s_ptr, 1, 1, work_desc);
+                        LaConnector::synchronize(work_desc);
+                    }
                 }
             }
             else
@@ -3760,8 +3777,39 @@ WcFreqQResult compute_Wc_freq_q_impl(
             {
                 const auto src_desc = direct_2d::get_blacs_chi0_desc(&chi0);
                 auto direct_block = direct_2d::take_blacs_chi0(&chi0, freq, q);
-                ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_block.ptr(), 1, 1,
-                    src_desc.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                if (use_real_gamma)
+                {
+                    const bool same_desc = (src_desc.mb() == work_desc.mb() && src_desc.nb() == work_desc.nb() &&
+                        src_desc.irsrc() == work_desc.irsrc() && src_desc.icsrc() == work_desc.icsrc() &&
+                        src_desc.m_loc() == work_desc.m_loc() && src_desc.n_loc() == work_desc.n_loc() &&
+                        direct_block.is_col_major());
+                    if (same_desc)
+                    {
+                        const std::size_t ne = direct_block.size();
+                        const auto *src = direct_block.ptr();
+                        auto *dst = real_chi.ptr();
+#pragma omp parallel for schedule(static) if(ne >= 65536)
+                        for (std::size_t k = 0; k < ne; ++k) dst[k] = src[k].real();
+                    }
+                    else
+                    {
+                        if (direct_block.is_row_major()) direct_block.swap_to_col_major();
+                        Matd direct_real(src_desc.m_loc(), src_desc.n_loc(), MAJOR::COL);
+                        const std::size_t ne = direct_block.size();
+                        const auto *src = direct_block.ptr();
+                        auto *dst = direct_real.ptr();
+#pragma omp parallel for schedule(static) if(ne >= 65536)
+                        for (std::size_t k = 0; k < ne; ++k) dst[k] = src[k].real();
+                        direct_block.clear();
+                        ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_real.ptr(), 1, 1,
+                            src_desc.desc, real_chi.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                    }
+                }
+                else
+                {
+                    ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_block.ptr(), 1, 1,
+                        src_desc.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                }
             }
             else if (distributed_symmetry_chi0)
             {
@@ -3845,11 +3893,18 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 {
                     if (df_headwing == nullptr)
                         throw LIBRPA_RUNTIME_ERROR("Head/wing dielectric function is not initialized");
-                    df_headwing->compute_gamma_headwing_wc_direct(
-                        ifreq, direct_lambda0, complex_u0_ptr, desc_gamma_head, coul_block_ptr,
-                        chi0_block_ptr, coul_chi0_block_ptr, work_desc,
-                        global::dev_opts.wc_direct_solver, direct_ipiv_ptr,
-                        strict_2d_complete_wc_gamma, reuse_gamma_body);
+                    if (use_real_gamma)
+                        df_headwing->compute_gamma_headwing_wc_direct_real(
+                            ifreq, direct_lambda0, real_u0_ptr, desc_gamma_head, real_s_ptr,
+                            real_chi_ptr, real_work_ptr, work_desc,
+                            global::dev_opts.wc_direct_solver, direct_ipiv_ptr,
+                            strict_2d_complete_wc_gamma, reuse_gamma_body);
+                    else
+                        df_headwing->compute_gamma_headwing_wc_direct(
+                            ifreq, direct_lambda0, complex_u0_ptr, desc_gamma_head, coul_block_ptr,
+                            chi0_block_ptr, coul_chi0_block_ptr, work_desc,
+                            global::dev_opts.wc_direct_solver, direct_ipiv_ptr,
+                            strict_2d_complete_wc_gamma, reuse_gamma_body);
                 }
                 else
                 {

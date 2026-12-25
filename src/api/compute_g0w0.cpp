@@ -1022,7 +1022,7 @@ void librpa_int::api::build_gw_sigma_for_task(
                              chi0.active_qpoints().size(), pds->pbc.klist.size());
         const bool use_direct_2d_shrink_wc =
             routing == LIBRPA_ROUTING_LIBGDLA && !opts.output_wc_rf && !restore_full_grid &&
-            !Wc.complex_q.empty() && pds->pbc.klist_coul.size() == 1 &&
+            (!Wc.complex_q.empty() || !Wc.real_q.empty()) && pds->pbc.klist_coul.size() == 1 &&
             pds->pbc.Rlist.size() == 1 && pds->mf.get_n_spinor() == 1;
         if (!use_direct_2d_shrink_wc)
         {
@@ -1033,9 +1033,18 @@ void librpa_int::api::build_gw_sigma_for_task(
                 pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
             profiler.stop("collect_Wc_blacs_to_atom_pairs");
         }
-        else if (pds->comm_h.is_root())
+        else
         {
-            lib_printf("Direct 2D BLACS Wc path active: skipping BLACS->atom-pair collection\n");
+            if (Wc.complex_q.empty() && !Wc.real_q.empty())
+            {
+                const Vector3_Order<int> origin{0, 0, 0};
+                for (auto &[frequency, tiles] : Wc.real_q)
+                    Wc_gamma_freq_R[frequency].emplace(origin, std::move(tiles.begin()->second));
+                Wc.real_q.clear();
+            }
+            if (pds->comm_h.is_root())
+                lib_printf("Direct 2D BLACS Wc path active: skipping BLACS->atom-pair collection (real=%d)\n",
+                           Wc_gamma_freq_R.empty() ? 0 : 1);
         }
     }
     else if (Wc.complex_q.empty())
@@ -1080,7 +1089,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy");
     // HACK: choice of space-time is hard-coded. May need to change when more approaches are implemented
     const bool pass_direct_2d_shrink_wc =
-        use_shrink_abfs && Wc_freq_q_atom_pair.empty() && !Wc_freq_q.empty();
+        use_shrink_abfs && Wc_freq_q_atom_pair.empty() && (!Wc_freq_q.empty() || have_real_Wc);
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
         pass_direct_2d_shrink_wc ? wc_desc_use : pds->desc_abf,

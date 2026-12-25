@@ -39,6 +39,22 @@ inline bool gamma_wc_hermitian(const std::complex<double>* v, std::complex<doubl
 // For Hermitian V, (V+B)^H = V M^{-H}, even for nonsymmetric chi.
 // Start with xr = V w. Apply B and its adjoint separately: neither M
 // nor the solved body B is assumed Hermitian. Keep the full complex wings.
+inline bool gamma_wc_symmetric(const double* v, double* scratch, const ArrayDesc& desc)
+{
+    ScalapackConnector::pgeadd_f('T', desc.m(), desc.n(), 1.0, v, 1, 1, desc.desc,
+                                 0.0, scratch, 1, 1, desc.desc);
+    int ok = 1;
+    for (int j = 0; j < desc.n_loc(); ++j)
+        for (int i = 0; i < desc.m_loc(); ++i)
+        {
+            const auto k = std::size_t(j) * desc.lld() + i;
+            const double tol = 32 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(v[k]));
+            if (!(std::abs(v[k] - scratch[k]) <= tol) || !std::isfinite(tol)) ok = 0;
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, desc.comm());
+    return ok != 0;
+}
+
 inline void gamma_wc_body_wings(const std::complex<double>* body, const ArrayDesc& desc,
                                 const std::complex<double>* w, const ArrayDesc& wing,
                                 std::complex<double>* xr, std::complex<double>* xl)
@@ -48,6 +64,16 @@ inline void gamma_wc_body_wings(const std::complex<double>* body, const ArrayDes
     LaConnector::copy_local(xl, xr, std::size_t(wing.lld()) * wing.n_loc(), wing);
     LaConnector::pgemm('N', 'N', n, 3, n, one, body, 1, 1, desc, w, 1, 1, wing, one, xr, 1, 1, wing);
     LaConnector::pgemm('C', 'N', n, 3, n, one, body, 1, 1, desc, w, 1, 1, wing, one, xl, 1, 1, wing);
+}
+
+inline void gamma_wc_body_wings_real6(const double* body, const ArrayDesc& desc,
+                                      const double* w6, const ArrayDesc& wing6,
+                                      double* xr6, double* xl6)
+{
+    const int n = desc.m();
+    LaConnector::copy_local(xl6, xr6, std::size_t(wing6.lld()) * wing6.n_loc(), wing6);
+    LaConnector::pgemm('N', 'N', n, 6, n, 1.0, body, 1, 1, desc, w6, 1, 1, wing6, 1.0, xr6, 1, 1, wing6);
+    LaConnector::pgemm('T', 'N', n, 6, n, 1.0, body, 1, 1, desc, w6, 1, 1, wing6, 1.0, xl6, 1, 1, wing6);
 }
 
 /// Compute largest eigenpair (lambda0, u0) of Hermitian A via restarted Lanczos.
