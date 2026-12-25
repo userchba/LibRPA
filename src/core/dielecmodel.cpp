@@ -4056,7 +4056,7 @@ void diele_func::compute_gamma_headwing_wc_direct(
     const std::complex<double> *v_perp_ptr,
     std::complex<double> *chi0_wc_ptr, std::complex<double> *m_lu_ptr,
     const ArrayDesc &desc, const std::string &direct_solver,
-    int *ipiv_work, const bool strict_2d_mode)
+    int *ipiv_work, const bool strict_2d_mode, const bool reuse_body)
 {
     using Z = std::complex<double>;
     using global::profiler;
@@ -4139,25 +4139,32 @@ void diele_func::compute_gamma_headwing_wc_direct(
 
     // 5. Factor M_perp ONCE, then solve body W_body, right wing X_R, and adjoint wing Z_L -> X_L.
     const std::string lu_solver = (direct_solver == "cholesky_v") ? "bpiv" : direct_solver;
-    LaConnector::Buffer<int> local_piv_fallback(desc);
+    std::unique_ptr<LaConnector::Buffer<int>> local_piv_fallback;
     int *piv = ipiv_work;
     if (piv == nullptr && lu_solver != "nopiv")
     {
         const std::size_t need_piv = static_cast<std::size_t>(desc.m_loc()) + desc.mb();
-        if (local_piv_fallback.count() >= need_piv)
-            piv = local_piv_fallback.data();
+        local_piv_fallback = std::make_unique<LaConnector::Buffer<int>>(desc);
+        if (local_piv_fallback->count() >= need_piv)
+            piv = local_piv_fallback->data();
         else
             throw LIBRPA_RUNTIME_ERROR("compute_gamma_headwing_wc_direct requires caller pivot storage");
     }
     factor_nonhermitian_direct(n, m_lu_ptr, desc, lu_solver, piv);
     solve_factored_nonhermitian_direct('N', n, n, m_lu_ptr, desc, chi0_wc_ptr, desc, lu_solver, piv);
-    solve_factored_nonhermitian_direct('N', n, 3, m_lu_ptr, desc, xr.data(), desc_w, lu_solver, piv);
+    if (reuse_body)
+        gamma_wc_body_wings(chi0_wc_ptr, desc, w_perp.data(), desc_w, xr.data(), xl.data());
+    else
+        solve_factored_nonhermitian_direct('N', n, 3, m_lu_ptr, desc, xr.data(), desc_w, lu_solver, piv);
     // Compute w_perp^H * X_R BEFORE overwriting w_perp with adjoint solution Z_L.
     LaConnector::pgemm('C', 'N', 3, 3, n, C_ONE, w_perp.data(), 1, 1, desc_w,
                        xr.data(), 1, 1, desc_w, C_ZERO, buf_3x3.data(), 1, 1, desc_cart);
-    solve_factored_nonhermitian_direct('C', n, 3, m_lu_ptr, desc, w_perp.data(), desc_w, lu_solver, piv);
-    LaConnector::pgemm('N', 'N', n, 3, n, C_ONE, v_perp_ptr, 1, 1, desc,
-                       w_perp.data(), 1, 1, desc_w, C_ZERO, xl.data(), 1, 1, desc_w);
+    if (!reuse_body)
+    {
+        solve_factored_nonhermitian_direct('C', n, 3, m_lu_ptr, desc, w_perp.data(), desc_w, lu_solver, piv);
+        LaConnector::pgemm('N', 'N', n, 3, n, C_ONE, v_perp_ptr, 1, 1, desc,
+                           w_perp.data(), 1, 1, desc_w, C_ZERO, xl.data(), 1, 1, desc_w);
+    }
 
     // 6. Gather 3x3 w_perp^H * X_R to form Lind = head[ifreq] - w_perp^H * X_R.
     std::array<Z, 9> zha{};

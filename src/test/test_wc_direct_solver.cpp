@@ -296,6 +296,84 @@ void run_linear_solver_case(BlacsCtxtHandler& grid, int n, int nrhs, int nb,
     }
 }
 
+#ifdef LIBRPA_USE_DDLA
+void check_body_wings(BlacsCtxtHandler& grid, bool gpu)
+{
+    using Z = std::complex<double>;
+    constexpr int n = 9, nb = 4;
+    ArrayDesc d(grid), w(grid);
+    d.init(n, n, nb, nb, 0, 0);
+    w.init(n, 3, nb, nb, 0, 0);
+    // Singular Hermitian V and nonsymmetric complex chi. The left and
+    // right wings differ, so reusing the right wing for both must fail.
+    std::vector<Z> v(n*n), chi(n*n), m(n*n), body(n*n), wing(3*n), rhs(3*n);
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+        {
+            if (i && j) v[i+n*j] = i == j ? Z(1 + .1*i) : Z(.02, .01*(i-j));
+            chi[i+n*j] = Z(.002*(i-2*j), .004*(i+j));
+            if (j < 3) wing[i+n*j] = Z(.12*i, .15*(j+1));
+        }
+    const auto square = std::size_t(d.lld()) * d.n_loc();
+    const auto panel = std::size_t(w.lld()) * std::max(1, w.n_loc());
+    std::vector<Z> host(square), scratch(square);
+    scatter_matrix(v, host.data(), d);
+    require(gamma_wc_hermitian(host.data(), scratch.data(), d), "Hermitian V rejected", grid.comm());
+    if (d.indx_g2l_r(1) >= 0 && d.indx_g2l_c(6) >= 0)
+        host[d.indx_g2l_r(1) + d.lld()*d.indx_g2l_c(6)] += .1;
+    require(!gamma_wc_hermitian(host.data(), scratch.data(), d), "asymmetric V accepted", grid.comm());
+
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+        {
+            m[i+n*j] = i == j ? 1. : 0.;
+            for (int k = 0; k < n; ++k)
+            {
+                m[i+n*j] -= v[i+n*k] * chi[k+n*j];
+                if (j < 3) rhs[i+n*j] += v[i+n*k] * wing[k+n*j];
+            }
+        }
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < n; ++k)
+                body[i+n*j] += ((i == k ? 1. : 0.) - m[i+n*k]) * v[k+n*j];
+
+    auto h = gpu ? grid.ddla_handle : grid.ddla_cpu_handle;
+    for (auto* desc : {&d, &w})
+    {
+        desc->set_linear_algorithm("ddla");
+        desc->set_ddla_handle(h);
+    }
+    ddla::vector<Z> a(h, square), b(h, square), src(h, panel), right(h, panel), left(h, panel),
+        ref(h, panel), adj(h, panel);
+    scatter_matrix(m, a.data(), d);
+    scatter_matrix(body, b.data(), d);
+    scatter_matrix(wing, src.data(), w);
+    scatter_matrix(wing, adj.data(), w);
+    scatter_matrix(rhs, right.data(), w);
+    scatter_matrix(rhs, ref.data(), w);
+    factor_nonhermitian_direct(n, a.data(), d, "nopiv", nullptr);
+    solve_factored_nonhermitian_direct('N', n, n, a.data(), d, b.data(), d, "nopiv", nullptr);
+    solve_factored_nonhermitian_direct('N', n, 3, a.data(), d, ref.data(), w, "nopiv", nullptr);
+    solve_factored_nonhermitian_direct('C', n, 3, a.data(), d, adj.data(), w, "nopiv", nullptr);
+    gamma_wc_body_wings(b.data(), d, src.data(), w, right.data(), left.data());
+    const auto xr = gather_matrix(right.data(), w), xl = gather_matrix(left.data(), w);
+    const auto ref_r = gather_matrix(ref.data(), w), z = gather_matrix(adj.data(), w);
+    double error = 0;
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < n; ++i)
+        {
+            Z ref_l{};
+            for (int k = 0; k < n; ++k) ref_l += v[i+n*k] * z[k+n*j];
+            const auto er = std::abs(xr[i+n*j]-ref_r[i+n*j]), el = std::abs(xl[i+n*j]-ref_l);
+            if (!std::isfinite(er) || !std::isfinite(el)) throw std::runtime_error("non-finite Gamma wing");
+            error = std::max({error, er, el});
+        }
+    require(error < 1e-11, "reused Gamma wings mismatch", grid.comm());
+    if (grid.myid == 0) std::cout << "Gamma body wing max error " << error << std::endl;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -313,6 +391,7 @@ int main(int argc, char** argv)
 #ifdef LIBRPA_USE_DDLA
         grid.init_ddla_handle(ddla::DdlaBackend::CPU);
         if (gpu) grid.init_ddla_handle(ddla::DdlaBackend::GPU);
+        check_body_wings(grid, gpu);
 #endif
         for (int n : {1, 2, 5, 19})
         {

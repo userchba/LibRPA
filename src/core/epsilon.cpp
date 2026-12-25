@@ -3270,6 +3270,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
         matrix_m<std::complex<double>> head_direction;
         matrix_m<std::complex<double>> strict_2d_regular_coulomb_basis;
 
+        bool reuse_gamma_body = false;
         double direct_lambda0 = 0.0;
         double *real_u0_ptr = nullptr;
         std::complex<double> *complex_u0_ptr = nullptr;
@@ -3377,6 +3378,12 @@ WcFreqQResult compute_Wc_freq_q_impl(
             else
             {
                 gather_coulomb(coulmat_eps, "bare Coulomb", C_ONE, temp_block, coul_block, false);
+                if (gamma_full_headwing && work_desc.use_ddla_linear())
+                {
+                    reuse_gamma_body = gamma_wc_hermitian(coul_block.ptr(), coul_eigen_block.ptr(), work_desc);
+                    global::lib_printf_root("Direct Gamma Wc wings: %s\n",
+                        reuse_gamma_body ? "reuse solved body" : "separate solves (non-Hermitian Coulomb)");
+                }
                 const auto upload_coulomb = [&] {
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
                     if (!use_gpu_replace_scalapack) return;
@@ -3842,7 +3849,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         ifreq, direct_lambda0, complex_u0_ptr, desc_gamma_head, coul_block_ptr,
                         chi0_block_ptr, coul_chi0_block_ptr, work_desc,
                         global::dev_opts.wc_direct_solver, direct_ipiv_ptr,
-                        strict_2d_complete_wc_gamma);
+                        strict_2d_complete_wc_gamma, reuse_gamma_body);
                 }
                 else
                 {

@@ -1,14 +1,54 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <complex>
+#include <limits>
 #include <string>
 
 #include "../math/la_connector.h"
+#include "../math/scalapack_connector.h"
 #include "../math/matrix_m.h"
 #include "../mpi/base_blacs.h"
 
 namespace librpa_int
 {
+
+// One collective check per Coulomb matrix, before uploading or deflating it.
+// The Hermitian rank-one deflation preserves this property. Use the idle
+// distributed eigenvector tile as scratch, never an assembled matrix.
+inline bool gamma_wc_hermitian(const std::complex<double>* v, std::complex<double>* scratch,
+                               const ArrayDesc& desc)
+{
+    using Z = std::complex<double>;
+    ScalapackConnector::pgeadd_f('C', desc.m(), desc.n(), Z(1), v, 1, 1, desc.desc,
+                                  Z(0), scratch, 1, 1, desc.desc);
+    int ok = 1;
+    for (int j = 0; j < desc.n_loc(); ++j)
+        for (int i = 0; i < desc.m_loc(); ++i)
+        {
+            const auto k = std::size_t(j) * desc.lld() + i;
+            const double tol = 32 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(v[k]));
+            if (!(std::abs(v[k] - scratch[k]) <= tol) || !std::isfinite(tol)) ok = 0;
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, desc.comm());
+    return ok != 0;
+}
+
+// M = I - V chi, B = M^{-1} V chi V. Then V+B = M^{-1} V.
+// For Hermitian V, (V+B)^H = V M^{-H}, even for nonsymmetric chi.
+// Start with xr = V w. Apply B and its adjoint separately: neither M
+// nor the solved body B is assumed Hermitian. Keep the full complex wings.
+inline void gamma_wc_body_wings(const std::complex<double>* body, const ArrayDesc& desc,
+                                const std::complex<double>* w, const ArrayDesc& wing,
+                                std::complex<double>* xr, std::complex<double>* xl)
+{
+    const int n = desc.m();
+    const std::complex<double> one(1);
+    LaConnector::copy_local(xl, xr, std::size_t(wing.lld()) * wing.n_loc(), wing);
+    LaConnector::pgemm('N', 'N', n, 3, n, one, body, 1, 1, desc, w, 1, 1, wing, one, xr, 1, 1, wing);
+    LaConnector::pgemm('C', 'N', n, 3, n, one, body, 1, 1, desc, w, 1, 1, wing, one, xl, 1, 1, wing);
+}
 
 /// Compute largest eigenpair (lambda0, u0) of Hermitian A via restarted Lanczos.
 /// Falls back to full eigensolver if Krylov fails to reach tol.
