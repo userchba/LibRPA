@@ -30,6 +30,7 @@
 #include "../math/complexmatrix.h"
 #include "../mpi/base_blacs.h"
 #include "../mpi/base_mpi.h"
+#include "abf_transform.h"
 #include "atomic_basis.h"
 #include "correlated_subspace.h"
 #include "pbc.h"
@@ -83,7 +84,9 @@ SitePairDensityVertex build_site_pair_density_vertex(
 
 /*! Express a site vertex in an active auxiliary basis without modifying inputs.
  *
- * sinvS[q] = L(q) has shape n_active x n_parent in global atomic-basis order.
+ * sinvS holds L(q) of shape n_active x n_parent in global atomic-basis order,
+ * distributed over a BLACS grid. The parent is complete on every rank of this
+ * grid, and so is the result. All ranks must make this call.
  * D_active_rows(q) = D_parent_rows(q) * transpose(L(q)), NOT its adjoint.
  * Every parent q needs an L; extra L keys are ignored. Missing parent atom
  * blocks mean zero. Cross-atom mixing is allowed; every positive-width active
@@ -94,7 +97,7 @@ SitePairDensityVertex build_site_pair_density_vertex(
 SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
     const SitePairDensityVertex &parent, const AtomicBasis &parent_basis_abf,
     const AtomicBasis &active_basis_abf,
-    const std::map<Vector3_Order<double>, ComplexMatrix> &sinvS);
+    const AbfTransform &sinvS);
 
 /*! Contract a rectangular ordered-pair vertex between two distinct sites.
  *

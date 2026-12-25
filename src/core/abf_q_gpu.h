@@ -64,12 +64,12 @@ public:
         return std::unique_ptr<DeviceProjection>(new DeviceProjection(h, n, m, batch, expand));
     }
 
-    void run(const Z *const *matrices, const Z *in, Z *out, int count)
+    void run(const Z *matrices, const Z *in, Z *out, int count)
     {
         if (!count) return;
         const std::size_t rect = m * n;
         copy(x, in, sizeof(Z) * count * (expand ? m * m : n * n));
-        for (int k = 0; k < count; ++k) copy(u + k * rect, matrices[k], sizeof(Z) * rect);
+        copy(u, matrices, sizeof(Z) * rect * count);
         auto a = pointers.data(), b = a + capacity, t = b + capacity, c = t + capacity;
         // DDLA sees row-major storage as transposed column-major matrices.
         // Reverse the operands in each product, keeping the adjoint on U.
@@ -94,7 +94,7 @@ public:
     {
         return {};
     }
-    void run(const Z *const *, const Z *, Z *, int) { throw std::logic_error("No GPU backend"); }
+    void run(const Z *, const Z *, Z *, int) { throw std::logic_error("No GPU backend"); }
 #endif
 };
 }  // namespace librpa_int::chi0_q_batch

@@ -17,6 +17,7 @@
 #include "../utils/constants.h"
 #include "atomic_basis.h"
 #include "abf_q_gpu.h"
+#include "abf_transform.h"
 #include "../math/matrix_m.h"
 #include <set>
 #include "ri.h"
@@ -112,7 +113,7 @@ inline void fourier(const Block &b, int elements, const Matrix3 &lat, double spi
     }
 }
 
-// Redistribute upper atom pairs to independent q owners, project whole
+// Redistribute upper atom pairs and U to independent q owners, project whole
 // matrices, then reverse the redistribution. Expansion swaps the two bases.
 struct Projection
 {
@@ -120,20 +121,23 @@ struct Projection
     const BlacsCtxtHandler &grid;
     bool expand;
     int rank, p, workers = 0, cap = 0;
-    Layout input, output;
+    Layout input, output, tiles;
     std::vector<Block> blocks;
+    // Tiles of U for all q, and the global indices of each process row and column.
     std::vector<const Z *> matrices;
+    std::vector<std::vector<int>> rows, cols;
+    std::vector<pcoord_t> coordinates;
     std::unique_ptr<DeviceProjection> gpu;
 
     Projection(const AtomicBasis &large, const AtomicBasis &small, const BlacsCtxtHandler &g,
                bool unfold)
         : src(unfold ? small : large), dst(unfold ? large : small), grid(g), expand(unfold),
-          rank(g.comm_h().myid), p(g.comm_h().nprocs), input(p), output(p)
+          rank(g.comm_h().myid), p(g.comm_h().nprocs), input(p), output(p), tiles(p), rows(g.nprows), cols(g.npcols)
     {
     }
 
     template <class Inspect>
-    bool prepare(const std::vector<Q> &qs, const std::map<Q, ComplexMatrix> &u, std::size_t limit,
+    bool prepare(const std::vector<Q> &qs, const AbfTransform &u, std::size_t limit,
                  bool device, Inspect inspect, std::size_t fft_bytes = 0)
     {
         const std::size_t n = expand ? dst.nb_total : src.nb_total;
@@ -144,12 +148,21 @@ struct Projection
             return false;
         const auto budget = limit ? std::min(limit, max_bytes) : max_bytes;
         const int nq = static_cast<int>(qs.size());
-        bool valid = std::set<Q>(qs.begin(), qs.end()).size() == qs.size();
+        bool valid = std::set<Q>(qs.begin(), qs.end()).size() == qs.size() &&
+                     u.desc.ictxt() == grid.ictxt && u.desc.m() == int(m) && u.desc.n() == int(n);
+        if (valid)
+        {
+            for (int i = 0; i < int(m); ++i) rows[u.desc.g2p_r()[i]].push_back(i);
+            for (int j = 0; j < int(n); ++j) cols[u.desc.g2p_c()[j]].push_back(j);
+        }
         for (int r = 0; r < p; ++r)
         {
             input.base[r] = input.total;
             output.base[r] = output.total;
-            const auto [row, col] = grid.get_pcoord(r);
+            tiles.base[r] = tiles.total;
+            coordinates.push_back(grid.get_pcoord(r));
+            const auto [row, col] = coordinates.back();
+            tiles.add(r, rows[row].size() * cols[col].size());
             for (const auto &[i, j] :
                  dispatch_upper_triangular_tasks(src.n_atoms, r, grid.nprows, grid.npcols, row, col))
             {
@@ -160,11 +173,11 @@ struct Projection
         }
         for (const auto &q : qs)
         {
-            const auto it = u.find(q);
-            if (it == u.end() || it->second.nr != int(m) || it->second.nc != int(n))
+            const auto it = u.tiles.find(q);
+            if (it == u.tiles.end() || int(it->second.size()) != tiles.size[rank])
                 valid = false;
             else
-                matrices.push_back(it->second.c);
+                matrices.push_back(it->second.ptr());
         }
         std::size_t nr = 0;
         valid = valid && inspect(nr) && nr <= 65536;
@@ -172,8 +185,8 @@ struct Projection
         while (workers > 0)
         {
             const std::size_t count = std::min(nq, p * workers);
-            const auto elements = count * (input.size[rank] + output.size[rank]) +
-                workers * (n * n + m * n + m * m + input.total + output.total);
+            const auto elements = count * (input.size[rank] + output.size[rank] + tiles.size[rank]) +
+                workers * (n * n + 3 * m * n + m * m + input.total + output.total);
             const auto doubles = expand ? 0 : 2 * count * nr + workers * tile * (nr + 2 * count);
             if (elements * sizeof(Z) + doubles * sizeof(double) + fft_bytes <= budget) break;
             --workers;
@@ -230,6 +243,30 @@ struct Projection
         }
     }
 
+    // Complete row-major U for the local q points of a window.
+    void collect(int begin, const std::vector<int> &first, std::vector<Z> &send,
+                 std::vector<Z> &recv, Z *u) const
+    {
+        const Exchange exchange(tiles, rank, first);
+        const int size = tiles.size[rank], local = first[rank + 1] - first[rank];
+        for (int k = 0; k < first[p]; ++k)
+            std::copy_n(matrices[begin + k], size, send.data() + std::size_t(k) * size);
+        MPI_Alltoallv(send.data(), exchange.send.data(), exchange.start.data(), MPI_C_DOUBLE_COMPLEX,
+                      recv.data(), exchange.recv.data(), exchange.offset.data(), MPI_C_DOUBLE_COMPLEX,
+                      grid.comm_h().comm);
+        const int n = expand ? dst.nb_total : src.nb_total;
+#pragma omp parallel for num_threads(workers) schedule(static)
+        for (int k = 0; k < local; ++k)
+            for (int r = 0; r < p; ++r)
+            {
+                const auto [prow, pcol] = coordinates[r];
+                const Z *tile = recv.data() + exchange.offset[r] + std::size_t(k) * tiles.size[r];
+                Z *matrix = u + std::size_t(k) * tiles.total;
+                for (const int j : cols[pcol])
+                    for (const int i : rows[prow]) matrix[std::size_t(i) * n + j] = *tile++;
+            }
+    }
+
     void host(const Z *u, const Z *x, Z *tmp, Z *y) const
     {
         const int a = src.nb_total, b = dst.nb_total;
@@ -253,13 +290,14 @@ struct Projection
         std::vector<Z> send(cap * input.size[rank]), recv(workers * input.total);
         std::vector<Z> back(workers * output.total), result(cap * output.size[rank]);
         std::vector<Z> x(workers * a * a), y(workers * b * b), tmp(gpu ? 0 : workers * a * b);
+        std::vector<Z> u(workers * tiles.total), u_send(cap * tiles.size[rank]), u_recv(u.size());
         std::vector<int> first(p + 1);
         for (int begin = 0; begin < nq; begin += cap)
         {
             const int count = std::min(cap, nq - begin);
             for (int r = 0; r <= p; ++r) first[r] = r * (count / p) + std::min(r, count % p);
             const int local = first[rank + 1] - first[rank];
-            const auto u = matrices.data() + begin + first[rank];
+            collect(begin, first, u_send, u_recv, u.data());
             pack(begin, count, send.data());
             const Exchange forward(input, rank, first), reverse(output, rank, first);
             MPI_Alltoallv(send.data(), forward.send.data(), forward.start.data(), MPI_C_DOUBLE_COMPLEX,
@@ -271,7 +309,7 @@ struct Projection
                 gather(recv.data(), x.data() + k * a * a, k, local);
                 if (!gpu)
                 {
-                    host(u[k], x.data() + k * a * a, tmp.data() + k * a * b, y.data() + k * b * b);
+                    host(u.data() + k * a * b, x.data() + k * a * a, tmp.data() + k * a * b, y.data() + k * b * b);
                     scatter(y.data() + k * b * b, back.data(), k, local);
                 }
             }
@@ -280,7 +318,7 @@ struct Projection
                 int ok = 1;
                 try
                 {
-                    gpu->run(u, x.data(), y.data(), local);
+                    gpu->run(u.data(), x.data(), y.data(), local);
                 }
                 catch (const std::exception &e)
                 {
@@ -304,7 +342,7 @@ struct Projection
 // A false return leaves both input and output untouched for ScaLAPACK.
 inline bool transform(RealBlocks &input, const std::vector<Q> &qs,
                       const std::vector<atpair_t> &pairs, const Matrix3 &lat, int spins,
-                      const std::map<Q, ComplexMatrix> &u, const AtomicBasis &large,
+                      const AbfTransform &u, const AtomicBasis &large,
                       const AtomicBasis &small, const BlacsCtxtHandler &grid, std::size_t limit,
                       QBlocks &output, std::array<int, 3> period = {}, bool device = false)
 {
@@ -372,7 +410,7 @@ inline bool transform(RealBlocks &input, const std::vector<Q> &qs,
 
 using WBlocks = atom_mapping<std::map<Q, Matz>>::pair_t_old;
 
-inline bool unfold(WBlocks &wc, const std::vector<Q> &qs, const std::map<Q, ComplexMatrix> &u,
+inline bool unfold(WBlocks &wc, const std::vector<Q> &qs, const AbfTransform &u,
                    const AtomicBasis &large, const AtomicBasis &small, const BlacsCtxtHandler &grid,
                    std::size_t limit, bool device)
 {

@@ -183,7 +183,7 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
     desc.init(naux, naux, 1, 1, 0, 0);
     SymmetryContext symmetry;
     Chi0 response(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, false, false);
-    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    AbfTransform no_shrink;
     const std::vector<atpair_t> local_pairs =
         blacs_h.myid == 0 ? std::vector<atpair_t>{{0, 0}} : std::vector<atpair_t>{};
     response.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, coefficients, local_pairs, basis_abf,

@@ -37,7 +37,7 @@ struct Fixture
     Dataset ds{MPI_COMM_WORLD};
     std::unique_ptr<Chi0> chi;
     std::vector<atpair_t> pairs;
-    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    AbfTransform no_shrink;
     std::array<double, 3> energies{-0.7, 0.3, 1.1};
     std::array<double, 3> occupations{1.0, 0.0, 0.0};
     // The RI pair-density vertex is F = C + transpose(C).

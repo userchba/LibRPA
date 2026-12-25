@@ -100,14 +100,6 @@ WcFreqQResult compute_Wc_freq_q(
     bool use_gpu_replace_scalapack = false, const std::string &eigensolver_method = "scalapack",
     const std::string &linear_algorithm = "scalapack");
 
-void unfold_Wc_freq_q_blacs(
-    std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
-    std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-    const std::vector<Vector3_Order<double>> &qlist,
-    const BlacsCtxtHandler &blacs_h,
-    const librpa_int::ArrayDesc &desc_small,
-    const librpa_int::ArrayDesc &desc_full);
-
 // Restore symmetry-reduced W(q) before the compressed atom-pair route consumes
 // an explicitly full input q grid. The dense route uses the same rotation.
 std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map(

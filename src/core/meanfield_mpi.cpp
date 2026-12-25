@@ -83,7 +83,7 @@ public:
             states[component].create(slab_.n_loc(), nao);
             redistribute_matrix(
                 nao, n, desc_source ? mf.find_wfc(spin, component, ik_source)->c : nullptr,
-                desc_source, states[component].c, &slab_, source_.world);
+                desc_source, states[component].c, &slab_, source_.world.ictxt);
         }
         collective_all_stage(source_.comm(), "Symmetry rotation of wave functions",
                              [&]
@@ -103,7 +103,7 @@ public:
             ComplexMatrix local;
             if (desc_target) local.create(target_.wfc.n_loc(), target_.wfc.m_loc());
             redistribute_matrix(nao, n, states[component].c, &slab_, local.c, desc_target,
-                                source_.world);
+                                source_.world.ictxt);
             if (desc_target)
                 result.get_eigenvectors()[spin][component][ik_target] = std::move(local);
         }

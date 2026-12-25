@@ -4,6 +4,7 @@
 #include "reader/reader_structure.h"
 #include "reader/reader_basis.h"
 #include "reader/read_data.h"
+#include "reader/reader_sinvs.h"
 #include "reader_2d_coulomb_head.h"
 #include "../src/api/dataset_helper.h"
 
@@ -24,7 +25,6 @@
 #include <iomanip>
 #include <ios>
 #include <iostream>
-#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -70,7 +70,6 @@ librpa::reader::ReaderContext driver_reader_context()
 
 
 constexpr double kSymmetryKpointMatchTol = 1e-5;
-constexpr std::int32_t READER_SHRINK_SINVS_V1_MARKER = -30241621;
 
 }  // namespace
 
@@ -1153,283 +1152,6 @@ void read_elsi_csc(const string &file_path, bool save_row_major, std::vector<dou
     }
 }
 
-static int handle_sinvS_file(const std::string &file_path,
-                             std::map<Vector3_Order<double>, ComplexMatrix> &sinvS, bool binary)
-{
-    librpa_int::require_readable_file(file_path);
-    ifstream infile;
-    int n_irk_points_local;
-    // TODO: variables that needs to be adapted into pbc object
-    std::map<Vector3_Order<double>, double> irk_weight;
-    int n_irk_points;
-
-    auto pds = librpa_int::api::get_dataset_instance(driver::h.get_c_handler());
-    auto &pbc = pds->pbc;
-
-    if (binary)
-    {
-        infile.open(file_path, std::ios::in | std::ios::binary);
-        infile.read((char *)&n_irk_points, sizeof(int));
-        infile.read((char *)&n_irk_points_local, sizeof(int));
-    }
-    else
-    {
-        infile.open(file_path);
-        infile >> n_irk_points;
-    }
-
-    if (!infile.good()) return 1;
-
-    const int nk_ibz = pbc.klist_coul.size();
-
-    if (binary)
-    {
-        int nbasbas_s, nbasbas, brow, erow, bcol, ecol, iq;
-        double q_weight;
-
-        for (int i_irk = 0; i_irk < n_irk_points_local; i_irk++)
-        {
-            infile.read((char *)&nbasbas_s, sizeof(int));
-            infile.read((char *)&nbasbas, sizeof(int));
-            infile.read((char *)&brow, sizeof(int));
-            infile.read((char *)&erow, sizeof(int));
-            infile.read((char *)&bcol, sizeof(int));
-            infile.read((char *)&ecol, sizeof(int));
-            infile.read((char *)&iq, sizeof(int));
-            infile.read((char *)&q_weight, sizeof(double));
-
-            brow--;
-            erow--;
-            bcol--;
-            ecol--;
-            iq--;
-            if ((erow - brow < 0) || (ecol - bcol < 0) || iq < 0 || iq >= nk_ibz) return 4;
-            const auto qvec = pbc.klist_coul[iq];
-
-            if (!sinvS.count(qvec))
-            {
-                sinvS[qvec].create(nbasbas_s, nbasbas);
-            }
-
-            const int nrow = erow - brow + 1;
-            const int ncol = ecol - bcol + 1;
-            const size_t n = nrow * ncol;
-            std::vector<std::complex<double>> tmp(n);
-            infile.read((char *)tmp.data(), 2 * n * sizeof(double));
-            for (int i = 0; i < nrow; i++)
-            {
-                for (int j = 0; j < ncol; j++)
-                {
-                    const auto i_mu = i + brow;
-                    const auto i_nu = j + bcol;
-                    sinvS[qvec](i_mu, i_nu) = tmp[i * ncol + j];
-                }
-            }
-        }
-    }
-    else
-    {
-        string nbasbas_s, nbasbas, begin_row, end_row, begin_col, end_col, q1, q2, q3, vq_r, vq_i,
-            q_num, q_weight;
-        while (infile.peek() != EOF)
-        {
-            // row is mu_s, col is mu
-            infile >> nbasbas_s >> nbasbas >> begin_row >> end_row >> begin_col >> end_col;
-            if (infile.peek() == EOF) break;
-            if (!infile.good()) return 2;
-
-            infile >> q_num >> q_weight;
-            if (!infile.good()) return 3;
-            int mu = stoi(nbasbas_s);
-            int nu = stoi(nbasbas);
-            int brow = stoi(begin_row) - 1;
-            int erow = stoi(end_row) - 1;
-            int bcol = stoi(begin_col) - 1;
-            int ecol = stoi(end_col) - 1;
-            int iq = stoi(q_num) - 1;
-
-            // skip empty coulumb_file
-            if ((erow - brow < 0) || (ecol - bcol < 0) || iq < 0 || iq >= nk_ibz) return 4;
-            const auto qvec = pbc.klist_coul[iq];
-            if (!sinvS.count(qvec))
-            {
-                sinvS[qvec].create(mu, nu);
-            }
-            for (int i_mu = brow; i_mu <= erow; i_mu++)
-            {
-                for (int i_nu = bcol; i_nu <= ecol; i_nu++)
-                {
-                    infile >> vq_r >> vq_i;
-                    sinvS[qvec](i_mu, i_nu) =
-                        std::complex<double>(stod(vq_r), stod(vq_i));
-                }
-            }
-        }
-    }
-
-    return 0;
-}
-
-static bool sinvS_file_has_v1_marker(const std::string &file_path)
-{
-    librpa_int::require_readable_file(file_path);
-    ifstream infile(file_path, std::ios::in | std::ios::binary);
-    if (!infile.good())
-    {
-        throw LIBRPA_RUNTIME_ERROR("Failed to open " + file_path);
-    }
-    std::int32_t marker = 0;
-    infile.read(reinterpret_cast<char *>(&marker), sizeof(marker));
-    return infile.good() && marker == READER_SHRINK_SINVS_V1_MARKER;
-}
-
-static std::streamoff checked_streamoff_from_i64(const std::int64_t value,
-                                                 const std::string &context)
-{
-    if (value < 0 ||
-        static_cast<unsigned long long>(value) >
-            static_cast<unsigned long long>(std::numeric_limits<std::streamoff>::max()))
-    {
-        throw LIBRPA_RUNTIME_ERROR(context + ": invalid file offset");
-    }
-    return static_cast<std::streamoff>(value);
-}
-
-static std::size_t checked_sinvS_payload_bytes(const std::int32_t nrow, const std::int32_t ncol,
-                                               const std::string &file_path)
-{
-    if (nrow <= 0 || ncol <= 0)
-    {
-        throw LIBRPA_RUNTIME_ERROR(file_path + ": invalid shrink_sinvS v1 block dimensions");
-    }
-    const auto max_count = std::numeric_limits<std::size_t>::max() / sizeof(std::complex<double>);
-    const auto nrow_size = static_cast<std::size_t>(nrow);
-    const auto ncol_size = static_cast<std::size_t>(ncol);
-    if (nrow_size > max_count / ncol_size)
-    {
-        throw LIBRPA_RUNTIME_ERROR(file_path + ": shrink_sinvS v1 block is too large");
-    }
-    return nrow_size * ncol_size * sizeof(std::complex<double>);
-}
-
-static int handle_sinvS_v1_file(const std::string &file_path,
-                                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS)
-{
-    librpa_int::require_readable_file(file_path);
-    struct Record
-    {
-        std::int32_t iq = 0;
-        std::int32_t nrow_total = 0;
-        std::int32_t ncol_total = 0;
-        std::int32_t begin_row = 0;
-        std::int32_t end_row = 0;
-        std::int32_t begin_col = 0;
-        std::int32_t end_col = 0;
-        double weight = 0.0;
-        std::int64_t offset = 0;
-    };
-
-    auto pds = librpa_int::api::get_dataset_instance(driver::h.get_c_handler());
-    auto &pbc = pds->pbc;
-    const int nk_ibz = pbc.klist_coul.size();
-
-    ifstream infile(file_path, std::ios::in | std::ios::binary);
-    if (!infile.good())
-    {
-        return 1;
-    }
-
-    std::int32_t marker = 0;
-    std::int32_t nrecords_i32 = 0;
-    infile.read(reinterpret_cast<char *>(&marker), sizeof(marker));
-    infile.read(reinterpret_cast<char *>(&nrecords_i32), sizeof(nrecords_i32));
-    if (!infile.good() || marker != READER_SHRINK_SINVS_V1_MARKER || nrecords_i32 < 0)
-    {
-        return 2;
-    }
-
-    infile.seekg(0, std::ios::end);
-    const auto end_pos = infile.tellg();
-    if (end_pos == std::streampos(-1))
-    {
-        return 3;
-    }
-    const auto file_size = static_cast<std::streamoff>(end_pos);
-    infile.seekg(2 * static_cast<std::streamoff>(sizeof(std::int32_t)), std::ios::beg);
-
-    std::vector<Record> records(static_cast<std::size_t>(nrecords_i32));
-    for (auto &record : records)
-    {
-        infile.read(reinterpret_cast<char *>(&record.iq), sizeof(record.iq));
-        infile.read(reinterpret_cast<char *>(&record.nrow_total), sizeof(record.nrow_total));
-        infile.read(reinterpret_cast<char *>(&record.ncol_total), sizeof(record.ncol_total));
-        infile.read(reinterpret_cast<char *>(&record.begin_row), sizeof(record.begin_row));
-        infile.read(reinterpret_cast<char *>(&record.end_row), sizeof(record.end_row));
-        infile.read(reinterpret_cast<char *>(&record.begin_col), sizeof(record.begin_col));
-        infile.read(reinterpret_cast<char *>(&record.end_col), sizeof(record.end_col));
-        infile.read(reinterpret_cast<char *>(&record.weight), sizeof(record.weight));
-        infile.read(reinterpret_cast<char *>(&record.offset), sizeof(record.offset));
-        if (!infile.good())
-        {
-            return 4;
-        }
-    }
-
-    for (const auto &record : records)
-    {
-        const int iq = record.iq - 1;
-        if (iq < 0 || iq >= nk_ibz)
-        {
-            return 5;
-        }
-        if (record.begin_row < 1 || record.begin_col < 1 || record.end_row < record.begin_row ||
-            record.end_col < record.begin_col || record.end_row > record.nrow_total ||
-            record.end_col > record.ncol_total)
-        {
-            return 6;
-        }
-        const auto nrow_block = record.end_row - record.begin_row + 1;
-        const auto ncol_block = record.end_col - record.begin_col + 1;
-        const auto bytes = checked_sinvS_payload_bytes(nrow_block, ncol_block, file_path);
-        const auto offset = checked_streamoff_from_i64(record.offset, file_path);
-        if (file_size - offset < static_cast<std::streamoff>(bytes))
-        {
-            return 7;
-        }
-
-        std::vector<std::complex<double>> tmp(static_cast<std::size_t>(nrow_block) *
-                                              static_cast<std::size_t>(ncol_block));
-        infile.seekg(offset, std::ios::beg);
-        infile.read(reinterpret_cast<char *>(tmp.data()), static_cast<std::streamsize>(bytes));
-        if (!infile.good())
-        {
-            return 8;
-        }
-
-        const auto qvec = pbc.klist_coul[iq];
-        if (!sinvS.count(qvec))
-        {
-            sinvS[qvec].create(record.nrow_total, record.ncol_total);
-        }
-        if (sinvS[qvec].nr != record.nrow_total || sinvS[qvec].nc != record.ncol_total)
-        {
-            return 9;
-        }
-
-        for (int i = 0; i != nrow_block; ++i)
-        {
-            for (int j = 0; j != ncol_block; ++j)
-            {
-                sinvS[qvec](record.begin_row - 1 + i, record.begin_col - 1 + j) =
-                    tmp[static_cast<std::size_t>(i) * static_cast<std::size_t>(ncol_block) +
-                        static_cast<std::size_t>(j)];
-            }
-        }
-    }
-
-    return 0;
-}
-
 void read_ri_shrink(const string &dir_path)
 {
     using librpa_int::global::mpi_comm_global_h;
@@ -1476,19 +1198,11 @@ void read_ri_shrink(const string &dir_path)
     profiler.stop("read_Cs_shrink");
 
     profiler.start("read_shrink_sinvS_fold", "Load shrink transformation");
-    pds->sinvS.clear();
-    read_shrink_sinvS(driver_params.input_dir, driver_params.prefix_shrink_sinvS, pds->sinvS);
-
-    if (!pds->sinvS.empty())
-    {
-        const auto &first_sinvS = pds->sinvS.begin()->second;
-        if (static_cast<size_t>(first_sinvS.nr) != pds->basis_aux_shrink.nb_total ||
-            static_cast<size_t>(first_sinvS.nc) != pds->basis_aux.nb_total)
-        {
-            throw std::runtime_error(
-                "shrink_sinvS dimensions are inconsistent with auxiliary bases");
-        }
-    }
+    pds->sinvS = librpa_int::AbfTransform(pds->blacs_h, pds->basis_aux_shrink.nb_total,
+                                          pds->basis_aux.nb_total);
+    librpa::reader::read_shrink_sinvS(mpi_comm_global_h, driver_params.input_dir,
+                                      driver_params.prefix_shrink_sinvS, pds->pbc.klist_coul,
+                                      pds->sinvS);
 
     if (mpi_comm_global_h.is_root())
     {
@@ -1498,57 +1212,6 @@ void read_ri_shrink(const string &dir_path)
             pds->atoms.types);
     }
     profiler.stop("read_shrink_sinvS_fold");
-}
-
-size_t read_shrink_sinvS(const string &dir_path, const string &vq_fprefix,
-                         std::map<Vector3_Order<double>, ComplexMatrix> &sinvS)
-{
-    using librpa_int::global::lib_printf;
-    using librpa_int::global::myid_global;
-    using librpa_int::global::profiler;
-    using std::cout;
-    using std::endl;
-
-    size_t vq_discard = 0;
-    auto files = librpa_int::discover_files_with_prefix(dir_path, vq_fprefix);
-    if (files.empty())
-    {
-        throw LIBRPA_RUNTIME_ERROR("No shrink_sinvS files found with prefix " + vq_fprefix +
-                                   " under: " + dir_path);
-    }
-
-    profiler.start("handle_sinvS_file");
-    for (const auto &file_path : files)
-    {
-        int retcode = 0;
-        if (sinvS_file_has_v1_marker(file_path))
-        {
-            if (myid_global == 0)
-            {
-                cout << "sinvS: reader v1 binary files detected" << endl;
-            }
-            retcode = handle_sinvS_v1_file(file_path, sinvS);
-        }
-        else
-        {
-            const bool binary = check_coulomb_file_binary(file_path);
-            if (myid_global == 0)
-            {
-                cout << "sinvS: " << (binary ? "Unformatted binary" : "ASCII")
-                     << " legacy files detected" << endl;
-            }
-            retcode = handle_sinvS_file(file_path, sinvS, binary);
-        }
-        if (retcode != 0)
-        {
-            lib_printf(LIBRPA_VERBOSE_CRITICAL, "Error encountered when reading %s, return code %d",
-                       file_path.c_str(), retcode);
-            throw LIBRPA_RUNTIME_ERROR("Failed to read shrink_sinvS file " + file_path +
-                                       ", return code " + std::to_string(retcode));
-        }
-    }
-    profiler.stop("handle_sinvS_file");
-    return vq_discard;
 }
 
 void reader_structure(const std::string &file_path)

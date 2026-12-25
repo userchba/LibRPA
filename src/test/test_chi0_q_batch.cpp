@@ -4,6 +4,7 @@
 
 #include "../core/chi0_q_batch.h"
 #include "../core/abf_projection.h"
+#include "distributed_transform.h"
 #ifdef LIBRPA_USE_LIBRI
 #include "../core/abf_pack.h"
 #endif
@@ -57,15 +58,25 @@ void check_abf_pack(const BlacsCtxtHandler &grid, int block)
 // incomplete edge blocks and ranks that own no compressed columns.
 void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, int m = 5)
 {
-    ComplexMatrix u(m, n);
-    DistributedAbfProjection projection(grid, n, m, true, &u);
+    DistributedAbfProjection projection(grid, n, m, true);
     assert(projection.on_device() == device);
-    for (int i = 0; i < m; ++i)
-        for (int j = 0; j < n; ++j)
-            u(i, j) = Z(0.07 * i - 0.09 * j, 0.2 + 0.02 * i * j);
-    auto x = [](int i, int j) { return Z(0.31 + 0.02 * i, 0.05 * j - 0.2); };
-    for (bool unfold : {false, true, false})
+    const Q first{0.1, 0.2, 0.3}, second{0.4, 0.2, 0.3};
+    std::map<Q, ComplexMatrix> matrices;
+    for (const auto &q : {first, second})
     {
+        auto &u = matrices[q];
+        u.create(m, n);
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j) u(i, j) = Z(0.07 * i - 0.09 * j, q.x + 0.1 + 0.02 * i * j);
+    }
+    const auto tiles = distribute_transform(grid, matrices);
+    auto x = [](int i, int j) { return Z(0.31 + 0.02 * i, 0.05 * j - 0.2); };
+    // apply() must replace the cached tile when q changes.
+    for (const auto &step : {std::pair{first, false}, {first, true}, {second, false}, {first, false}})
+    {
+        const Q &q = step.first;
+        const bool unfold = step.second;
+        const auto &u = matrices.at(q);
         const auto &a = unfold ? projection.small() : projection.large();
         const auto &b = unfold ? projection.large() : projection.small();
         std::vector<Z> in(a.lld() * std::max(1, a.n_loc()));
@@ -73,7 +84,7 @@ void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, in
         for (int j = 0; j < a.n_loc(); ++j)
             for (int i = 0; i < a.m_loc(); ++i)
                 in[i + j * a.lld()] = x(a.indx_l2g_r(i), a.indx_l2g_c(j));
-        projection.apply(u, in.data(), out.data(), unfold);
+        projection.apply(tiles, q, in.data(), out.data(), unfold);
         auto left = [&](int i, int k) { return unfold ? std::conj(u(k, i)) : u(i, k); };
         for (int j = 0; j < b.n_loc(); ++j)
             for (int i = 0; i < b.m_loc(); ++i)
@@ -162,6 +173,7 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
             for (int b = 0; b < 5; ++b)
                 x(a, b) = Z(.06 * a - .14 * b + q.x, .13 * a + .12 * b - q.z);
     }
+    const auto tiles = distribute_transform(grid, u);
     RealBlocks input;
     std::vector<atpair_t> pairs;
     for (const auto &[i, j] : dispatch_upper_triangular_tasks(
@@ -180,15 +192,15 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
     }
     QBlocks out;
     // An insufficient workspace on just one rank must cause a collective fallback.
-    assert(!transform(input, qs, pairs, lat, spins, u, large, small, grid, grid.myid == 0 ? 1 : 0,
+    assert(!transform(input, qs, pairs, lat, spins, tiles, large, small, grid, grid.myid == 0 ? 1 : 0,
                       out, period));
     assert(out.empty());
     {
         auto shared = input;
-        assert(!transform(input, qs, pairs, lat, spins, u, large, small, grid, 0, out, period));
+        assert(!transform(input, qs, pairs, lat, spins, tiles, large, small, grid, 0, out, period));
         assert(out.empty());
     }
-    assert(transform(input, qs, pairs, lat, spins, u, large, small, grid, 0, out, period, device));
+    assert(transform(input, qs, pairs, lat, spins, tiles, large, small, grid, 0, out, period, device));
     assert(out.size() == (pairs.empty() ? 0 : qs.size()));
     for (const auto &q : qs)
     {
@@ -240,15 +252,15 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
         }
     // If a single owner is missing a q, even empty peers must fall back.
     if (wc.count(0) && wc.at(0).count(0)) wc.at(0).at(0).erase(qs.back());
-    assert(!unfold(wc, qs, u, large, small, grid, 0, device));
+    assert(!unfold(wc, qs, tiles, large, small, grid, 0, device));
     if (wc.count(0) && wc.at(0).count(0))
     {
         Matz v(1, 1);
         v(0, 0) = w(0, 0, qs.back());
         wc.at(0).at(0)[qs.back()] = std::move(v);
     }
-    assert(!unfold(wc, qs, u, large, small, grid, grid.myid == 0 ? 1 : 0, device));
-    assert(unfold(wc, qs, u, large, small, grid, 0, device));
+    assert(!unfold(wc, qs, tiles, large, small, grid, grid.myid == 0 ? 1 : 0, device));
+    assert(unfold(wc, qs, tiles, large, small, grid, 0, device));
     for (const auto &[i, j] : pairs)
         for (const auto &q : qs)
         {

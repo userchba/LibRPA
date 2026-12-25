@@ -16,6 +16,7 @@
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
 #include "../utils/constants.h"
+#include "distributed_transform.h"
 #include "fft_test_log.h"
 
 using namespace librpa_int;
@@ -51,7 +52,7 @@ struct Fixture
     LibrpaMethod method = LIBRPA_METHOD_AUTO;
     std::unique_ptr<Chi0> chi;
     std::vector<atpair_t> pairs;
-    std::map<Vector3_Order<double>, ComplexMatrix> sinvS;
+    AbfTransform sinvS;
     std::vector<Coefficient> cs{{0, 0, 0, {0.2}},
                                 {0, 1, 1, {0.12, -0.17}},
                                 {1, 0, -1, {0.21, 0.13, -0.05, 0.18}},
@@ -276,12 +277,15 @@ void test_minimax(int spins, int n_bands, bool immediate = false)
     // Identity compression selects the immediate transform without changing
     // the expected response. The two spins have different transition energies.
     if (immediate)
+    {
+        std::map<Vector3_Order<double>, ComplexMatrix> identity;
         for (const auto &q : f.chi->active_qpoints())
         {
-            auto &u = f.sinvS[q];
-            u.create(3, 3);
-            u.set_as_identity_matrix();
+            identity[q].create(3, 3);
+            identity[q].set_as_identity_matrix();
         }
+        f.sinvS = distribute_transform(f.ds.blacs_h, identity);
+    }
     f.method = LIBRPA_METHOD_AUTO;
     {
         FFTTestLog log;

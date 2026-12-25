@@ -99,7 +99,7 @@ void test_distributed_real_interaction()
         Chi0 chi(ds.mf, ds.basis_wfc, ds.basis_aux, ds.pbc, ds.symmetry_context, ds.tfg,
                  ds.scfk_blacs_ctxt, ds.desc_wfc_kb_full, false, false);
         const std::vector<atpair_t> pairs;
-        std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+        AbfTransform no_shrink;
         CrpaContext context{chi, ds.cs_data, ds.basis_aux, pairs, no_shrink,
                             ds.vq, ds.blacs_h, descriptor};
         CrpaLocalProjection projection;
@@ -261,7 +261,7 @@ void test_native_screening_pipeline(bool negative_mode, bool spin_polarized = fa
     Chi0 chi(ds.mf, ds.basis_wfc, ds.basis_aux, ds.pbc, ds.symmetry_context, ds.tfg,
              ds.scfk_blacs_ctxt, ds.desc_wfc_kb_full, false, false);
     chi.gf_threshold = chi.libri_threshold_C = chi.libri_threshold_G = 0;
-    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    AbfTransform no_shrink;
     CrpaContext context{chi,       ds.cs_data, ds.basis_aux, pairs,
                         no_shrink, ds.vq,      ds.blacs_h,   ds.desc_abf};
     std::vector<CorrelatedSubspace*> frames{&frame};

@@ -408,8 +408,7 @@ SitePairDensityVertex build_site_pair_density_vertex(
 
 SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
     const SitePairDensityVertex &parent, const AtomicBasis &parent_basis_abf,
-    const AtomicBasis &active_basis_abf,
-    const std::map<Vector3_Order<double>, ComplexMatrix> &sinvS)
+    const AtomicBasis &active_basis_abf, const AbfTransform &sinvS)
 {
     const auto max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
     if (!parent_basis_abf.initialized() || !active_basis_abf.initialized() ||
@@ -431,8 +430,7 @@ SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
         throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform pair count overflows");
     const auto npair_size = norb * norb;
     if (npair_size > max_int / parent_basis_abf.nb_total ||
-        npair_size > max_int / active_basis_abf.nb_total ||
-        active_basis_abf.nb_total > max_int / parent_basis_abf.nb_total)
+        npair_size > max_int / active_basis_abf.nb_total)
         throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform matrix size overflows");
     if (parent.q_blocks.empty())
         throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform has no parent q grid");
@@ -440,6 +438,9 @@ SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
     const int npair = static_cast<int>(npair_size);
     const int nparent = static_cast<int>(parent_basis_abf.nb_total);
     const int nactive = static_cast<int>(active_basis_abf.nb_total);
+    const auto &desc = sinvS.desc;
+    if (desc.m() != nactive || desc.n() != nparent)
+        throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform L has wrong shape");
     SitePairDensityVertex result;
     result.site_index = parent.site_index;
     result.atom_index = parent.atom_index;
@@ -450,16 +451,16 @@ SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
     {
         if (!finite(q))
             throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform has non-finite q");
-        const auto it_L = sinvS.find(q);
-        if (it_L == sinvS.end())
+        const auto it_L = sinvS.tiles.find(q);
+        if (it_L == sinvS.tiles.end())
             throw LIBRPA_INVALID_ARGUMENT(
                 "pair-density auxiliary transform is missing a required q");
         const auto &L = it_L->second;
-        if (L.nr != nactive || L.nc != nparent || L.size != nactive * nparent || L.c == nullptr)
+        if (L.nr() != desc.m_loc() || L.nc() != desc.n_loc() || !L.is_col_major())
             throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform L has wrong shape");
-        validate_finite_matrix(L, "pair-density auxiliary transform L");
 
-        ComplexMatrix Dparent(npair, nparent);
+        // Only the parent functions of the local tile.
+        ComplexMatrix Dparent(npair, desc.n_loc());
         for (const auto &[I, D] : blocks)
         {
             if (I < 0 || static_cast<std::size_t>(I) >= parent_basis_abf.n_atoms)
@@ -471,11 +472,25 @@ SitePairDensityVertex transform_site_pair_density_vertex_auxiliary_basis(
                 throw LIBRPA_INVALID_ARGUMENT("pair-density auxiliary transform D has wrong shape");
             validate_finite_matrix(D, "pair-density auxiliary transform D");
             const int begin = static_cast<int>(parent_basis_abf.get_part_range().at(I));
-            for (int ab = 0; ab != npair; ++ab)
-                for (int mu = 0; mu != width; ++mu) Dparent(ab, begin + mu) = D(ab, mu);
+            for (int mu = 0; mu != width; ++mu)
+            {
+                const int local = desc.indx_g2l_c(begin + mu);
+                if (local < 0) continue;
+                for (int ab = 0; ab != npair; ++ab) Dparent(ab, local) = D(ab, mu);
+            }
         }
         // Column coefficients obey d_active=L(q)d_parent; rows use transpose.
-        const auto Dactive = Dparent * transpose(L, false);
+        // The column-major tile of L is the row-major tile of its transpose.
+        ComplexMatrix Dlocal(npair, desc.m_loc()), Dactive(npair, nactive);
+        if (L.size() > 0)
+            LapackConnector::gemm('N', 'N', npair, desc.m_loc(), desc.n_loc(), cplxdb(1), Dparent.c,
+                                  desc.n_loc(), L.ptr(), desc.m_loc(), cplxdb(0), Dlocal.c,
+                                  desc.m_loc());
+        for (int ab = 0; ab != npair; ++ab)
+            for (int mu = 0; mu != desc.m_loc(); ++mu)
+                Dactive(ab, desc.indx_l2g_r(mu)) = Dlocal(ab, mu);
+        MPI_Allreduce(MPI_IN_PLACE, Dactive.c, Dactive.size, MPI_C_DOUBLE_COMPLEX, MPI_SUM,
+                      desc.comm());
         validate_finite_matrix(Dactive, "pair-density auxiliary transform result");
         auto &active_blocks = result.q_blocks[q];
         for (int I = 0; I != static_cast<int>(active_basis_abf.n_atoms); ++I)

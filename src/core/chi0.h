@@ -16,6 +16,7 @@
 #include "../math/matrix_m.h"
 #include "../mpi/base_blacs.h"
 #include "../mpi/kpoint_blacs_parallel_context.h"
+#include "abf_transform.h"
 #include "atom.h"
 #include "atomic_basis.h"
 #include "symmetry_context.h"
@@ -85,7 +86,7 @@ private:
     void build_chi0_q_space_time(const LibrpaParallelRouting routing, const Cs_LRI &Cs,
                                  const std::vector<atpair_t> &atpairs_ABF,
                                  const AtomicBasis &abf_Cs,
-                                 std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                                 const AbfTransform &sinvS,
                                  const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
                                  bool store_real_gamma);
 
@@ -98,7 +99,7 @@ private:
     void build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                const std::vector<atpair_t> &atpairs_ABF,
                                                const AtomicBasis &abf_Cs,
-                                               std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                                               const AbfTransform &sinvS,
                                                const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla,
                                                bool use_gpu, bool store_real_gamma);
 
@@ -161,7 +162,7 @@ public:
                const Cs_LRI &Cs,
                const std::vector<atpair_t> &atpair_ABF,
                const AtomicBasis &abf_Cs,
-               std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+               const AbfTransform &sinvS,
                const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu = false,
                bool store_real_gamma = false);
     //! The optional real Gamma storage is for a consuming Wc calculation.
@@ -188,18 +189,8 @@ public:
     double q_weight(const Vector3_Order<double> &q) const { return qpoint_view_.weights.at(q); }
     void free_chi0_q(const double freq, const Vector3_Order<double> q);
 
-    void unfold_abfs_Wc(
-        std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-        std::map<double, atom_mapping<std::map<Vector3_Order<double>, matrix_m<std::complex<double>>>>::pair_t_old> &Wc,
-        const std::vector<Vector3_Order<double>> &qlist, const AtomicBasis &abf_unfold,
-        const BlacsCtxtHandler &blacs_ctxt_h);
     void unfold_abfs_Wc_q(
-        std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-        atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
-        const std::vector<Vector3_Order<double>> &qlist, const AtomicBasis &abf_unfold,
-        const BlacsCtxtHandler &blacs_ctxt_h);
-    void unfold_abfs_Wc_q(
-        std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+        const AbfTransform &sinvS,
         atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
         const std::vector<Vector3_Order<double>> &qlist, const AtomicBasis &abf_unfold,
         const BlacsCtxtHandler &blacs_ctxt_h,

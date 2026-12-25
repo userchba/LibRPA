@@ -837,8 +837,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->cs_data_shrink : pds->cs_data;
     const auto &basis_aux_chi0 =
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->basis_aux_shrink : pds->basis_aux;
-    std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
-    auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
+    const AbfTransform empty_sinvS;
+    const auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
 
 #ifdef LIBRPA_USE_LIBRI
     std::unique_ptr<direct_2d::TauFreqGroupContext> tau_group_ctx;

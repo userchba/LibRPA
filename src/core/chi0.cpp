@@ -1054,7 +1054,7 @@ void Chi0::replace_chi0_q_by_difference(const Chi0QMap &full)
 
 void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
                  const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
-                 std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                 const AbfTransform &sinvS,
                  const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma)
 {
     using librpa_int::global::lib_printf;
@@ -1105,7 +1105,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
     Rlist_gf.clear();
 
     // If not using shrinking (sinvS is empty), abf_Cs must be the same as the initial atbasis_abf
-    if (sinvS.size() == 0)
+    if (sinvS.empty())
     {
         if (abf_Cs != atbasis_abf)
             throw LIBRPA_RUNTIME_ERROR("abf_Cs != atbasis_abf for non-shrinking chi0");
@@ -1298,7 +1298,7 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const Cs_LRI &Cs,
                                    const vector<atpair_t> &atpairs_ABF,
                                    const AtomicBasis &abf_shrink,
-                                   std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                                   const AbfTransform &sinvS,
                                    const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
                                    bool store_real_gamma)
 {
@@ -2155,7 +2155,7 @@ static void chi_libri_ft_tw(
 
 static void shrink_abfs_chi0(
     map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old> &chi0_q_in,
-    map<Vector3_Order<double>, ComplexMatrix> &sinvS, const vector<Vector3_Order<double>> &qlist,
+    const AbfTransform &sinvS, const vector<Vector3_Order<double>> &qlist,
     const AtomicBasis &abf_large, const AtomicBasis &abf_small,
     const BlacsCtxtHandler &blacs_ctxt_h, std::unique_ptr<DistributedAbfProjection> &phase)
 {
@@ -2172,13 +2172,12 @@ static void shrink_abfs_chi0(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.size() == 1 && qlist.size() == 1;
+    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.tiles.size() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
         slot = std::make_unique<DistributedAbfProjection>(
-            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch,
-            reuse ? &sinvS.begin()->second : nullptr);
+            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch);
     auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();
@@ -2219,7 +2218,6 @@ static void shrink_abfs_chi0(
     {
         const auto &q = qlist[iq];
         std::array<double, 3> qa = {q.x, q.y, q.z};
-        const auto &U = sinvS.at(q);
         // profiler.start("shrink_prepare_chi0_2d", "Prepare Chi0 2D block for shrink");
         {
             std::map<int,
@@ -2256,7 +2254,7 @@ static void shrink_abfs_chi0(
         }
         // profiler.stop("shrink_prepare_chi0_2d");
         global::profiler.start("shrink_chi0_products", "Distributed chi0 shrink products");
-        projection.apply(U, chi0_block.ptr(), chi0ss_block.ptr(), false);
+        projection.apply(sinvS, q, chi0_block.ptr(), chi0ss_block.ptr(), false);
         global::profiler.stop("shrink_chi0_products");
 
         map<int, map<int, matrix_m<complex<double>>>> chi0s_MNmap;
@@ -2327,7 +2325,7 @@ template <typename Tdata>
 void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  const std::vector<atpair_t> &atpairs_ABF,
                                                  const AtomicBasis &abf_Cs,
-                                                 std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                                                 const AbfTransform &sinvS,
                                                  const BlacsCtxtHandler &blacs_ctxt_h,
                                                  [[maybe_unused]] bool request_gdla,
                                                  [[maybe_unused]] bool use_gpu, bool store_real_gamma)
@@ -2340,7 +2338,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::mpi_comm_global_h.barrier();
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
-    const bool use_shrink_chi = sinvS.size() > 0;
+    const bool use_shrink_chi = !sinvS.empty();
     std::unique_ptr<DistributedAbfProjection> shrink_phase;
     const bool use_delayed_ft_shrink = use_shrink_chi && global::dev_opts.use_delayed_ft_shrink;
 #ifndef LIBRPA_USE_LIBGDLA
@@ -2726,7 +2724,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
             active_blacs_h, abf_Cs.nb_total, atbasis_abf.nb_total,
             use_gpu || global::dev_opts.use_gpu_q_batch);
-        direct_chi0_proj->set_U(sinvS.at(qlist[0]));
+        direct_chi0_proj->set_U(sinvS, qlist[0]);
         direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         const auto &sd = direct_chi0_proj->small();
         for (const auto &freq : tfg.get_freq_nodes())
@@ -4162,34 +4160,8 @@ static typename QMap::const_iterator find_matching_qpoint(
     });
 }
 
-void Chi0::unfold_abfs_Wc(
-    map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-    map<double,
-        atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old> &Wc,
-    const vector<Vector3_Order<double>> &qlist,
-    const AtomicBasis &abf_unfold,
-    const BlacsCtxtHandler &blacs_ctxt_h)
-{
-    for (auto &[freq, Wc_q] : Wc)
-    {
-        (void)freq;
-        unfold_abfs_Wc_q(sinvS, Wc_q, qlist, abf_unfold, blacs_ctxt_h);
-    }
-}
-
 void Chi0::unfold_abfs_Wc_q(
-    map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-    atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
-    const vector<Vector3_Order<double>> &qlist,
-    const AtomicBasis &abf_unfold,
-    const BlacsCtxtHandler &blacs_ctxt_h)
-{
-    std::unique_ptr<DistributedAbfProjection> phase;
-    unfold_abfs_Wc_q(sinvS, Wc_q, qlist, abf_unfold, blacs_ctxt_h, phase);
-}
-
-void Chi0::unfold_abfs_Wc_q(
-    map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+    const AbfTransform &sinvS,
     atom_mapping<std::map<Vector3_Order<double>, matrix_m<complex<double>>>>::pair_t_old &Wc_q,
     const vector<Vector3_Order<double>> &qlist,
     const AtomicBasis &abf_unfold,
@@ -4220,13 +4192,12 @@ void Chi0::unfold_abfs_Wc_q(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.size() == 1 && qlist.size() == 1;
+    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.tiles.size() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
         slot = std::make_unique<DistributedAbfProjection>(
-            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch,
-            reuse ? &sinvS.begin()->second : nullptr);
+            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch);
     auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();
@@ -4268,12 +4239,11 @@ void Chi0::unfold_abfs_Wc_q(
     {
         const auto &q = qlist[iq];
         std::array<double, 3> qa = {q.x, q.y, q.z};
-        const auto sinv_iter = find_matching_qpoint(sinvS, q);
-        if (sinv_iter == sinvS.end())
+        const auto sinv_iter = find_matching_qpoint(sinvS.tiles, q);
+        if (sinv_iter == sinvS.tiles.end())
         {
             throw LIBRPA_RUNTIME_ERROR("Cannot unfold Wc: missing shrink sinvS for q point");
         }
-        const auto &U = sinv_iter->second;
 
         profiler.start("unfold_prepare_Wc_2d", "Prepare Wc 2D block for unfold");
         {
@@ -4333,7 +4303,7 @@ void Chi0::unfold_abfs_Wc_q(
         profiler.stop("unfold_prepare_Wc_2d");
 
         global::profiler.start("unfold_wc_products", "Distributed Wc unfold products");
-        projection.apply(U, Wc_block.ptr(), Wcll_block.ptr(), true);
+        projection.apply(sinvS, sinv_iter->first, Wc_block.ptr(), Wcll_block.ptr(), true);
         global::profiler.stop("unfold_wc_products");
 
         map<int, map<int, matrix_m<complex<double>>>> chi0s_MNmap;

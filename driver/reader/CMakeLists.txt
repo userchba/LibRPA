@@ -13,6 +13,7 @@ add_library(librpa_file_reader STATIC
   reader_basis.cpp
   reader_lri.cpp
   reader_coulomb.cpp
+  reader_sinvs.cpp
   reader_eigenvec.cpp)
 target_link_libraries(librpa_file_reader PUBLIC rpa_lib)
 if(LIBRPA_BUNDLED_ELPA_PROJECT_TARGET)

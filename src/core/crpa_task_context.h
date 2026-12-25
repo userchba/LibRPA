@@ -28,7 +28,7 @@ struct CrpaTaskContext
     ArrayDesc &desc_abf, &desc_abf_shrink;
     std::vector<atpair_t>& atpairs_local;
     Cs_LRI& cs_data;
-    std::map<Vector3_Order<double>, ComplexMatrix>& sinvS;
+    AbfTransform& sinvS;
     atpair_k_cplx_mat_t& vq;
     std::unique_ptr<Chi0>& p_chi0;
     std::function<void(const LibrpaOptions&)> initialize_response;

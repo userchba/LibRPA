@@ -71,7 +71,7 @@ public:
 //! Move an m x n column-major matrix between two grids inside world. A rank
 //! without a part of the source or the destination passes nullptr for that side.
 void redistribute_matrix(int m, int n, const cplxdb *a, const ArrayDesc *desc_a, cplxdb *b,
-                         const ArrayDesc *desc_b, const BlacsCtxtHandler &world);
+                         const ArrayDesc *desc_b, int world_ictxt);
 
 //! Process grids of their own for one k mesh on the ranks of comm. On MPI_COMM_SELF
 //! the local blocks are the complete wave functions.

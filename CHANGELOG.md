@@ -89,6 +89,10 @@
 
 ### Changed
 
+- Distributed the auxiliary basis transformation of `use_shrink_abfs = t`. A rank reads
+  and stores only its block-cyclic tile of `sinvS`, not the complete matrix for every q
+  point. For 144 hBN atoms on 8 nodes with 4 ranks each, it now takes 0.7 GB instead of
+  31 GB on a node. The file formats are unchanged.
 - Restricted real FP64 Wc screening to eligible Gamma-only meshes, including scalar head-only corrections. Every q on a multi-k mesh now uses complex FP64 throughout screening.
 
 - Aligned backend adapters with the released LibDDLA public interfaces and

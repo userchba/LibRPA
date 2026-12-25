@@ -102,8 +102,8 @@ public:
     // SCF mean field. The active path currently uses pbc.kfrac_list directly.
     // std::vector<Vector3_Order<double>> kfrac_headwing_list;
 
-    //! Overlap matrix between normal and shrinked ABFs
-    std::map<Vector3_Order<double>, ComplexMatrix> sinvS;
+    //! Transformation from the normal to the shrinked ABFs, distributed over blacs_h
+    AbfTransform sinvS;
 
     // Input data.
     //! Mean-field starting point

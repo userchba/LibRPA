@@ -2875,7 +2875,7 @@ void test_complex_soc_bubble_matches_lindhard()
         dispatch_upper_triangular_tasks(1, ds.blacs_h.myid, ds.blacs_h.nprows, ds.blacs_h.npcols,
                                         ds.blacs_h.myprow, ds.blacs_h.mypcol);
     const std::vector<atpair_t> pairs(assigned.begin(), assigned.end());
-    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    AbfTransform no_shrink;
     Chi0 chi(ds.mf, ds.basis_wfc, ds.basis_aux, ds.pbc, ds.symmetry_context, ds.tfg,
              ds.scfk_blacs_ctxt, ds.desc_wfc_kb_full, false, false);
     chi.gf_threshold = chi.libri_threshold_C = chi.libri_threshold_G = 0;

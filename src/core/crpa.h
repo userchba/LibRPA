@@ -33,7 +33,7 @@ struct CrpaContext
     const Cs_LRI &coefficients;
     const AtomicBasis &parent_auxiliary_basis;
     const std::vector<atpair_t> &local_atom_pairs;
-    std::map<Vector3_Order<double>, ComplexMatrix> &auxiliary_transform;
+    const AbfTransform &auxiliary_transform;
     const atpair_k_cplx_mat_t &coulomb;
     const BlacsCtxtHandler &blacs;
     const ArrayDesc &active_auxiliary_descriptor;

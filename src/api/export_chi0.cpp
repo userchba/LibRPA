@@ -269,7 +269,7 @@ std::unique_ptr<Chi0> build_chi0_export_object(Dataset &ds, const LibrpaOptions 
     auto chi0_export_object =
         create_ds_chi0(ds, opts, qstar_only, ds.basis_aux, chi0_export_tfg);
     // Full auxiliary basis: C in the full basis, no shrink projector.
-    std::map<Vector3_Order<double>, ComplexMatrix> chi0_export_empty_sinvS;
+    const AbfTransform chi0_export_empty_sinvS;
     global::lib_printf_root(
         "Bare chi0 export (%s): building a separate response in the full auxiliary basis; "
         "the grid printed next belongs to this export build\n",

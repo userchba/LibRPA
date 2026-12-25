@@ -36,9 +36,16 @@ Descriptor complete_descriptor(const BlacsCtxtHandler &world, const int rank, co
 void move_matrix(const int m, const int n, const cplxdb *a, const Descriptor &desc_a, cplxdb *b,
                  const Descriptor &desc_b, const int ictxt)
 {
+    // pgemr2d has buffers of the size of its local parts and can count their bytes in an int.
+    // Move at most 1 GiB of the global matrix at a time.
+    constexpr int max_elements = 1 << 26;
+    const int max_columns = std::max(1, max_elements / std::max(m, 1));
     cplxdb unused_a{}, unused_b{};
-    ScalapackConnector::pgemr2d_f(m, n, a != nullptr ? a : &unused_a, 1, 1, desc_a.data(),
-                                  b != nullptr ? b : &unused_b, 1, 1, desc_b.data(), ictxt);
+    for (int column = 0; column < n; column += max_columns)
+        ScalapackConnector::pgemr2d_f(m, std::min(max_columns, n - column),
+                                      a != nullptr ? a : &unused_a, 1, column + 1, desc_a.data(),
+                                      b != nullptr ? b : &unused_b, 1, column + 1, desc_b.data(),
+                                      ictxt);
 }
 
 bool finite(const cplxdb &value)
@@ -60,9 +67,9 @@ const cplxdb *data(const ComplexMatrix &matrix)
 }  // namespace
 
 void redistribute_matrix(const int m, const int n, const cplxdb *a, const ArrayDesc *desc_a,
-                         cplxdb *b, const ArrayDesc *desc_b, const BlacsCtxtHandler &world)
+                         cplxdb *b, const ArrayDesc *desc_b, const int world_ictxt)
 {
-    move_matrix(m, n, a, descriptor(desc_a, m, n), b, descriptor(desc_b, m, n), world.ictxt);
+    move_matrix(m, n, a, descriptor(desc_a, m, n), b, descriptor(desc_b, m, n), world_ictxt);
 }
 
 StateLayout::StateLayout(const BlacsCtxtHandler &world_in, const KPointBlacsParallelContext &grid_in,

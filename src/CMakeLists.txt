@@ -130,6 +130,7 @@ list(APPEND lib_sources
         api/librpa.cpp
         api/options.cpp
         core/analycont.cpp
+        core/abf_transform.cpp
         core/symmetry_context.cpp
         core/symmetry_spin_kernel.cpp
         core/atomic_basis.cpp

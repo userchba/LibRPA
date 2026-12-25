@@ -168,3 +168,15 @@ foreach(nprocs 1 3)
     COMMAND mpirun -np ${nprocs} $<TARGET_FILE:test_distributed_csr>
       ${CMAKE_CURRENT_BINARY_DIR}/distributed-csr-np${nprocs})
 endforeach()
+
+add_executable(test_reader_sinvs test_reader_sinvs.cpp)
+target_link_libraries(test_reader_sinvs PRIVATE librpa_file_reader)
+target_compile_options(test_reader_sinvs PRIVATE -UNDEBUG)
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(test_reader_sinvs PRIVATE ${math_libs} ${parallel_libs})
+endif()
+foreach(nprocs 1 4)
+  add_test(NAME test_reader_sinvs_np${nprocs}
+    COMMAND mpirun -np ${nprocs} $<TARGET_FILE:test_reader_sinvs>
+      ${CMAKE_CURRENT_BINARY_DIR}/reader-sinvs-np${nprocs})
+endforeach()

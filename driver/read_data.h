@@ -106,9 +106,6 @@ void read_headwing_input(const string &dir_path, bool need_wing,
 
 void read_ri_shrink(const string &dir_path);
 
-size_t read_shrink_sinvS(const string &dir_path, const string &vq_fprefix,
-                         std::map<Vector3_Order<double>, ComplexMatrix> &sinvS);
-
 void read_stru(const std::string &file_path);
 
 void read_bz_sampling(const std::string &file_path);

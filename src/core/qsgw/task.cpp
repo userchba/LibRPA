@@ -798,7 +798,7 @@ void Task::run()
                 Matz block(target ? states.m_loc() : 0, target ? states.n_loc() : 0, MAJOR::COL);
                 redistribute_matrix(n, n, source ? source_vxc.at(spin).at(source_k).ptr() : nullptr,
                                     source ? &source_layout.states : nullptr, block.ptr(),
-                                    target ? &states : nullptr, dataset->blacs_h);
+                                    target ? &states : nullptr, dataset->blacs_h.ictxt);
                 if (!target) continue;
                 if (ibz_->antiunitary[k])
                     for (std::size_t i = 0; i < block.size(); ++i)

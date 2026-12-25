@@ -515,7 +515,7 @@ struct Fixture
     std::unique_ptr<Chi0> chi;
     std::unique_ptr<CorrelatedSubspace> frame;
     std::vector<atpair_t> pairs;
-    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    AbfTransform no_shrink;
     std::array<ComplexMatrix, 2> density{ComplexMatrix(3, 3), ComplexMatrix(3, 3)};
     ComplexMatrix coefficients, coulomb{2, 2};
     std::vector<ComplexMatrix> coefficients_k;
@@ -1617,7 +1617,7 @@ void test_noncollinear_magnetic_crpa()
         dispatch_upper_triangular_tasks(3, ds.blacs_h.myid, ds.blacs_h.nprows, ds.blacs_h.npcols,
                                         ds.blacs_h.myprow, ds.blacs_h.mypcol);
     std::vector<atpair_t> pairs(assigned.begin(), assigned.end());
-    std::map<Vector3_Order<double>, ComplexMatrix> transform;
+    AbfTransform transform;
     Chi0::BandSelection selection(1, std::vector<std::vector<double>>(9, {1, 1, 1, 1, 0, 0}));
     const auto calculate = [&](bool symmetry, bool check_shared = false)
     {

@@ -1576,7 +1576,7 @@ void G0W0::build_spacetime(
     const ArrayDesc &ad_Wc,
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         *Wc_freq_q_atom_pair,
-    std::map<Vector3_Order<double>, ComplexMatrix> *sinvS,
+    const AbfTransform *sinvS,
     const AtomicBasis *basis_aux_compressed,
     const AtomicBasis *basis_aux_unfold,
     const BlacsCtxtHandler *blacs_ctxt_h,
@@ -1738,7 +1738,7 @@ void G0W0::build_spacetime(
         wc_unfold_proj = std::make_unique<DistributedAbfProjection>(
             *active_blacs_ptr, basis_aux_unfold->nb_total, basis_aux_compressed->nb_total,
             use_gpu || global::dev_opts.use_gpu_q_batch);
-        wc_unfold_proj->set_U(sinvS->at(q0));
+        wc_unfold_proj->set_U(*sinvS, q0);
         wc_extract_plan.init(*active_blacs_ptr, wc_unfold_proj->large(), atbasis_abf);
         if (comm_h.is_root())
             global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d groups=%d\n",

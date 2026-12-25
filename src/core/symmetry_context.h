@@ -15,8 +15,10 @@
 
 #include "../math/complexmatrix.h"
 #include "../math/matrix3.h"
+#include "../math/matrix_m.h"
 #include "../math/symmetry.h"
 #include "../math/vector3_order.h"
+#include "../mpi/base_blacs.h"
 #include "atom.h"
 #include "atomic_basis.h"
 #include "geometry.h"
@@ -263,13 +265,6 @@ symmetry_atom_block_matrix_map_t symmetrize_symmetry_ibz_kspace_operator_blocks(
     const std::map<atom_t, size_t>& atom_nabf,
     const std::set<std::pair<atom_t, atom_t>>* target_atom_pairs = nullptr);
 
-// Restore rectangular auxiliary maps using separate left/right shell actions.
-// Existing full-grid coefficients are checked and retained without averaging.
-std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
-    const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
-    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
-    const AtomicBasis& right);
-
 ComplexMatrix rotate_symmetry_kspace_matrix(const SymmetryContext& ctx,
                                           const std::vector<SpeciesBasisLayout>& layouts,
                                           const SymmetryKStarMember& member,
@@ -304,6 +299,13 @@ ComplexMatrix build_symmetry_kspace_operator_transform_matrix(
     const Vector3_Order<double>& k_ibz,
     bool use_time_reversal = false,
     const Vector3_Order<double>* k_bz_target = nullptr);
+
+//! The local column-major tile of the same matrix in a BLACS layout.
+matrix_m<std::complex<double>> build_symmetry_kspace_operator_transform_tile(
+    const SymmetryContext& ctx, const std::vector<SpeciesBasisLayout>& layouts,
+    const SymmetryKStarMember& member, const std::map<atom_t, size_t>& atom_nbasis,
+    const Vector3_Order<double>& k_ibz, bool use_time_reversal,
+    const Vector3_Order<double>* k_bz_target, const ArrayDesc& desc);
 
 /*!
  * @brief Per-atom Bloch gauge phases relating member.k_bz to an equivalent

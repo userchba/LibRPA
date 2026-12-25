@@ -6,6 +6,7 @@
 #include "../math/matrix_m.h"
 #include "../mpi/base_blacs.h"
 #include "../mpi/kpoint_blacs_parallel_context.h"
+#include "abf_transform.h"
 #include "atom.h"
 #include "atomic_basis.h"
 #include "symmetry_context.h"
@@ -143,7 +144,7 @@ public:
         std::map<double,
                  atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
             *Wc_freq_q_atom_pair = nullptr,
-        std::map<Vector3_Order<double>, ComplexMatrix> *sinvS = nullptr,
+        const AbfTransform *sinvS = nullptr,
         const AtomicBasis *basis_aux_compressed = nullptr,
         const AtomicBasis *basis_aux_unfold = nullptr,
         const BlacsCtxtHandler *blacs_ctxt_h = nullptr,

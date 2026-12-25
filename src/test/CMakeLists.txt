@@ -471,6 +471,11 @@ if(LIBRPA_LIBRI_HAS_HARTREE OR LIBRPA_USE_LIBGDLA)
     PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
 endif()
 
+config_test(test_abf_transform 4)
+add_test(NAME test_abf_transform_np1 COMMAND $<TARGET_FILE:test_abf_transform>)
+set_tests_properties(test_abf_transform test_abf_transform_np1
+  PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
+
 config_test(test_native_velocity 4)
 foreach(nprocs 1 6)
   add_test(NAME test_native_velocity_np${nprocs}

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../core/pair_density_vertex.h"
+#include "distributed_transform.h"
 #include "../utils/dev_options.h"
 #include "../utils/profiler.h"
 #include "crpa_atom_block_reference.h"
@@ -892,7 +893,7 @@ void assert_same_site_vertex(const SitePairDensityVertex &a, const SitePairDensi
     }
 }
 
-void test_auxiliary_square_covariance(const MpiCommHandler &comm_h)
+void test_auxiliary_square_covariance(const MpiCommHandler &comm_h, const BlacsCtxtHandler &grid)
 {
     const Complex imaginary{0.0, 1.0};
     const Vector3_Order<double> q{1.0 / 3.0, 0.0, 0.0}, minus_q{-1.0 / 3.0, 0.0, 0.0};
@@ -925,8 +926,7 @@ void test_auxiliary_square_covariance(const MpiCommHandler &comm_h)
     rows(0, 1) = imaginary;
     const auto parent = auxiliary_parent(rows, basis);
     const auto parent_before = parent;
-    const std::map<Vector3_Order<double>, ComplexMatrix> transforms{{q, L}, {minus_q, conj(L)}};
-    const auto transforms_before = transforms;
+    const auto transforms = distribute_transform(grid, {{q, L}, {minus_q, conj(L)}});
     const auto active =
         transform_site_pair_density_vertex_auxiliary_basis(parent, basis, basis, transforms);
     assert(active.site_index == parent.site_index && active.atom_index == parent.atom_index);
@@ -984,15 +984,14 @@ void test_auxiliary_square_covariance(const MpiCommHandler &comm_h)
     assert(close((transpose(probe, true) * Pr * probe)(0, 0), -3.0));
     assert(close((transpose(wrong_probe, true) * Pr * wrong_probe)(0, 0), -19.0));
     assert_same_site_vertex(parent, parent_before);
-    for (const auto &[point, matrix] : transforms)
-        assert_matrix_close(matrix, transforms_before.at(point), 0.0);
     if (comm_h.is_root())
         std::cout << "aux square: d=(0,2i) bare=" << weighted_bare << " total=" << weighted_total
                   << " wrong-adjoint=" << wrong_bare << "," << wrong_total
                   << " probe=-3 wrong-transpose=-19" << std::endl;
 }
 
-void test_auxiliary_rectangular_projection(const MpiCommHandler &comm_h)
+void test_auxiliary_rectangular_projection(const MpiCommHandler &comm_h,
+                                           const BlacsCtxtHandler &grid)
 {
     const Complex imaginary{0.0, 1.0};
     const Vector3_Order<double> q{1.0 / 3.0, 0.0, 0.0}, minus_q{-1.0 / 3.0, 0.0, 0.0};
@@ -1005,7 +1004,8 @@ void test_auxiliary_rectangular_projection(const MpiCommHandler &comm_h)
     rows(0, 1) = 2.0 * imaginary;
     const auto parent = auxiliary_parent(rows, parent_basis);
     const auto active = transform_site_pair_density_vertex_auxiliary_basis(
-        parent, parent_basis, active_basis, {{q, L}, {minus_q, conj(L)}});
+        parent, parent_basis, active_basis,
+        distribute_transform(grid, {{q, L}, {minus_q, conj(L)}}));
     assert(active.q_blocks.at(q).size() == 1 && active.q_blocks.at(q).count(1) == 0);
     assert(close(active.q_blocks.at(q).at(0)(0, 0), -1.0 / std::sqrt(2.0)));
     const auto v = auxiliary_matrix2(2.0, 0.0, 0.0, 3.0);
@@ -1102,7 +1102,7 @@ void test_rectangular_intershell_ordered_pair_contraction(const MpiCommHandler &
     assert_matrix_close(U_reverse_distributed, U_o_ni);
 }
 
-void test_auxiliary_pair_reversal_and_sparse_support()
+void test_auxiliary_pair_reversal_and_sparse_support(const BlacsCtxtHandler &grid)
 {
     const Vector3_Order<double> q{1.0 / 3.0, 0.0, 0.0}, minus_q{-1.0 / 3.0, 0.0, 0.0};
     const AtomicBasis basis(std::vector<std::size_t>{1, 1});
@@ -1111,7 +1111,7 @@ void test_auxiliary_pair_reversal_and_sparse_support()
     for (int ab = 0; ab != 4; ++ab)
         for (int mu = 0; mu != 2; ++mu) rows(ab, mu) = Complex{0.2 + ab + mu, -0.3 + 0.7 * ab - mu};
     const auto parent = auxiliary_parent(rows, basis, 2);
-    const std::map<Vector3_Order<double>, ComplexMatrix> transforms{{q, L}, {minus_q, conj(L)}};
+    const auto transforms = distribute_transform(grid, {{q, L}, {minus_q, conj(L)}});
     const auto active =
         transform_site_pair_density_vertex_auxiliary_basis(parent, basis, basis, transforms);
     for (int a = 0; a != 2; ++a)
@@ -1125,7 +1125,7 @@ void test_auxiliary_pair_reversal_and_sparse_support()
     sparse.q_blocks.at(q).erase(0);
     const auto sparse_before = sparse;
     auto extra = transforms;
-    extra[{0.0, 0.0, 0.0}] = ComplexMatrix();  // Extra q keys are not required.
+    extra.tiles[{0.0, 0.0, 0.0}] = Matz();  // Extra q keys are not required.
     const auto sparse_active =
         transform_site_pair_density_vertex_auxiliary_basis(sparse, basis, basis, extra);
     assert(sparse_active.q_blocks.at(q).size() == 2);
@@ -1266,6 +1266,9 @@ int main(int argc, char **argv)
     cpu_grid->init_ddla_handle(ddla::DdlaBackend::CPU);
     mixed_modes.push_back(true);
 #endif
+    BlacsCtxtHandler grid(MPI_COMM_WORLD);
+    grid.init();
+    grid.set_square_grid();
     for (const bool mixed : mixed_modes)
     {
         global::dev_opts.use_mixed_type_ddla = mixed;
@@ -1287,10 +1290,10 @@ int main(int argc, char **argv)
         test_fourier_contraction_matches_real_space_convolution();
         test_distributed_contraction_ownership(comm_h);
         test_analytic_cross_end_complex_phase();
-        test_auxiliary_square_covariance(comm_h);
-        test_auxiliary_rectangular_projection(comm_h);
+        test_auxiliary_square_covariance(comm_h, grid);
+        test_auxiliary_rectangular_projection(comm_h, grid);
         test_rectangular_intershell_ordered_pair_contraction(comm_h);
-        test_auxiliary_pair_reversal_and_sparse_support();
+        test_auxiliary_pair_reversal_and_sparse_support(grid);
 #ifdef LIBRPA_USE_LIBRI
         test_production_wrapper_mpi(comm_h);
         test_s_aware_non_even_wrapper(comm_h);
@@ -1299,6 +1302,7 @@ int main(int argc, char **argv)
     }
     global::dev_opts.use_mixed_type_ddla = saved_mixed;
     cpu_grid.reset();
+    grid.exit();
 
     if (comm_h.is_root()) std::cout << "PairDensityVertex tests passed\n";
     MPI_Finalize();
