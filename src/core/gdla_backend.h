@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -91,6 +92,48 @@ template <typename Solver>
 GdlaChi0Dispatch gdla_chi0_dispatch(const Solver &, long)
 {
     return {"unavailable", "unavailable"};
+}
+
+// Upper Gamma chi0 atom blocks, left on the rank that computed them. False if
+// the package or the layout has no such result: call cal_chi0s() instead.
+template <typename Solver>
+auto gdla_chi0_local_upper(Solver &solver, int) -> decltype(solver.try_cal_chi0s_local_upper())
+{
+    return solver.try_cal_chi0s_local_upper();
+}
+
+template <typename Solver>
+bool gdla_chi0_local_upper(Solver &, long)
+{
+    return false;
+}
+
+// Rank contributions of the row and column atoms of W in the superatom layout,
+// empty if W has the ordinary atom-pair owners. Call after set_Cs.
+template <typename Solver>
+auto gdla_w_axes(const Solver &solver, int) -> decltype(solver.superatom_w_axes())
+{
+    return solver.superatom_w_axes();
+}
+
+template <typename Solver>
+std::map<int, std::array<int, 2>> gdla_w_axes(const Solver &, long)
+{
+    return {};
+}
+
+// Set W blocks that are already on the owners given by gdla_w_axes.
+template <typename Solver, typename Blocks>
+auto gdla_set_local_w(Solver &solver, const Blocks &blocks, double threshold, int)
+    -> decltype(solver.set_local_superatom_Ws(blocks, threshold))
+{
+    solver.set_local_superatom_Ws(blocks, threshold);
+}
+
+template <typename Solver, typename Blocks>
+void gdla_set_local_w(Solver &solver, const Blocks &blocks, double threshold, long)
+{
+    solver.set_Ws(blocks, threshold);
 }
 
 }  // namespace librpa_int

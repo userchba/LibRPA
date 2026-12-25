@@ -2846,7 +2846,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
+                    bool local_upper = false;
+#ifdef LIBRPA_USE_LIBGDLA
+                    // The 2D scatter takes the upper atom blocks from any rank.
+                    if (use_direct_2d_shrink_chi0 && gdla_rpa)
+                        local_upper = gdla_chi0_local_upper(*gdla_rpa, 0);
+#endif
+                    if (!local_upper) with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
 #ifdef LIBRPA_USE_LIBGDLA
 #if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)

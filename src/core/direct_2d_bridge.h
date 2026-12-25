@@ -366,11 +366,13 @@ struct BlacsToGdlaWPlan
     };
     struct RecvTile
     {
-        int I, J, r_off, c_off, r_len, c_len;
-        std::size_t val_off;
+        int J, r_off, c_off, r_len, c_len;
+        std::size_t val_off, pair_slot;
     };
 
     int nprows = 0, npcols = 0, nprocs = 0, myid = 0, natom = 0;
+    // Rank contributions of the row and column atom (gdla_w_axes). Empty: cyclic owners.
+    std::map<int, std::array<int, 2>> w_axes;
     std::vector<int> pnum;
     std::vector<AbfRun> local_row_runs, local_col_runs;
     std::vector<int> atom_nb;
@@ -397,11 +399,13 @@ struct BlacsToGdlaWPlan
         for (int a = 0; a < natom; ++a) atom_nb[a] = as_int(basis[a]);
         local_row_runs = abf_runs(desc.m_loc(), basis, [&](int i) { return desc.indx_l2g_r(i); });
         local_col_runs = abf_runs(desc.n_loc(), basis, [&](int j) { return desc.indx_l2g_c(j); });
+        w_axes.clear();
         plan_ready = false;
     }
 
     int owner(int I, int J) const
     {
+        if (!w_axes.empty()) return w_axes.at(I)[0] + w_axes.at(J)[1];
         return pnum[(I % nprows) * npcols + (J % npcols)];
     }
 
@@ -475,6 +479,9 @@ struct BlacsToGdlaWPlan
 
         const std::size_t n_recv = tot_rh / 6;
         recv_tiles.resize(n_recv);
+        // Allocate metadata only for pairs received by this rank.
+        owned_pairs.clear();
+        std::map<std::pair<int, int>, std::size_t> slots;
         std::size_t off = 0;
         for (std::size_t t = 0; t < n_recv; ++t)
         {
@@ -484,15 +491,11 @@ struct BlacsToGdlaWPlan
             const int c_off = flat_rh[6 * t + 3];
             const int r_len = flat_rh[6 * t + 4];
             const int c_len = flat_rh[6 * t + 5];
-            recv_tiles[t] = {I, J, r_off, c_off, r_len, c_len, off};
+            const auto slot = slots.emplace(std::make_pair(I, J), owned_pairs.size());
+            if (slot.second) owned_pairs.emplace_back(I, J);
+            recv_tiles[t] = {J, r_off, c_off, r_len, c_len, off, slot.first->second};
             off += std::size_t(r_len) * c_len;
         }
-
-        owned_pairs.clear();
-        for (int I = 0; I < natom; ++I)
-            for (int J = 0; J < natom; ++J)
-                if (owner(I, J) == myid)
-                    owned_pairs.emplace_back(I, J);
 
         plan_ready = true;
     }
@@ -533,7 +536,8 @@ struct BlacsToGdlaWPlan
         // Step 3: Allocate owned RI::Tensor<double> blocks
         std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>> out;
         const std::array<int, 3> R0{0, 0, 0};
-        std::vector<double *> pair_ptrs(std::size_t(natom) * natom, nullptr);
+        std::vector<double *> pair_ptrs;
+        pair_ptrs.reserve(owned_pairs.size());
         for (const auto &[I, J] : owned_pairs)
         {
             const auto nI = static_cast<std::size_t>(atom_nb[I]);
@@ -541,7 +545,7 @@ struct BlacsToGdlaWPlan
             auto data = std::make_shared<std::valarray<double>>(0.0, nI * nJ);
             double *raw = &((*data)[0]);
             out[I][{J, R0}] = RI::Tensor<double>({nI, nJ}, std::move(data));
-            pair_ptrs[std::size_t(I) * natom + J] = raw;
+            pair_ptrs.push_back(raw);
         }
 
         // Step 4: OpenMP-parallel L1-cache transpose from col-major tile -> row-major RI::Tensor
@@ -552,7 +556,7 @@ struct BlacsToGdlaWPlan
             const auto &rt = recv_tiles[t];
             const int stride = atom_nb[rt.J];
             const double *src = flat_rv.data() + rt.val_off;
-            double *dst = pair_ptrs[std::size_t(rt.I) * natom + rt.J];
+            double *dst = pair_ptrs[rt.pair_slot];
             for (int j = 0; j < rt.c_len; ++j)
             {
                 const double *col_src = src + std::size_t(j) * rt.r_len;

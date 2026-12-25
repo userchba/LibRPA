@@ -2014,6 +2014,12 @@ void G0W0::build_spacetime(
                 configure_gdla_cpu_panels(*gw_gdla, 0);
             gw_gdla->set_parallel(active_comm, atoms_pos, pbc.latvec_array, pbc.period_array);
             gw_gdla->set_Cs(use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri, this->libri_threshold_C);
+            if (use_direct_2d_shrink_wc && !use_input_sigc_symmetry)
+            {
+                wc_extract_plan.w_axes = gdla_w_axes(*gw_gdla, 0);
+                if (!wc_extract_plan.w_axes.empty())
+                    printf_comm_root(comm_h, "LibGDLA Wc routed directly to superatom owners\n");
+            }
             printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks, groups=%d)\n",
                              periodic_gdla ? "periodic" : "Gamma",
                              gdla_contraction_device(use_gpu), active_nprocs,
@@ -2254,7 +2260,10 @@ void G0W0::build_spacetime(
             profiler.stop("direct_wc_unfold_stream");
             for (const auto &w : Wc_libri_tau) n_obj_wc_libri += w.second.size();
 #ifdef LIBRPA_USE_LIBGDLA
-            gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
+            if (wc_extract_plan.w_axes.empty())
+                gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
+            else
+                gdla_set_local_w(*gw_gdla, Wc_libri_tau, this->libri_threshold_Wc, 0);
 #endif
         }
         else
