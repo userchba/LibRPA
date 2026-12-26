@@ -1,6 +1,7 @@
 #include "abf_transform.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cmath>
 #include <set>
@@ -19,7 +20,12 @@ AbfTransform::AbfTransform(const BlacsCtxtHandler &grid, const int n_compressed,
     : desc(grid)
 {
     // One block size for both axes, so that products with square matrices need no copy.
-    const int block = get_capped_blacs_block_size(n_compressed, 2048, grid);
+    int target_block = 512;
+    if (const char *env = std::getenv("LIBRPA_ABF_BLOCK")) {
+        int v = std::atoi(env);
+        if (v >= 32 && v <= 4096) target_block = v;
+    }
+    const int block = get_capped_blacs_block_size(n_compressed, target_block, grid);
     desc.init(n_compressed, n_full, block, block, 0, 0);
 }
 
