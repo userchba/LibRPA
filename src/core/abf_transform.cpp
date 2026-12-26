@@ -20,7 +20,7 @@ AbfTransform::AbfTransform(const BlacsCtxtHandler &grid, const int n_compressed,
     : desc(grid)
 {
     // One block size for both axes, so that products with square matrices need no copy.
-    int target_block = 512;
+    int target_block = 128;
     if (const char *env = std::getenv("LIBRPA_ABF_BLOCK")) {
         int v = std::atoi(env);
         if (v >= 32 && v <= 4096) target_block = v;
