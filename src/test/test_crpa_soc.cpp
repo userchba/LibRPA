@@ -1376,6 +1376,42 @@ void test_magnetic_qstar_screening()
     if (retained_ibz.get_n_kpoints() != 3 || reduced_pbc.kfrac_list.size() != 3)
         throw std::runtime_error("covariance validation changed the live IBZ grid");
 
+    // Every rank gets only its blocks of the expanded states, also if the source is
+    // complete on all ranks or on one rank.
+    const auto complete = expand_symmetry_meanfield(ibz_grids.layout(), retained_ibz,
+                                                    full_grids.layout(), f.ds.basis_wfc,
+                                                    reduced_pbc, ctx)
+                              .meanfield;
+    const StateGrids full_world(MPI_COMM_WORLD, 4, 3, 4), ibz_world(MPI_COMM_WORLD, 3, 3, 4);
+    const auto full_layout = full_world.layout(), ibz_layout = ibz_world.layout();
+    for (const bool one_owner : {false, true})
+    {
+        auto source = retained_ibz;
+        if (one_owner && !ibz_layout.comm().is_root()) source.get_eigenvectors().clear();
+        const auto expanded =
+            expand_symmetry_meanfield(ibz_layout, distribute_meanfield(ibz_layout, source),
+                                      full_layout, f.ds.basis_wfc, reduced_pbc, ctx)
+                .meanfield;
+        full_layout.check(expanded, "Distributed IBZ expansion");
+        if (expanded.get_iks_local() != full_world.grid.kpoints_local())
+            throw std::runtime_error("IBZ expansion stored a k point of another group");
+        double error = 0;
+        for (int component = 0; component < 2; ++component)
+            for (int k = 0; k < 4; ++k)
+            {
+                const Matz gathered = full_layout.gather(expanded, 0, component, k);
+                if (!full_layout.comm().is_root()) continue;
+                const auto& expected = *complete.find_wfc(0, component, k);
+                for (int band = 0; band < 4; ++band)
+                    for (int ao = 0; ao < 3; ++ao)
+                        error = std::max(error,
+                                         std::abs(gathered(ao, band) - expected(band, ao)));
+            }
+        full_layout.comm().bcast(&error, 1, 0);
+        if (!(error < 1e-13))
+            throw std::runtime_error("distributed and complete IBZ expansions differ");
+    }
+
     // A deliberately star-dependent KS selector must fail on every MPI rank,
     // without silently replacing the original transition model.
     auto invalid = f.selection();

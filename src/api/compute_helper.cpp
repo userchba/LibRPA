@@ -14,7 +14,6 @@
 #include "../core/dielecmodel.h"
 #include "../core/epsilon.h"
 #include "../core/meanfield_mpi.h"
-#include "../math/utils_matrix_mpi.h"
 #include "../core/native_velocity.h"
 #include "../mpi/collective_stage.h"
 #include "dataset_helper.h"
@@ -301,59 +300,28 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
     // eigenframe to the full mesh first, exactly as QSGW does for its reference
     // state, then differentiate H/S/r in that full frame. No eigenproblem is
     // solved, and the caller keeps its own IBZ mean field for P0 and W.
-    // TODO(memory): the expanded full-grid wavefunctions are still replicated on
-    // every rank. Expand them on the k-group grids to remove that copy.
     MeanField headwing_meanfield;
     PeriodicBoundaryData headwing_pbc;
     bool use_full_bz_frame = false;
     if (symmetry != nullptr)
     {
-        MeanField replicated = ds->mf;
-        // The expansion needs complete AO x band blocks; a k-point-parallel
-        // layout can split them across the ranks of a k group.
-        if (ds->eigvecs_kpara_2d_ready())
+        const int n_aos = ds->mf.get_n_aos(), n_states = ds->mf.get_n_states();
+        const int n_full = ds->pbc.get_n_cells_bvk();
+        const auto full =
+            ds->headwing_full_bz_grids.emplace(comm.comm, n_full, n_aos, n_states).layout();
+        const auto expand = [&](const StateLayout &layout, const MeanField &source)
         {
-            int failed = 0;
-            try
-            {
-                redistribute_meanfield_eigvecs_kblacs(replicated, ds->scfk_blacs_ctxt,
-                                                      ds->desc_wfc_kb, ds->desc_wfc_kb_full,
-                                                      "native head/wing");
-            }
-            catch (const std::exception &)
-            {
-                failed = 1;
-            }
-            // Each k-group reports on its own communicator; agree on the whole
-            // handler before any rank enters the next collective.
-            int any_failed = 0;
-            comm.allreduce(&failed, &any_failed, 1, MPI_MAX);
-            if (any_failed)
-                throw LIBRPA_RUNTIME_ERROR(
-                    "Native head/wing cannot replicate the split k-point-parallel "
-                    "wave-function blocks");
+            headwing_meanfield = expand_symmetry_meanfield(layout, source, full, ds->basis_wfc,
+                                                           ds->pbc, *symmetry)
+                                     .meanfield;
+        };
+        if (ds->eigvecs_kpara_2d_ready())
+            expand(StateLayout(ds->blacs_h, ds->scfk_blacs_ctxt, ds->desc_wfc_kb), ds->mf);
+        else
+        {
+            const StateGrids ibz(comm.comm, ds->mf.get_n_kpoints(), n_aos, n_states);
+            expand(ibz.layout(), distribute_meanfield(ibz.layout(), ds->mf));
         }
-        for (int ispin = 0; ispin < replicated.get_n_spins(); ++ispin)
-            for (int ispinor = 0; ispinor < replicated.get_n_spinor(); ++ispinor)
-                for (int ik = 0; ik < replicated.get_n_kpoints(); ++ik)
-                {
-                    auto *local = replicated.find_wfc(ispin, ispinor, ik);
-                    const bool complete = local != nullptr &&
-                                          local->nr == replicated.get_n_states() &&
-                                          local->nc == replicated.get_n_aos();
-                    const int owner = find_mpi_owner_rank(complete, comm.comm);
-                    if (owner < 0)
-                        throw LIBRPA_RUNTIME_ERROR(
-                            "Native IBZ expansion is missing a complete source WFC block");
-                    auto &block = replicated.get_eigenvectors()[ispin][ispinor][ik];
-                    broadcast_ComplexMatrix(block, owner, comm.comm);
-                }
-        const int n_aos = replicated.get_n_aos(), n_states = replicated.get_n_states();
-        const StateGrids ibz(MPI_COMM_SELF, replicated.get_n_kpoints(), n_aos, n_states);
-        const StateGrids full(MPI_COMM_SELF, ds->pbc.get_n_cells_bvk(), n_aos, n_states);
-        const auto expanded = expand_symmetry_meanfield(
-            ibz.layout(), replicated, full.layout(), ds->basis_wfc, ds->pbc, *symmetry);
-        headwing_meanfield = expanded.meanfield;
         headwing_pbc = ds->pbc;
         headwing_pbc.klist = headwing_pbc.klist_full;
         headwing_pbc.kfrac_list = headwing_pbc.kfrac_list_full;
@@ -372,20 +340,28 @@ void librpa_prepare_native_velocity_distributed(LibrpaHandler *h, const LibrpaOp
                 "no eigenproblem solved\n",
                 ds->mf.get_n_kpoints(), headwing_meanfield.get_n_kpoints());
     }
-    // Head and wing use the k-group grids only with k-point-parallel wave functions.
-    const bool kpoint_groups =
-        !use_full_bz_frame &&
-        (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || ds->eigvecs_kpara_2d_ready());
+    // Head and wing use the k-group grids of their wave functions. Complete wave
+    // functions of an input on the full mesh need the world grid.
+    const KPointBlacsParallelContext *kpoint_groups = nullptr;
+    const ArrayDesc *desc_wfc = nullptr;
+    if (use_full_bz_frame)
+    {
+        kpoint_groups = &ds->headwing_full_bz_grids->grid;
+        desc_wfc = &ds->headwing_full_bz_grids->wfc;
+    }
+    else if (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || ds->eigvecs_kpara_2d_ready())
+    {
+        kpoint_groups = &ds->scfk_blacs_ctxt;
+        desc_wfc = &ds->desc_wfc_kb;
+    }
     // The world grid selects the backend of the products.
     initialize_ds_global_ddla(*ds, opts);
     global::profiler.start("native_velocity", "Native velocity matrix");
-    if (kpoint_groups) ds->redistribute_eigvecs_kpara_2d();
+    if (kpoint_groups && !use_full_bz_frame) ds->redistribute_eigvecs_kpara_2d();
     auto result = build_native_velocity(
         use_full_bz_frame ? headwing_meanfield : ds->mf,
-        use_full_bz_frame ? headwing_pbc : ds->pbc, comm, ds->blacs_h,
-        kpoint_groups ? &ds->scfk_blacs_ctxt : nullptr,
-        kpoint_groups ? &ds->desc_wfc_kb : nullptr, *local_input,
-        global::should_output(LIBRPA_VERBOSE_DEBUG));
+        use_full_bz_frame ? headwing_pbc : ds->pbc, comm, ds->blacs_h, kpoint_groups, desc_wfc,
+        *local_input, global::should_output(LIBRPA_VERBOSE_DEBUG));
     ds->native_velocity = std::move(result.velocity);
     global::profiler.stop("native_velocity");
     if (use_full_bz_frame)

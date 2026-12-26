@@ -42,7 +42,8 @@
   reads its share of the H(R), S(R) and r(R) nonzeros, the projection uses
   block-cyclic matrices, and only the band pairs of the head and wing are stored.
   Added `librpa_prepare_native_velocity_distributed` for callers whose operators
-  are already distributed.
+  are already distributed. For a symmetry-reduced k grid, the wave functions of the
+  full mesh are distributed too.
 - Distributed the head/wing velocity from files (`option_velocity = pyatb`, FHI-aims
   momentum matrices, cRPA) and from the public setters: every rank reads and keeps only
   its own band pairs. `LibrpaOpticalResult.velocity_ri` is now always null. The

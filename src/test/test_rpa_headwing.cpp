@@ -4598,6 +4598,7 @@ void test_velocity_setters_invalidate_native_headwing_frame()
     const auto ds = librpa_int::api::get_dataset_instance(handler);
     const auto seed = [&]()
     {
+        ds->headwing_full_bz_grids.emplace(MPI_COMM_WORLD, 1, 2, 2);
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
         ds->native_velocity.blocks.resize(1);
@@ -4606,8 +4607,8 @@ void test_velocity_setters_invalidate_native_headwing_frame()
     };
     const auto check_cleared = [&](const char *label)
     {
-        if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            ds->native_velocity.native)
+        if (ds->headwing_full_bz_ready || ds->headwing_full_bz_grids ||
+            ds->headwing_full_bz_mf.initialized() || ds->native_velocity.native)
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -4638,6 +4639,7 @@ void test_input_setters_invalidate_native_headwing_frame()
     const auto ds = librpa_int::api::get_dataset_instance(handler);
     const auto seed = [&]()
     {
+        ds->headwing_full_bz_grids.emplace(MPI_COMM_WORLD, 1, 2, 2);
         ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
         ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
         ds->native_velocity.blocks.resize(1);
@@ -4646,8 +4648,8 @@ void test_input_setters_invalidate_native_headwing_frame()
     };
     const auto check_cleared = [&](const char *label)
     {
-        if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-            ds->native_velocity.native)
+        if (ds->headwing_full_bz_ready || ds->headwing_full_bz_grids ||
+            ds->headwing_full_bz_mf.initialized() || ds->native_velocity.native)
             throw std::runtime_error(std::string(label) +
                                      " left the native head/wing frame behind");
     };
@@ -4681,6 +4683,7 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
 {
     librpa::Handler handler(MPI_COMM_WORLD);
     const auto ds = librpa_int::api::get_dataset_instance(handler);
+    ds->headwing_full_bz_grids.emplace(MPI_COMM_WORLD, 1, 2, 2);
     ds->headwing_full_bz_mf = MeanField(1, 1, 2, 2);
     ds->headwing_full_bz_pbc = PeriodicBoundaryData{};
     ds->native_velocity.blocks.resize(1);
@@ -4701,8 +4704,8 @@ void test_qsgw_task_creation_drops_native_headwing_frame()
     }
     if (!rejected_incomplete_controls)
         throw std::runtime_error("librpa_create_qsgw_task accepted missing controls");
-    if (ds->headwing_full_bz_ready || ds->headwing_full_bz_mf.initialized() ||
-        ds->native_velocity.native)
+    if (ds->headwing_full_bz_ready || ds->headwing_full_bz_grids ||
+        ds->headwing_full_bz_mf.initialized() || ds->native_velocity.native)
         throw std::runtime_error("librpa_create_qsgw_task kept the native head/wing frame");
 }
 

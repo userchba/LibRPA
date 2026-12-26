@@ -82,6 +82,9 @@ public:
         set(ns, nk, nb, nao, 1, st_ib, nb_local, st_iao, nao_local);
     }
     MeanField(const MeanField&) = default;
+    MeanField(MeanField&&) = default;
+    MeanField& operator=(const MeanField&) = default;
+    MeanField& operator=(MeanField&&) = default;
     bool initialized() const { return n_spins > 0 && n_kpoints > 0 && n_states > 0 && n_aos > 0; }
     inline int get_n_bands() const { return n_states; }
     inline int get_n_states() const { return n_states; } // alias

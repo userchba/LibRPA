@@ -323,6 +323,36 @@ void drop_duplicate_eigenvectors(MeanField &mf, const MpiCommHandler &comm)
         }
 }
 
+MeanField distribute_meanfield(const StateLayout &layout, const MeanField &mf)
+{
+    const int n = mf.get_n_states(), nao = mf.get_n_aos();
+    MeanField result(mf.get_n_spins(), mf.get_n_kpoints(), n, nao, mf.get_n_spinor());
+    result.get_efermi() = mf.get_efermi();
+    result.get_eigenvals() = mf.get_eigenvals();
+    result.get_weight() = mf.get_weight();
+    for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+        for (int component = 0; component < mf.get_n_spinor(); ++component)
+            for (int k = 0; k < mf.get_n_kpoints(); ++k)
+            {
+                const auto *full = mf.find_wfc(spin, component, k);
+                const bool complete = full != nullptr && full->nr == n && full->nc == nao;
+                const int owner = find_mpi_owner_rank(complete, layout.comm().comm);
+                if (owner < 0)
+                    throw LIBRPA_RUNTIME_ERROR("no rank has the complete wave function: spin " +
+                                               std::to_string(spin) + " spinor " +
+                                               std::to_string(component) + " k " +
+                                               std::to_string(k));
+                ComplexMatrix local;
+                const bool owns_k = layout.grid.owns_kpoint(k);
+                if (owns_k) local.create(layout.wfc.n_loc(), layout.wfc.m_loc());
+                layout.scatter(owner == layout.comm().myid ? full->c : nullptr, owner, local.c,
+                               layout.wfc, k);
+                if (owns_k)
+                    result.get_eigenvectors()[spin][component][k] = std::move(local);
+            }
+    return result;
+}
+
 void redistribute_meanfield_eigvecs_kblacs(
     MeanField &mf, const KPointBlacsParallelContext &kblacs_ctxt,
     const ArrayDesc &desc_wfc_src, const ArrayDesc &desc_wfc_dst,

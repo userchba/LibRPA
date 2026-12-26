@@ -62,6 +62,10 @@ constexpr int wfc_gemm_block_size_opt = 128;
 //! lowest rank.
 void drop_duplicate_eigenvectors(MeanField &mf, const MpiCommHandler &comm);
 
+//! mf with the wave functions in the blocks of layout. Each wave function of mf is
+//! complete on one or more ranks. Collective in the world grid of layout.
+MeanField distribute_meanfield(const StateLayout &layout, const MeanField &mf);
+
 //! Redistribute every locally owned k-point wave function from one k-BLACS
 //! layout to another and replace MeanField::wfc with the destination blocks.
 void redistribute_meanfield_eigvecs_kblacs(

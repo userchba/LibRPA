@@ -634,6 +634,7 @@ void Dataset::invalidate_native_headwing_frame()
     headwing_full_bz_mf = MeanField{};
     headwing_full_bz_pbc = PeriodicBoundaryData{};
     if (native_velocity.native) native_velocity = DistributedVelocity{};
+    headwing_full_bz_grids.reset();
     headwing_full_bz_ready = false;
 }
 

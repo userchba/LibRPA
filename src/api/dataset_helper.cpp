@@ -439,21 +439,23 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
 
     const auto &freqs = ds.tfg.get_freq_nodes();
     const bool use_kpara_eigvec = opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON;
-    const ArrayDesc &desc_scf_wfc =
-        ds.eigvecs_kpara_2d_ready() ? ds.desc_wfc_kb : ds.desc_wfc_kb_full;
     const auto &headwing_pbc = use_full_bz_frame ? ds.headwing_full_bz_pbc : ds.pbc;
-    // The full-BZ frame is a plain mesh with no k-point-parallel distribution, so
-    // the SCF k-BLACS context does not describe it.
-    const bool headwing_kpara = use_full_bz_frame ? false : use_kpara_eigvec;
-    const auto *kpoint_groups = headwing_kpara ? &ds.scfk_blacs_ctxt : nullptr;
-    const auto &grid = headwing_kpara ? ds.scfk_blacs_ctxt.blacs_h : ds.blacs_h;
+    // The full-BZ frame always has distributed wave functions, on its own k groups.
+    const bool headwing_kpara = use_full_bz_frame || use_kpara_eigvec;
+    const auto &headwing_groups =
+        use_full_bz_frame ? ds.headwing_full_bz_grids->grid : ds.scfk_blacs_ctxt;
+    const ArrayDesc &desc_wfc = use_full_bz_frame            ? ds.headwing_full_bz_grids->wfc
+                                : ds.eigvecs_kpara_2d_ready() ? ds.desc_wfc_kb
+                                                              : ds.desc_wfc_kb_full;
+    const auto *kpoint_groups = headwing_kpara ? &headwing_groups : nullptr;
+    const auto &grid = headwing_kpara ? headwing_groups.blacs_h : ds.blacs_h;
     if (ds.native_velocity.pairs.ictxt() != grid.ictxt)
         ds.native_velocity = redistribute_velocity(ds.native_velocity, ds.blacs_h, kpoint_groups);
     auto optical = std::make_unique<diele_func>(
         mf, velocity_matrix_t{}, headwing_kfrac,
         ds.basis_wfc, headwing_basis_aux, freqs, mf.get_n_aos(), mf.get_n_states(),
         mf.get_n_spins(), headwing_basis_aux.nb_total, headwing_pbc, ds.comm_h, ds.blacs_h,
-        headwing_kpara, use_full_bz_frame ? nullptr : &ds.scfk_blacs_ctxt, &desc_scf_wfc);
+        headwing_kpara, &headwing_groups, &desc_wfc);
     optical->set_distributed_velocity(ds.native_velocity);
     optical->use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
     optical->use_soc = mf.get_n_spinor() > 1;

@@ -195,8 +195,9 @@ an equal share of the nonzeros, and the operators stay sparse. The Bloch sums an
 projection use block-cyclic matrices, on the k-point group grids with
 `use_kpara_scf_eigvec = true` and on the grid of all ranks otherwise. Only the pairs of
 a possibly occupied lower band and an upper band are kept, on the rank that evaluates
-their wing contribution, so no rank holds a complete velocity matrix. On a
-symmetry-reduced grid, the wavefunctions of the expanded mesh are still replicated.
+their wing contribution, so no rank holds a complete velocity matrix. For a
+symmetry-reduced grid, the wavefunctions of the expanded mesh, the velocity, head and
+wing always use k-point groups of the full mesh.
 
 The calculation checks the metric residual against 1e-6, Hamiltonian frame and
 Hermiticity residuals against 1e-4 eV, and the imaginary velocity diagonal against

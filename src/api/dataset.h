@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 #include "../core/atom.h"
@@ -15,6 +16,7 @@
 #include "../core/meanfield.h"
 #include "../core/pbc.h"
 #include "../core/ri.h"
+#include "../core/state_layout.h"
 #include "../core/timefreq.h"
 #include "../math/matrix_m.h"
 #include "../math/symmetry.h"
@@ -115,7 +117,9 @@ public:
     //! Full-BZ eigenframe for analytic head/wing when the SCF grid is
     //! symmetry-reduced. Native velocity expands the IBZ states first and then
     //! differentiates H/S/r in that frame, so head/wing run on a plain full-BZ
-    //! mesh instead of the k-star reconstruction path.
+    //! mesh instead of the k-star reconstruction path. The wave functions, the
+    //! velocity and the optical object use the process grids of the full mesh.
+    std::optional<StateGrids> headwing_full_bz_grids;
     MeanField headwing_full_bz_mf;
     PeriodicBoundaryData headwing_full_bz_pbc;
     bool headwing_full_bz_ready = false;
