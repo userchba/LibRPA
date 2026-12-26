@@ -2,6 +2,12 @@
 
 #include <memory.h>
 
+#include <algorithm>
+#include <array>
+#include <vector>
+
+#include "../utils/error.h"
+
 // #include "../math/utils_matrix_mpi.h"
 // #include "../math/matrix.h"
 // #include "../mpi/global_mpi.h"
@@ -83,6 +89,35 @@ size_t Cs_LRI::n_data_bytes() const
         }
     }
     return nb;
+}
+
+void require_libri_coefficients(const Cs_LRI &Cs, const MpiCommHandler &comm,
+                                const std::string &user)
+{
+    using Key = std::array<int, 5>;
+    std::vector<Key> keys;
+    for (const auto &[I, blocks] : Cs.data_libri)
+        for (const auto &[JR, tensor] : blocks)
+            keys.push_back({I, JR.first, JR.second[0], JR.second[1], JR.second[2]});
+
+    const int n_local = static_cast<int>(keys.size() * 5);
+    std::vector<int> counts(comm.nprocs), displs(comm.nprocs + 1, 0);
+    MPI_Gather(&n_local, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, comm.comm);
+    for (int rank = 0; rank < comm.nprocs; ++rank) displs[rank + 1] = displs[rank] + counts[rank];
+    std::vector<Key> all(displs.back() / 5);
+    MPI_Gatherv(keys.data(), n_local, MPI_INT, all.data(), counts.data(), displs.data(), MPI_INT, 0,
+                comm.comm);
+    std::sort(all.begin(), all.end());
+
+    const int local[2] = {!Cs.data_IJR.empty(),
+                          std::adjacent_find(all.begin(), all.end()) != all.end()};
+    int failed[2];
+    comm.allreduce(local, failed, 2, MPI_MAX);
+    if (failed[0])
+        throw LIBRPA_RUNTIME_ERROR(user +
+                                   " needs RI coefficients set with parallel_routing = libri or auto");
+    if (failed[1])
+        throw LIBRPA_RUNTIME_ERROR(user + " needs each RI coefficient block on one rank only");
 }
 
 // Cs_LRI Cs_data;

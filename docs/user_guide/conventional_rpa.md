@@ -64,8 +64,7 @@ There is no separate ScaLAPACK enable/disable switch.
 - Supply the eigenvectors of all k points of the full SCF mesh. The mesh must
   contain -k for each k. The order of the k points can be arbitrary.
 - Use scalar or collinear-spin wave functions.
-- Keep `use_kpara_scf_eigvec`, `use_symmetry_rpa` and `use_shrink_abfs` at their
-  default value, `false`.
+- Do not switch on `use_kpara_scf_eigvec`, `use_symmetry_rpa` or `use_shrink_abfs`.
 - Use grids with strictly positive frequencies.
 
 `n_bands_chi0` and `n_bands_exclude_chi0` apply to both bands of a transition.

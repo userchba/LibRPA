@@ -163,7 +163,6 @@ g0w0_fn_sr = OUT.ABACUS/data-SR-sparse_SPIN0.csr
 g0w0_fn_rr = OUT.ABACUS/data-rR-sparse.csr
 g0w0_hr_unit = Ry
 g0w0_rr_unit = Bohr
-use_kpara_scf_eigvec = false
 use_symmetry = false
 ```
 
@@ -307,8 +306,8 @@ LibRPA and BLAS.
 ### Automatic q batching for the periodic LibGDLA response
 
 With `parallel_routing = libri`, `libri_option = libgdla`, `use_gpu = t` and
-`use_kpara_scf_eigvec = t`, LibRPA automatically requests GPU q batches when each SCF k-point group
-contains one MPI rank. Each rank may own one or several complete k points.
+`use_kpara_scf_eigvec = t` (the driver default for GW and space-time RPA), LibRPA automatically
+requests GPU q batches when each SCF k-point group contains one MPI rank. Each rank may own one or several complete k points.
 For example, 16 k points on 16 single-rank groups and 64 k points on the
 same groups both qualify. If multiple ranks share each k-point matrix,
 automatic batching stays off, even if those ranks share a node. CPU defaults
@@ -365,11 +364,9 @@ projection.
 
 ### k-point parallelism for W
 
-W follows the existing SCF eigenvector setting:
-
-```ini
-use_kpara_scf_eigvec = true
-```
+W follows the SCF eigenvector setting `use_kpara_scf_eigvec`. The driver switches
+it on by default, except for cRPA and conventional RPA, which need complete
+wave functions on every rank. Set `use_kpara_scf_eigvec = false` to switch it off.
 
 When enabled, W uses the same group count, rank layout and BLACS grid shape
 as the SCF k-point context. Different groups compute different q points,

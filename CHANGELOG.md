@@ -36,6 +36,13 @@
   with each block on exactly one rank. The metric is a list of real atom-pair blocks,
   `LibrpaQsgwCoulombBlock`, instead of one complex matrix. Recompile library clients.
 
+- `parallel_routing = auto` now selects `libri` for every task. In a build without LibRI
+  it still selects `rtau` or `atompair` from the system size. `librpa_set_lri_coeff` with
+  `LIBRPA_ROUTING_AUTO` stores the blocks for LibRI, so set each block on one process only;
+  a repeated block is an error. The driver switches `use_kpara_scf_eigvec` on by default,
+  except for cRPA and conventional RPA. The default of the C, C++ and Fortran options stays
+  off.
+
 ### Added
 
 - Distributed the native G0W0/cRPA velocity (`option_velocity = native`): every rank
@@ -153,6 +160,12 @@
 
 ### Fixed
 
+- `parallel_routing = rtau` or `atompair`, which `auto` selected before, gave wrong results
+  without an error: zero exchange in `task = exx`, `exx_band` and `g0w0` with
+  `read_sigc_mat_rf`, a zero analytic wing in RPA and Sternheimer RPA, no head/wing
+  replacement in RPA with `rtau`, and a wrong response with `use_shrink_abfs`. These
+  combinations now stop with an error. The reference energy of the regression case
+  `rpa_abacus_BN_sternheimer_headwing_v1` now contains the wing.
 - The direct Wc solver (`use_direct_wc = t`, the default) drops the negative modes of the
   Coulomb matrix, as the square-root path does. Before this fix it kept them. This changed
   cRPA, and G0W0 and QSGW with `use_fullcoul_eps` equal to `use_fullcoul_wc`, when the

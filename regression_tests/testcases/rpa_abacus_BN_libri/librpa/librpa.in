@@ -2,5 +2,7 @@ task = rpa
 input_dir = ../dataset
 nfreq = 6
 parallel_routing = libri
+# Keep complete wave functions on every rank covered
+use_kpara_scf_eigvec = f
 vq_threshold = 0
 sqrt_coulomb_threshold = 0

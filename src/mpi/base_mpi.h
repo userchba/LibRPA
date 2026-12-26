@@ -138,7 +138,8 @@ public:
 // void set_parallel_routing(const std::string &option, const int &atpais_num, const int &Rt_num,
 // ParallelRouting &routing);
 
-//! Return the actual routing inside LibRPA when auto is selected
+//! Return the actual routing inside LibRPA when auto is selected: libri, or in a build
+//! without LibRI, rtau or atompair from the system size
 LibrpaParallelRouting decide_auto_routing(const int n_atoms, const int Rt_num);
 
 //! Both tensor backends use the same coefficient layout and upstream routing.

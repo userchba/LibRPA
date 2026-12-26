@@ -9,10 +9,9 @@ option_dielect_func = 3
 replace_w_head = t
 rpa_headwing_mode = qavg
 rpa_headwing_body_start = 1
-parallel_routing = libri
+# parallel_routing and use_kpara_scf_eigvec keep their defaults
 vq_threshold = 0
 sqrt_coulomb_threshold = 0
 use_shrink_abfs = t
 use_shrink_chi = t
 use_symmetry_rpa = t
-use_kpara_scf_eigvec = t

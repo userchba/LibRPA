@@ -61,6 +61,10 @@ typedef struct
      * `libri_option` selects `libri` (default) or `libgdla` for contractions.
      * API callers select LIBRPA_ROUTING_LIBRI or LIBRPA_ROUTING_LIBGDLA directly.
      *
+     * `auto` selects `libri`. Exchange, GW, Hartree, the analytic wing and auxiliary-basis
+     * shrinking need the LibRI layout and stop on `rtau` and `atompair`. In a build without
+     * LibRI, `auto` selects `rtau` or `atompair` from the system size.
+     *
      * @par Default
      * LIBRPA_ROUTING_AUTO
      */
@@ -74,8 +78,11 @@ typedef struct
     //! Parallel distribution of SCF eigenvectors and screened-interaction W.
     //! When enabled, W uses the SCF k-point process-group decomposition.
     //! QSGW always uses this distribution.
+    //! cRPA and the conventional response (see `chi0_method`) need it off, with complete
+    //! eigenvectors on every rank. API callers that switch it on set the eigenvectors of
+    //! each k-point on one rank only.
     //! @par Default
-    //! false
+    //! false in the API. The driver switches it on, except for cRPA and conventional RPA.
     //! @par Status
     //! Experimental
     LibrpaSwitch use_kpara_scf_eigvec;

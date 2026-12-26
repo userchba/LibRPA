@@ -2292,6 +2292,7 @@ void diele_func::cal_wing(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
         "Analytic optical wing requires LibRI tensor communication; build with "
         "LIBRPA_USE_LIBRI=ON");
 #endif
+    require_libri_coefficients(Cs_data, comm_h, "the analytic wing");
     if (!excluded_band_pairs_.empty() && (use_symmetry || use_2d_dielectric))
         throw LIBRPA_INVALID_ARGUMENT(
             "constrained optical wing requires full BZ and 3D dielectric");

@@ -158,10 +158,15 @@ std::string MpiCommHandler::str() const
 //         throw std::invalid_argument("Unsupported parallel type option: " + option);
 // }
 
-LibrpaParallelRouting decide_auto_routing(const int n_atoms, const int Rt_num)
+LibrpaParallelRouting decide_auto_routing([[maybe_unused]] const int n_atoms,
+                                          [[maybe_unused]] const int Rt_num)
 {
+#ifdef LIBRPA_USE_LIBRI
+    return LIBRPA_ROUTING_LIBRI;
+#else
     const auto atpairs_num = n_atoms * (n_atoms + 1) / 2;
     return atpairs_num < Rt_num ? LIBRPA_ROUTING_RTAU : LIBRPA_ROUTING_ATOMPAIR;
+#endif
 }
 
 int get_mpi_rank(const MPI_Comm &comm)

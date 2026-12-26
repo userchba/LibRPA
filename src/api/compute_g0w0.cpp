@@ -778,8 +778,9 @@ void librpa_int::api::build_gw_sigma_for_task(
         const int n_atoms = pds->atoms.size();
         routing = decide_auto_routing(n_atoms, opts.nfreq * pds->pbc.get_n_cells_bvk());
     }
-    if (on_response && !uses_libri_layout(routing))
-        throw LIBRPA_INVALID_ARGUMENT("shared GW/cRPA requires LIBRI response routing");
+    if (!uses_libri_layout(routing))
+        throw LIBRPA_INVALID_ARGUMENT(
+            "GW requires a build with LibRI and parallel_routing = libri or auto");
 
     if (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
     {

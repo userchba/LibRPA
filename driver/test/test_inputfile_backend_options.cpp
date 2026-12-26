@@ -91,6 +91,37 @@ void check_libri_option(const std::string &path)
     reject(gdla, "libri_option");
     reject("parallel_routing = libgdla\nlibri_option = libri\n", "libri_option");
 }
+
+void check_kpara_default(const std::string &path)
+{
+    const auto check = [&](const std::string &input, bool expected)
+    {
+        try
+        {
+            parse(path, input);
+        }
+        catch (const std::runtime_error &)
+        {
+            // The cRPA inputs here are incomplete. The switch is set before their validation.
+            require(input.find("crpa") != std::string::npos, "valid input was rejected");
+        }
+        require(driver::get_bool(driver::opts.use_kpara_scf_eigvec) == expected,
+                ("wrong use_kpara_scf_eigvec for: " + input).c_str());
+    };
+    for (const std::string task : {"rpa", "exx", "exx_band", "g0w0", "g0w0_band"})
+    {
+        check("task = " + task + "\n", true);
+        check("task = " + task + "\nuse_kpara_scf_eigvec = f\n", false);
+    }
+    // cRPA and the conventional response need complete wave functions.
+    check("task = crpa\n", false);
+    check("task = g0w0\ncrpa_enabled = t\n", false);
+    check("task = qsgw\ncrpa_enabled = t\n", true);
+    check("task = rpa\nchi0_method = conventional\n", false);
+    check("task = rpa\ntfgrids_type = GL\n", false);
+    check("task = rpa\ntfgrids_type = GL\nuse_kpara_scf_eigvec = t\n", true);
+    check("task = rpa\ntfgrids_type = evenspaced_tf\n", true);
+}
 }
 
 int main(int argc, char **argv)
@@ -100,6 +131,7 @@ int main(int argc, char **argv)
         require(argc == 2, "backend input test requires a fixture path");
         const std::string path(argv[1]);
         check_libri_option(path);
+        check_kpara_default(path);
         parse(path, "");
         require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
                 "the legacy GPU switch spelling was not accepted");

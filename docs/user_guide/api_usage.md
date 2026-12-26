@@ -289,7 +289,8 @@ int main()
                            negative_m_convention, positive_m_convention);
     h.set_symmetry_operations(n_symops, row_conv, rotmats, translations);
 
-    // Loop over atoms and R cells to set LRI coefficients
+    // Loop over atoms and R cells to set LRI coefficients.
+    // This example uses one MPI process. On more processes, set each block on one process only.
     for (int i = 0; i < natoms; ++i) {
         for (int j = 0; j < natoms; ++j) {
             for (auto& R : r_cells) {

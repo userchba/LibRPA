@@ -1154,6 +1154,15 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
     real_gamma_chi0_.clear();
     Rlist_gf.clear();
 
+    if (use_space_time && uses_libri_layout(routing))
+        require_libri_coefficients(Cs, comm_h, "the space-time response");
+    else if (use_space_time)
+        check_chi0_collective_error(
+            comm_h, !Cs.data_libri.empty() ? "RI coefficients are stored for parallel_routing = libri"
+                    : !sinvS.empty()
+                        ? "Auxiliary shrinking requires parallel_routing = libri or auto"
+                        : "");
+
     // If not using shrinking (sinvS is empty), abf_Cs must be the same as the initial atbasis_abf
     if (sinvS.empty())
     {

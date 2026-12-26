@@ -587,7 +587,10 @@ void Exx::build(const LibrpaParallelRouting routing,
     using global::profiler;
     using global::ofs_myid;
 
-    assert(uses_libri_layout(routing));
+    if (!uses_libri_layout(routing))
+        throw LIBRPA_RUNTIME_ERROR(
+            "exchange requires a build with LibRI and parallel_routing = libri or auto");
+    require_libri_coefficients(Cs, comm_h, "exchange");
 
     if (this->is_rspace_built_)
     {

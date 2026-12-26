@@ -750,6 +750,7 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_double(opts, vq_threshold);
 
     _parse_switch(opts, use_kpara_scf_eigvec);
+    const bool default_kpara = flag != 0 && task_normalized != "qsgw";
     if (task_normalized == "qsgw")
     {
         // The states and the Hamiltonian of QSGW are always distributed.
@@ -1005,6 +1006,17 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_switch(opts, use_qpe_adaptive_damp);
     _parse_switch(opts, use_qpe_legacy_update);
     _parse_switch(opts, override_qpe_solver_nan);
+
+    if (default_kpara)
+    {
+        // cRPA and the conventional response need complete wave functions on every rank.
+        const bool conventional = opts.chi0_method == LIBRPA_METHOD_CONVENTIONAL ||
+                                  (opts.tfgrids_type != LIBRPA_TFGRID_MINIMAX &&
+                                   opts.tfgrids_type != LIBRPA_TFGRID_EVEN_SPACED_TF);
+        opts.use_kpara_scf_eigvec =
+            get_switch(task_normalized != "crpa" && !driver_params.crpa_enabled &&
+                       !(task_normalized == "rpa" && conventional));
+    }
 
     // Spectral function
     _parse_double(opts, sf_gf_omega_shift);

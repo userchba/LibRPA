@@ -96,6 +96,9 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
 #else
     const bool use_blacs = false;
 #endif
+    if (!use_blacs && opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 3)
+        throw LIBRPA_RUNTIME_ERROR(
+            "RPA head/wing requires a build with LibRI and parallel_routing = libri or auto");
 
     // Determine the atom pairs that this process is responsible for
     initialize_ds_atpairs_local(*pds, routing);

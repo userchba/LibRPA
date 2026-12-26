@@ -635,10 +635,10 @@ Observables calculate(const Model &model, const bool symmetry, const bool irredu
     const double coefficient = 0.5;  // two equivalent RI centers for an on-site product
     for (int atom = 0; atom != 3; ++atom)
         if (atom % global::mpi_comm_global_h.nprocs == global::mpi_comm_global_h.myid)
-            handler.set_lri_coeff(LIBRPA_ROUTING_LIBRI, atom, atom, 1, 1, 1, origin, &coefficient);
+            handler.set_lri_coeff(LIBRPA_ROUTING_AUTO, atom, atom, 1, 1, 1, origin, &coefficient);
 
     librpa::Options options;
-    options.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    options.parallel_routing = LIBRPA_ROUTING_AUTO;
     options.tfgrids_type = LIBRPA_TFGRID_MINIMAX;
     options.nfreq = 6;
     options.n_params_anacon = 6;

@@ -8,7 +8,6 @@ prefix_coul_cut  = coulomb_cut_iq
 nfreq = 6
 replace_w_head = t
 option_dielect_func = 0
-parallel_routing = libri
-use_kpara_scf_eigvec = t
+# parallel_routing and use_kpara_scf_eigvec keep their defaults
 # use_symmetry_exx = t
 # use_symmetry_gw = t

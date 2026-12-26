@@ -7,10 +7,12 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include "../math/vector3_order.h"
 #include "atom.h"
 #include "../math/complexmatrix.h"
+#include "../mpi/base_mpi.h"
 
 #ifdef LIBRPA_USE_LIBRI
 #include <RI/global/Tensor.h>
@@ -63,6 +65,11 @@ public:
     // get the number of bytes of data.
     size_t n_data_bytes() const;
 };
+
+//! Stop on all ranks unless Cs has the LibRI layout with each block on one rank only.
+//! LibRI adds the copies of a repeated block.
+void require_libri_coefficients(const Cs_LRI &Cs, const MpiCommHandler &comm,
+                                const std::string &user);
 
 // extern Cs_LRI Cs_data;
 struct Cs_LRI_clx

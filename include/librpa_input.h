@@ -328,6 +328,9 @@ void librpa_set_irreducible_kgrids_kvec(LibrpaHandler* h, int nk1, int nk2, int 
 /**
  * @brief Set local RI coefficients.
  *
+ * LIBRPA_ROUTING_AUTO stores the blocks for LibRI, as LIBRPA_ROUTING_LIBRI does. With
+ * LibRI, set each block (I, J, R) on one process only: LibRPA stops on a repeated block.
+ *
  * @param[in] h          Handler.
  * @param[in] routing    Parallel routing strategy.
  * @param[in] I          Atom I index (0-based).

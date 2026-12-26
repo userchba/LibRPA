@@ -22,8 +22,7 @@ rpa_headwing_mode = qavg
 rpa_headwing_body_start = 1
 sqrt_coulomb_threshold = 0
 
-parallel_routing = atompair
+# parallel_routing and use_kpara_scf_eigvec keep their defaults
 use_shrink_abfs = true
 use_shrink_chi = true
 use_symmetry_rpa = true
-use_kpara_scf_eigvec = true

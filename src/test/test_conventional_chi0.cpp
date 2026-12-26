@@ -403,6 +403,48 @@ void test_rejections()
         }
         if (!failed) throw std::runtime_error("cutoff inside a degenerate pair accepted");
     }
+    // The space-time method rejects coefficients that its route cannot read.
+    const auto rejects_coefficients =
+        [](LibrpaParallelRouting stored, LibrpaParallelRouting used, bool repeated, bool shrink)
+    {
+        Fixture space_time(1, stored, repeated);
+        space_time.routing = used;
+        space_time.ds.tfg.reset(6);
+        space_time.ds.tfg.generate_minimax(0.8, 3.0);
+        if (shrink)
+        {
+            std::map<Vector3_Order<double>, ComplexMatrix> identity;
+            for (const auto &q : space_time.chi->active_qpoints())
+            {
+                identity[q].create(3, 3);
+                identity[q].set_as_identity_matrix();
+            }
+            space_time.sinvS = distribute_transform(space_time.ds.blacs_h, identity);
+        }
+        try
+        {
+            space_time.build();
+        }
+        catch (const std::exception &)
+        {
+            return true;
+        }
+        return false;
+    };
+    const auto atompair = LIBRPA_ROUTING_ATOMPAIR;
+    if (!rejects_coefficients(atompair, atompair, false, true))
+        throw std::runtime_error("shrinking accepted without the LibRI layout");
+#ifdef LIBRPA_USE_LIBRI
+    const auto libri = LIBRPA_ROUTING_LIBRI;
+    if (decide_auto_routing(1, 100) != libri || decide_auto_routing(100, 1) != libri)
+        throw std::runtime_error("auto must select libri");
+    if (!rejects_coefficients(atompair, libri, false, false) ||
+        !rejects_coefficients(libri, atompair, false, false))
+        throw std::runtime_error("coefficients of another route accepted");
+    // LibRI adds the copies of a repeated block.
+    if (rejects_coefficients(libri, libri, true, false) != (f.ds.comm_h.nprocs > 1))
+        throw std::runtime_error("wrong check of repeated coefficient blocks");
+#endif
     // Inconsistent data on one MPI owner must fail collectively before communication.
     if (f.ds.comm_h.is_root()) f.ds.mf.get_eigenvectors()[0][0][0].create(1, 1);
     rejected("missing full band/AO eigenvector matrix");

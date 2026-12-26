@@ -10,6 +10,11 @@ physical BN response. Gamma uses analytic q-averaged head/wing while the second
 q point uses the ordinary body. The checked result is the summed
 `Total Sternheimer EcRPA`.
 
+The analytic wing needs the LibRI layout of the RI coefficients, which the
+default `parallel_routing` selects. At the same frequencies the wing equals that
+of the RPA case `rpa_abacus_BN_headwing_sym_shrink_v1_libri`, which uses the same
+dataset.
+
 Run `generate_sternheimer_fixture.py` from this directory to regenerate the
 visible fixture copy. Pass an extracted `dataset/` path to update the files that
 are packed into the shared BN archive.
