@@ -337,7 +337,65 @@ struct Projection
             store(begin, count, result.data());
         }
     }
+
+    template <class Pack>
+    void project_response(const std::vector<Q> &qs, QBlocks &output_blocks, Pack pack) const
+    {
+        run(pack, [&](int begin, int count, const Z *result) {
+            for (int k = 0; k < count; ++k)
+                for (const auto &b : blocks)
+                    if (b.owner == rank)
+                    {
+                        auto &v = output_blocks[qs[begin + k]][b.i][b.j];
+                        v.create(dst[b.i], dst[b.j], false);
+                        std::copy_n(result + k * output.size[rank] + b.output_offset, v.size, v.c);
+                    }
+        });
+    }
 };
+
+// The SOC Fourier transform has already included the spin trace. Pack its
+// complex q blocks directly, without a second phase or spin factor. Each
+// complete window is packed before replacing its large blocks in place.
+inline bool shrink(QBlocks &response, const std::vector<Q> &qs,
+                   const AbfTransform &u, const AtomicBasis &large,
+                   const AtomicBasis &small, const BlacsCtxtHandler &grid,
+                   std::size_t limit, bool device)
+{
+    Projection plan(large, small, grid, false);
+    const auto inspect = [&](std::size_t &) {
+        std::size_t remaining = 0;
+        for (const auto &[q, atoms] : response)
+            for (const auto &[i, row] : atoms) remaining += row.size();
+        for (const auto &b : plan.blocks)
+            if (b.owner == plan.rank)
+                for (const auto &q : qs)
+                {
+                    auto it = response.find(q);
+                    if (it == response.end() || !it->second.count(b.i)) return false;
+                    const auto &row = it->second.at(b.i);
+                    if (!row.count(b.j)) return false;
+                    const auto &v = row.at(b.j);
+                    if (!v.c || v.nr != int(large[b.i]) || v.nc != int(large[b.j])) return false;
+                    --remaining;
+                }
+        return remaining == 0;
+    };
+    if (!plan.prepare(qs, u, limit, device, inspect)) return false;
+    plan.project_response(qs, response, [&](int begin, int count, Z *send) {
+#pragma omp parallel for num_threads(plan.workers) schedule(static)
+        for (int k = 0; k < count; ++k)
+            for (const auto &b : plan.blocks)
+                if (b.owner == plan.rank)
+                {
+                    const auto &v = response.at(qs[begin + k]).at(b.i).at(b.j);
+                    std::copy_n(v.c, v.size, send + k * plan.input.size[plan.rank] + b.input_offset);
+                }
+    });
+    global::ofs_myid << "chi0 q batch: complex Fourier input workers=" << plan.workers
+                     << " capacity=" << plan.cap << " GPU=" << bool(plan.gpu) << "\n";
+    return true;
+}
 
 // A false return leaves both input and output untouched for ScaLAPACK.
 inline bool transform(RealBlocks &input, const std::vector<Q> &qs,
@@ -389,17 +447,7 @@ inline bool transform(RealBlocks &input, const std::vector<Q> &qs,
                             phase.data(), scratch.data(), send + b.input_offset);
             }
     };
-    auto store = [&](int begin, int count, const Z *result) {
-        for (int k = 0; k < count; ++k)
-            for (const auto &b : plan.blocks)
-                if (b.owner == rank)
-                {
-                    auto &dst = output[qs[begin + k]][b.i][b.j];
-                    dst.create(small[b.i], small[b.j], false);
-                    std::copy_n(result + k * plan.output.size[rank] + b.output_offset, dst.size, dst.c);
-                }
-    };
-    plan.run(pack, store);
+    plan.project_response(qs, output, pack);
     global::ofs_myid << "chi0 q batch: workers=" << workers << " capacity=" << cap << " FFT blocks="
                      << std::count_if(plan.blocks.begin(), plan.blocks.end(),
                                       [](const Block &b) { return b.fft; })

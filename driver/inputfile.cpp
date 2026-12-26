@@ -717,7 +717,9 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, use_delayed_ft_shrink);
     _parse_bool(dev_opts, use_chi0_q_batch);
     _parse_bool(dev_opts, use_wc_q_batch);
-    _parse_bool(dev_opts, use_gpu_q_batch);
+    parser.parse_bool("use_gpu_q_batch", btmp, flag);
+    if (flag == 0) dev_opts.use_gpu_q_batch = btmp;
+    else dev_opts.use_gpu_q_batch.reset();
     _parse_bool(dev_opts, use_real_dense_gw_wc);
     _parse_bool(dev_opts, use_mixed_type_ddla);
     _parse_bool(dev_opts, use_direct_wc);

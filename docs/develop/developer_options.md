@@ -78,6 +78,57 @@ root after analytic continuation. Check the full spectrum as well as the
 band edges. For a numerical audit, compare each restored tile with a
 direct contraction of the same screened inputs before using it in GW.
 
+### Time-reversed spin channels in periodic SOC calculations
+
+Set the internal environment variable `LIBRPA_SOC_TR_REUSE=1` on every
+MPI rank to test spin-pair reuse (default off). This optimization uses
+the complex periodic LibGDLA route with two spinor components, one spin
+channel, k-distributed eigenvectors, complete bands and zero LibRI G
+threshold. The response also requires an empty band mask. It is independent
+of the crystal symmetry switches and of the GW signed-time batching option.
+
+In a real orbital basis, time reversal gives
+\(G_{11}(R,\tau)=G_{00}(R,\tau)^*\) and
+\(G_{10}(R,\tau)=-G_{01}(R,\tau)^*\). The real RI coefficients preserve
+these relations in C-G. For each channel pair and time node the solver
+checks the actual local G blocks at both time signs. The MPI-wide maximum
+absolute residual must be at most `1e-10` and at most `1e-8` times the
+maximum partner magnitude for each sign. A mismatch in support, shape or
+values on any rank keeps both direct contractions for that pair.
+
+The two signs from the off-diagonal spin partners cancel in the bubble,
+so the pair contributes twice the real part of the upper-channel bubble.
+GW also checks that the imaginary part of the screened interaction in
+cell and time space meets the same bounds. It restores the missing spin
+channel with the appropriate sign before the frequency transform and
+before joint spatial spin restoration. This operation does not enable
+scalar X-star rotations for spinors.
+
+For each accepted GPU spin pair, a LibGDLA build providing
+`cal_chi0s_spinor()` also checks the screened periodic G blocks for
+both signs. Hermitian fields allow adjoint mirrors. Two skew-symmetric
+fields allow transpose mirrors because their signs cancel in χ₀.
+The test requires real C and reversed support, including self-mirrors.
+Each sign must meet absolute and relative bounds of 1e-11 and 1e-8.
+Check `SOC chi0 mirror` for the selected relation and the number of
+local blocks restored. A failed check retains direct evaluation of
+both orientations. Older builds use the ordinary χ₀ call.
+
+With this same setting, the periodic SOC GPU driver requests checked
+adjoint mirrors for paired GW on full real-space rows when LibGDLA
+supports them. The library verifies real C, Hermitian W and both signs
+of G after folding and screening. Each call chooses direct or mirrored
+closures using the same communication plan. In the `GW compact` log,
+`mirrored` counts restored blocks per sign across all ranks. Check
+`reused_w` on the second spin call and `reused_x` on each call.
+An older library continues to use the ordinary paired calculation.
+
+Inspect `SOC TR chi0`, `SOC TR Wc` and `SOC TR GW` in the rank logs.
+Count successful checks on **one** rank and confirm the counts against
+`Call cal_chi0s` and `Call LibGDLA cal_Sigmas`. Compare every imaginary-axis
+self-energy and quasiparticle root with a run omitting the variable.
+Analytic continuation may amplify small changes in the imaginary-axis data.
+
 ### Full-grid Green's functions with irreducible k points
 
 The scalar kBLACS path uses representatives for one spin, one process

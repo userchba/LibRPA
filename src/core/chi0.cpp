@@ -62,9 +62,32 @@
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+#include "soc_time_reversal.h"
 #endif
 
 namespace librpa_int {
+
+#ifdef LIBRPA_USE_LIBGDLA
+namespace {
+// Older LibGDLA builds do not expose the checked spinor path.
+template<class Solver>
+auto try_spinor_chi0(Solver &solver, size_t tau, int ket, int) -> decltype(solver.cal_chi0s_spinor(), bool())
+{
+    solver.cal_chi0s_spinor();
+    const auto &route = solver.last_dispatch();
+    global::ofs_myid << "SOC chi0 mirror tau=" << tau << " ket=" << ket
+                     << " active=" << route.transpose_symmetry << " adjoint=" << route.conjugate
+                     << " blocks=" << route.mirrored << "\n";
+    return true;
+}
+
+template<class Solver>
+bool try_spinor_chi0(Solver &, size_t, int, long)
+{
+    return false;
+}
+} // namespace
+#endif
 
 using std::map;
 using std::pair;
@@ -1052,12 +1075,39 @@ void Chi0::replace_chi0_q_by_difference(const Chi0QMap &full)
     chi0_q.swap(difference);
 }
 
+void Chi0::configure_q_batch(LibrpaParallelRouting routing, bool use_gpu)
+{
+    // A single-rank BLACS group owns complete matrices even when each rank
+    // has just one k point. The resolved shape is uniform across all ranks.
+    auto_gpu_q_batch_ = routing == LIBRPA_ROUTING_LIBGDLA && use_gpu &&
+        is_mf_eigvec_k_distributed_ && kblacs_ctxt.is_initialized() &&
+        kblacs_ctxt.process_shape().nprocs_blacs == 1;
+}
+
+bool Chi0::gpu_q_batch() const
+{
+    const auto &opts = global::dev_opts;
+    return opts.use_gpu_q_batch.value_or(
+        auto_gpu_q_batch_ && !opts.use_chi0_q_batch && !opts.use_wc_q_batch);
+}
+
+bool Chi0::wc_q_batch() const
+{
+    return global::dev_opts.use_wc_q_batch || gpu_q_batch();
+}
+
 void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
                  const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
                  const AbfTransform &sinvS,
                  const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma)
 {
     using librpa_int::global::lib_printf;
+
+    configure_q_batch(routing, use_gpu);
+    if (gpu_q_batch() && !global::dev_opts.use_gpu_q_batch.has_value())
+        global::ofs_myid << "Automatic GPU q batching: SCF k points=" << kblacs_ctxt.n_kpoints()
+                         << " groups=" << kblacs_ctxt.process_shape().nprocs_kpoint
+                         << " local=" << kblacs_ctxt.kpoints_local().size() << "\n";
 
     std::string method_error;
     bool use_space_time = tfg.has_time_grids();
@@ -2157,7 +2207,8 @@ static void shrink_abfs_chi0(
     map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old> &chi0_q_in,
     const AbfTransform &sinvS, const vector<Vector3_Order<double>> &qlist,
     const AtomicBasis &abf_large, const AtomicBasis &abf_small,
-    const BlacsCtxtHandler &blacs_ctxt_h, std::unique_ptr<DistributedAbfProjection> &phase)
+    const BlacsCtxtHandler &blacs_ctxt_h, std::unique_ptr<DistributedAbfProjection> &phase,
+    const bool use_device)
 {
     // before reset atom_mu: large abfs
     int all_mu = abf_large.nb_total;
@@ -2172,12 +2223,12 @@ static void shrink_abfs_chi0(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.tiles.size() == 1 && qlist.size() == 1;
+    const bool reuse = use_device && sinvS.tiles.size() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
         slot = std::make_unique<DistributedAbfProjection>(
-            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch);
+            blacs_ctxt_h, all_mu, all_mu_s, use_device);
     auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();
@@ -2492,6 +2543,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     using PeriodicChi0 = gdla::contractions::PeriodicPolarizability<Tdata>;
     std::optional<PeriodicChi0> gdla_periodic_rpa;
     std::optional<GdlaChi0Dispatch> last_gdla_chi0_dispatch;
+    const bool device_batch = gpu_q_batch();
+    const bool batch_chi0 = global::dev_opts.use_chi0_q_batch || device_batch;
     if (request_gdla)
     {
         const bool image_resolved = gdla_periodic_grid(pbc) ||
@@ -2503,7 +2556,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
             gdla_periodic_rpa->use_gpu(use_gpu);
             // Real chi0_AB(R) = chi0_BA(-R)^T independently of crystal symmetry.
-            // Mirroring an off-diagonal spinor block would exchange spin channels.
+            // Keep spinors on the full path unless both screened G signs
+            // pass the per-call mirror check below.
             constexpr bool transpose = std::is_same_v<Tdata, double>;
             gdla_periodic_rpa->use_transpose_symmetry(transpose);
             gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
@@ -2700,6 +2754,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // omp_lock_t lock_chi0_fourier_cosine;
     // omp_init_lock(&lock_chi0_fourier_cosine);
     // int count_gf = 0;
+#ifdef LIBRPA_USE_LIBGDLA
+    const bool check_soc_pair = n_soc == 2 && soc_tr::requested(comm_h.comm,
+        gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+        chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
+#endif
     map<double, Chi0CollectMap<Tdata>> chi0_freq_R;
     const bool use_direct_2d_shrink_chi0 =
         use_shrink_chi && request_gdla && !use_chi0_rspace_symmetry &&
@@ -2724,7 +2783,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     {
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
             active_blacs_h, abf_Cs.nb_total, atbasis_abf.nb_total,
-            use_gpu || global::dev_opts.use_gpu_q_batch);
+            use_gpu || gpu_q_batch());
         direct_chi0_proj->set_U(sinvS, qlist[0]);
         direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         const auto &sd = direct_chi0_proj->small();
@@ -2763,126 +2822,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> chi0s_IJR;
             std::clock_t cpu_clock_start_isp_tau = clock();
             double wtime_start_isp_tau = omp_get_wtime();
+            std::array<bool, 2> paired_spin{};
+#ifdef LIBRPA_USE_LIBGDLA
+            Chi0CollectMap<Tdata> pending_bubble;
+#endif
             for (auto is1 = 0; is1 < n_soc; is1++)
             {
-                for (auto is2 = 0; is2 < n_soc; is2++)
-                {
-                    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_po_libri;
-                    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_ne_libri;
-
-                    // On-the-fly build of Green's function at specific spin channel and imaginary
-                    // time
-                    if (comm_h.is_root() && global::should_output())
-                    {
-                        if (nbands_G >= 0)
-                            std::cout << "Green's Function sums over " << nbands_G
-                                      << " states." << std::endl;
-                        else
-                            std::cout << "Green's Function sums over all states." << std::endl;
-                    }
-                    if constexpr (std::is_same_v<Tdata, double>)
-                    {
-                        if (use_tau_group_chi0)
-                        {
-                            gf_po_libri = tau_group->build_gamma_gf_local_real(
-                                this->mf, isp, tau, this->band_mask, this->atbasis_wfc);
-                            gf_ne_libri = tau_group->build_gamma_gf_local_real(
-                                this->mf, isp, -tau, this->band_mask, this->atbasis_wfc);
-                        }
-                    }
-                    if (use_tau_group_chi0)
-                    {
-                        // Green's functions already built locally inside sub-group
-                    }
-                    else if (this->is_mf_eigvec_k_distributed_)
-                    {
-                        global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                        comm_h.barrier();
-                        global::profiler.stop("chi0_gf_pos_entry_wait");
-                        build_gf_Rt_libri_kblacs_para(
-                            this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, Rs_gf, tau,
-                            gf_po_libri, this->band_mask);
-                        global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                        comm_h.barrier();
-                        global::profiler.stop("chi0_gf_neg_entry_wait");
-                        build_gf_Rt_libri_kblacs_para(
-                            this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, Rs_gf, -tau,
-                            gf_ne_libri, this->band_mask);
-                    }
-                    else
-                    {
-                        build_gf_Rt_libri_serial(
-                            this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, this->IJRs_gf_local, tau, gf_po_libri);
-                        build_gf_Rt_libri_serial(
-                            this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, this->IJRs_gf_local, -tau, gf_ne_libri);
-                    }
-                    // LibRI contracts both Gs in the same AO/translation ordering.
-                    // The bubble needs G_{s2,s1}(J,I,-R,-tau), which is the
-                    // adjoint of G_{s1,s2}(I,J,R,-tau). Supply its elementwise
-                    // conjugate here; swapping spin indices alone is insufficient.
-                    if constexpr (std::is_same<Tdata, std::complex<double>>::value)
-                        for (auto &[I, blocks] : gf_ne_libri)
-                            for (auto &[JR, tensor] : blocks)
-                                for (auto &value : *tensor.data) value = std::conj(value);
-                    global::profiler.start("chi0_set_Gs");
-                    with_chi0_solver([&](auto &solver) {
-                        solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
-                        solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);
-                    });
-                    global::profiler.stop("chi0_set_Gs");
-                    global::profiler.start("chi0_cal_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                    MPI_Barrier(active_comm);
-                    global::profiler.stop("chi0_cal_entry_wait");
-                    global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
-                    global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    bool local_upper = false;
-#ifdef LIBRPA_USE_LIBGDLA
-                    // The 2D scatter takes the upper atom blocks from any rank.
-                    if (use_direct_2d_shrink_chi0 && gdla_rpa)
-                        local_upper = gdla_chi0_local_upper(*gdla_rpa, 0);
-#endif
-                    if (!local_upper) with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
-                    global::profiler.stop("chi0_libri_routing_cal_chi0s");
-#ifdef LIBRPA_USE_LIBGDLA
-#if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
-                    if (gdla_periodic_rpa && gdla_periodic_rpa->last_dispatch().restored_x)
-                        global::ofs_myid << "LibGDLA chi0 X stars restored_local_both_signs="
-                                         << gdla_periodic_rpa->last_dispatch().restored_x << "\n";
-#endif
-                    if (comm_h.is_root() && (gdla_rpa || gdla_periodic_rpa))
-                    {
-                        const auto dispatch = gdla_rpa ? gdla_chi0_dispatch(*gdla_rpa, 0)
-                                                      : gdla_chi0_dispatch(*gdla_periodic_rpa, 0);
-                        if (dispatch != last_gdla_chi0_dispatch)
-                        {
-                            printf_comm_root(comm_h, "LibGDLA %s chi0 dispatch i_tau=%zu layout=%s transport=%s\n",
-                                             gdla_rpa ? "Gamma" : "periodic", it + 1,
-                                             dispatch.first.data(), dispatch.second.data());
-                            last_gdla_chi0_dispatch = dispatch;
-                        }
-                    }
-#endif
-                    global::ofs_myid << "rpa.cal_chi0s finished, tau = " << tau << "\n";
-
-                    global::profiler.start("chi0_libri_routing_free_gf");
-                    with_chi0_solver([](auto &solver) {
-                        solver.free_Gs_neg();
-                        solver.free_Gs_pos();
-                    });
-                    global::profiler.stop("chi0_libri_routing_free_gf");
-
+                auto collect_spin = [&](Chi0CollectMap<Tdata> &local_chi0s) {
                     global::profiler.start("chi0_collect_entry_wait", LIBRPA_VERBOSE_DEBUG);
                     MPI_Barrier(active_comm);
                     global::profiler.stop("chi0_collect_entry_wait");
@@ -2890,7 +2836,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     if (!use_direct_2d_shrink_chi0)
                     {
                     global::profiler.start("chi0_libri_routing_collect_Rs", "Collect R blocks");
-                    auto &local_chi0s = with_chi0_solver([](auto &solver) -> auto & { return solver.chi0s; });
                     if (comm_h.nprocs > 1)
                     {
                         if (use_chi0_rspace_symmetry)
@@ -3026,6 +2971,178 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     }
                     global::profiler.stop("chi0_libri_routing_collect_Rs");
                     }
+                };
+
+                for (auto is2 = 0; is2 < n_soc; is2++)
+                {
+                    if (is1 == 1 && paired_spin[1 - is2]) continue;
+                    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_po_libri;
+                    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_ne_libri;
+
+                    // On-the-fly build of Green's function at specific spin channel and imaginary
+                    // time
+                    if (comm_h.is_root() && global::should_output())
+                    {
+                        if (nbands_G >= 0)
+                            std::cout << "Green's Function sums over " << nbands_G
+                                      << " states." << std::endl;
+                        else
+                            std::cout << "Green's Function sums over all states." << std::endl;
+                    }
+                    if constexpr (std::is_same_v<Tdata, double>)
+                    {
+                        if (use_tau_group_chi0)
+                        {
+                            gf_po_libri = tau_group->build_gamma_gf_local_real(
+                                this->mf, isp, tau, this->band_mask, this->atbasis_wfc);
+                            gf_ne_libri = tau_group->build_gamma_gf_local_real(
+                                this->mf, isp, -tau, this->band_mask, this->atbasis_wfc);
+                        }
+                    }
+                    if (use_tau_group_chi0)
+                    {
+                        // Green's functions already built locally inside sub-group
+                    }
+                    else if (this->is_mf_eigvec_k_distributed_)
+                    {
+                        auto build_pair = [&](int bra, int ket, auto &pos, auto &neg) {
+                            global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
+                            comm_h.barrier();
+                            global::profiler.stop("chi0_gf_pos_entry_wait");
+                            build_gf_Rt_libri_kblacs_para(
+                                this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
+                                isp, bra, ket, this->pbc, this->symmetry_context,
+                                use_gf_symmetry,
+                                this->pbc.kfrac_list, Rs_gf, tau,
+                                pos, this->band_mask);
+                            global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
+                            comm_h.barrier();
+                            global::profiler.stop("chi0_gf_neg_entry_wait");
+                            build_gf_Rt_libri_kblacs_para(
+                                this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
+                                isp, bra, ket, this->pbc, this->symmetry_context,
+                                use_gf_symmetry,
+                                this->pbc.kfrac_list, Rs_gf, -tau,
+                                neg, this->band_mask);
+                        };
+                        build_pair(is1, is2, gf_po_libri, gf_ne_libri);
+#ifdef LIBRPA_USE_LIBGDLA
+                        if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                        {
+                            if (check_soc_pair && is1 == 0)
+                            {
+                                decltype(gf_po_libri) pos, neg;
+                                build_pair(1, 1 - is2, pos, neg);
+                                const double sign = is2 == 0 ? 1 : -1;
+                                paired_spin[is2] = soc_tr::agree(comm_h.comm,
+                                    soc_tr::compare(gf_po_libri, pos, sign),
+                                    soc_tr::compare(gf_ne_libri, neg, sign));
+                                global::ofs_myid << "SOC TR chi0 tau=" << it + 1 << " ket=" << is2
+                                                 << " reuse=" << paired_spin[is2] << "\n";
+                            }
+                        }
+#endif
+                    }
+                    else
+                    {
+                        build_gf_Rt_libri_serial(
+                            this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
+                            isp, is1, is2, this->pbc, this->symmetry_context,
+                            use_gf_symmetry,
+                            this->pbc.kfrac_list, this->IJRs_gf_local, tau, gf_po_libri);
+                        build_gf_Rt_libri_serial(
+                            this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
+                            isp, is1, is2, this->pbc, this->symmetry_context,
+                            use_gf_symmetry,
+                            this->pbc.kfrac_list, this->IJRs_gf_local, -tau, gf_ne_libri);
+                    }
+                    // LibRI contracts both Gs in the same AO/translation ordering.
+                    // The bubble needs G_{s2,s1}(J,I,-R,-tau), which is the
+                    // adjoint of G_{s1,s2}(I,J,R,-tau). Supply its elementwise
+                    // conjugate here; swapping spin indices alone is insufficient.
+                    if constexpr (std::is_same<Tdata, std::complex<double>>::value)
+                        for (auto &[I, blocks] : gf_ne_libri)
+                            for (auto &[JR, tensor] : blocks)
+                                for (auto &value : *tensor.data) value = std::conj(value);
+                    global::profiler.start("chi0_set_Gs");
+                    with_chi0_solver([&](auto &solver) {
+                        solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
+                        solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);
+                    });
+                    global::profiler.stop("chi0_set_Gs");
+                    global::profiler.start("chi0_cal_entry_wait", LIBRPA_VERBOSE_DEBUG);
+                    MPI_Barrier(active_comm);
+                    global::profiler.stop("chi0_cal_entry_wait");
+                    global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
+                    global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
+                    bool calculated = false;
+#ifdef LIBRPA_USE_LIBGDLA
+                    // The 2D scatter takes the upper atom blocks from any rank.
+                    if (use_direct_2d_shrink_chi0 && gdla_rpa)
+                        calculated = gdla_chi0_local_upper(*gdla_rpa, 0);
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                    {
+                        if (check_soc_pair && is1 == 0 && paired_spin[is2] && use_gpu)
+                            calculated = try_spinor_chi0(*gdla_periodic_rpa, it + 1, is2, 0);
+                    }
+#endif
+                    if (!calculated) with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
+                    global::profiler.stop("chi0_libri_routing_cal_chi0s");
+#ifdef LIBRPA_USE_LIBGDLA
+#if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+                    if (gdla_periodic_rpa && gdla_periodic_rpa->last_dispatch().restored_x)
+                        global::ofs_myid << "LibGDLA chi0 X stars restored_local_both_signs="
+                                         << gdla_periodic_rpa->last_dispatch().restored_x << "\n";
+#endif
+                    if (comm_h.is_root() && (gdla_rpa || gdla_periodic_rpa))
+                    {
+                        const auto dispatch = gdla_rpa ? gdla_chi0_dispatch(*gdla_rpa, 0)
+                                                      : gdla_chi0_dispatch(*gdla_periodic_rpa, 0);
+                        if (dispatch != last_gdla_chi0_dispatch)
+                        {
+                            printf_comm_root(comm_h, "LibGDLA %s chi0 dispatch i_tau=%zu layout=%s transport=%s\n",
+                                             gdla_rpa ? "Gamma" : "periodic", it + 1,
+                                             dispatch.first.data(), dispatch.second.data());
+                            last_gdla_chi0_dispatch = dispatch;
+                        }
+                    }
+#endif
+                    global::ofs_myid << "rpa.cal_chi0s finished, tau = " << tau << "\n";
+
+                    global::profiler.start("chi0_libri_routing_free_gf");
+                    with_chi0_solver([](auto &solver) {
+                        solver.free_Gs_neg();
+                        solver.free_Gs_pos();
+                    });
+                    global::profiler.stop("chi0_libri_routing_free_gf");
+
+                    auto &local_chi0s = with_chi0_solver([](auto &solver) -> auto & { return solver.chi0s; });
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                    {
+                        if (is1 == 0 && paired_spin[is2]) soc_tr::sum_bubble_partners(local_chi0s);
+
+                        // The two TR sums share a linear collection. Keep the first
+                        // only for a bounded single chunk, never across tau or spin.
+                        if (is1 == 0 && paired_spin[0] && use_byte_collect_chunks &&
+                            byte_collect_plan.nchunks() == 1 && !use_q_uhap_split)
+                        {
+                            if (is2 == 0)
+                            {
+                                pending_bubble.swap(local_chi0s);
+                                continue;
+                            }
+                            const bool combined = paired_spin[1] &&
+                                soc_tr::combine_bubbles(comm_h.comm, pending_bubble, local_chi0s);
+                            global::ofs_myid << "SOC TR chi0 collect tau=" << it + 1
+                                             << " combined=" << combined << "\n";
+                            if (combined) local_chi0s.clear();
+                            collect_spin(pending_bubble);
+                            if (combined) continue;
+                        }
+                    }
+#endif
+                    collect_spin(local_chi0s);
                 }
             }
 
@@ -3107,14 +3224,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #ifdef LIBRPA_USE_LIBGDLA
                 if constexpr (std::is_same_v<Tdata, double>)
                 {
-                    if ((global::dev_opts.use_chi0_q_batch || global::dev_opts.use_gpu_q_batch) &&
-                        gdla_periodic_rpa)
+                    if (batch_chi0 && gdla_periodic_rpa)
                     {
                         profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                         batched = chi0_q_batch::transform(
                             chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, mf.get_n_spins(), sinvS,
                             abf_Cs, atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau],
-                            period_array, global::dev_opts.use_gpu_q_batch);
+                            period_array, device_batch);
                         profiler.stop("chi0_q_batch");
                         if (batched) chi0s_IJR.clear();
                         else global::ofs_myid << "chi0 q batch unavailable, using distributed projection\n";
@@ -3139,7 +3255,22 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     profiler.stop("chi0_libri_routing_ft_Rq");
                     chi0s_IJR.clear();
                     profiler.start("shrink_chi0_abfs", "Do shrink transformation");
-                    shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h, shrink_phase);
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                    {
+                        if (batch_chi0 && gdla_periodic_rpa)
+                        {
+                            batched = chi0_q_batch::shrink(
+                                chi0_tau_q[tau], qlist, sinvS, abf_Cs, atbasis_abf, blacs_ctxt_h,
+                                collect_max_bytes, device_batch);
+                            if (!batched)
+                                global::ofs_myid << "complex chi0 q batch unavailable, using distributed projection\n";
+                        }
+                    }
+#endif
+                    if (!batched)
+                        shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h,
+                                         shrink_phase, gpu_q_batch());
                     profiler.stop("shrink_chi0_abfs");
                 }
                 profiler.start("chi0_libri_routing_ft_tw");
@@ -3302,7 +3433,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     atpairs_chi0, chi0_q_large);
                 profiler.start("shrink_chi0_abfs", "Do shrink transformation");
                 shrink_abfs_chi0(
-                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h, shrink_phase);
+                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h,
+                    shrink_phase, gpu_q_batch());
                 profiler.stop("shrink_chi0_abfs");
                 chi0_q[freq] = std::move(chi0_q_large[freq]);
             }
@@ -4179,11 +4311,11 @@ void Chi0::unfold_abfs_Wc_q(
     using global::ofs_myid;
 
 #if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
-    if (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch)
+    if (wc_q_batch())
     {
         const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
         if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
-                                 limit, global::dev_opts.use_gpu_q_batch))
+                                 limit, gpu_q_batch()))
             return;
         ofs_myid << "Wc q batch unavailable, using distributed projection\n";
     }
@@ -4199,12 +4331,12 @@ void Chi0::unfold_abfs_Wc_q(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = global::dev_opts.use_gpu_q_batch && sinvS.tiles.size() == 1 && qlist.size() == 1;
+    const bool reuse = gpu_q_batch() && sinvS.tiles.size() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
         slot = std::make_unique<DistributedAbfProjection>(
-            blacs_ctxt_h, all_mu, all_mu_s, global::dev_opts.use_gpu_q_batch);
+            blacs_ctxt_h, all_mu, all_mu_s, gpu_q_batch());
     auto &projection = *slot;
     const auto &desc_nabf_nabf_ll = projection.large();
     const auto &desc_nabf_nabf_ss = projection.small();

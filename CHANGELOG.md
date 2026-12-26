@@ -94,6 +94,16 @@
 
 ### Changed
 
+- GW with `use_shrink_abfs = t` expands the screened interaction one time point at a time
+  instead of keeping all of them in the full auxiliary basis. Self-energies are unchanged.
+- LibGDLA runs on GPUs use the batched auxiliary-basis projections by default when each
+  k-point group has one MPI rank. They now also cover spin-orbit coupling. On 4 DCUs, G0W0
+  takes 15 s instead of 31 s for LiH (3x3x3) and 47 s instead of 63 s for AlAs with
+  spin-orbit coupling (4x4x4). `use_gpu_q_batch = f` restores the previous path.
+- With `LIBRPA_SOC_TR_REUSE=1`, spin-orbit calculations with LibGDLA contract only one of two
+  time-reversed spin channels for chi0 and Sigma_c, after a check of the Green's functions
+  at every time point. G0W0 of Bi2Se3 (4x4x4, 6 frequencies, 4 DCUs), together with the
+  two changes above: 2847 -> 756 s, host peak of the node 42 -> 33 GiB.
 - Distributed the auxiliary basis transformation of `use_shrink_abfs = t`. A rank reads
   and stores only its block-cyclic tile of `sinvS`, not the complete matrix for every q
   point. For 144 hBN atoms on 8 nodes with 4 ranks each, it now takes 0.7 GB instead of

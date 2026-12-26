@@ -47,10 +47,27 @@ def prepare(workspace, backend):
         path.write_text(data)
 
 
+def check_wc_streaming(rank_log):
+    # Verbose builds record both events on every rank, including ranks with
+    # no local W blocks. A numerically correct eager expansion also passes
+    # the energy comparison, but groups all unfolds before the first setter.
+    # Optional W(R,iw) export also unfolds blocks before the time transform.
+    log = rank_log.read_text().partition("Timer start: g0w0_build_spacetime_wt_ft_wc.")[2]
+    events = re.findall(r"Timer start: (unfold_Wc_abfs|g0w0_build_spacetime_3)\.", log)
+    if not events:
+        return
+    expected = ["unfold_Wc_abfs", "g0w0_build_spacetime_3"]
+    if len(events) < 4 or events != expected * (len(events) // 2):
+        raise RuntimeError("Expected one Wc unfold per time point before set_Ws in " + str(rank_log))
+
+
 def check_dispatch(output, name, backend, paired):
     log = output.read_text()
     required = ["libRPA finished successfully", "parallel_routing = libri",
                 "libri_option = libgdla", "LibGDLA periodic chi0 backend=" + backend]
+    if name == REAL:
+        for rank in output.parent.glob("librpa_para_*_myid_*.out"):
+            check_wc_streaming(rank)
     if name in (REAL, FULL_SOC):
         value = "true" if name == REAL else "false"
         required += ["use_symmetry_" + stage + " = " + value for stage in ("exx", "gw", "rpa")]

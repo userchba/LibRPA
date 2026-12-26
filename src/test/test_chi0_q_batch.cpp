@@ -8,6 +8,7 @@
 #ifdef LIBRPA_USE_LIBRI
 #include "../core/abf_pack.h"
 #endif
+#include "../core/wc_q_batch.h"
 
 using namespace librpa_int;
 using namespace librpa_int::chi0_q_batch;
@@ -145,6 +146,51 @@ void check_fft()
     assert(!RealFFTGrid(period, lat, q).available());
 }
 
+void check_collection(const BlacsCtxtHandler &grid)
+{
+    AtomicBasis basis(std::vector<std::size_t>{3, 2});
+    ArrayDesc desc(grid);
+    desc.init(5, 5, 2, 1, grid.nprows - 1, grid.npcols - 1);
+    auto value = [](int i, int j, double k) { return Z(10 * i + j + k, 2 * i - 7 * j - k); };
+    std::map<Q, Matz> tiles;
+    for (int k = 0; k < 67; ++k)
+    {
+        auto &tile = tiles[Q(k / 128., 0., 0.)];
+        tile = Matz(desc.m_loc(), desc.n_loc(), MAJOR::COL);
+        for (int i = 0; i < tile.nr(); ++i)
+            for (int j = 0; j < tile.nc(); ++j)
+                tile(i, j) = value(desc.indx_l2g_r(i), desc.indx_l2g_c(j), k / 128.);
+    }
+    WBlocks out;
+    WcQCollector small(basis, desc, grid.comm_h()), batch(basis, desc, grid.comm_h());
+    assert(!small.prepare(grid.myid ? 0 : 1));
+    assert(batch.prepare());
+    // Even a single wrong layout must leave all tiles available for LibRI.
+    auto &first = tiles.begin()->second;
+    if (!grid.myid) first = Matz(desc.m_loc(), desc.n_loc(), first.ptr(), MAJOR::ROW);
+    assert(!batch.collect(tiles, out));
+    assert(tiles.size() == 67 && out.empty());
+    if (!grid.myid) first = Matz(desc.m_loc(), desc.n_loc(), first.ptr(), MAJOR::COL);
+    assert(batch.collect(tiles, out) == 2);
+    assert(tiles.empty());
+    for (const auto &[i, j] : dispatch_upper_triangular_tasks(
+             2, grid.myid, grid.nprows, grid.npcols, grid.myprow, grid.mypcol))
+    {
+        const auto &qs = out.at(i).at(j);
+        assert(qs.size() == 67);
+        for (const auto &[q, v] : qs)
+        {
+            assert(v.is_row_major() && v.nr() == int(basis[i]) && v.nc() == int(basis[j]));
+            for (int a = 0; a < v.nr(); ++a)
+                for (int b = 0; b < v.nc(); ++b)
+                    assert(v(a, b) == value(3 * i + a, 3 * j + b, q.x));
+        }
+        out[i].erase(j);
+        if (out[i].empty()) out.erase(i);
+    }
+    assert(out.empty());
+}
+
 void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool device = false)
 {
     AtomicBasis large(std::vector<std::size_t>{3, 2}), small(std::vector<std::size_t>{1, 2});
@@ -236,6 +282,45 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
                 }
         }
     }
+    // Spinor Fourier output is already complex and spin summed. Neither
+    // triangle of a diagonal atom block may be overwritten by its adjoint.
+    QBlocks response;
+    const auto element = [](int i, int j, const Q &q) {
+        return Z(.11 * i - .21 * j + q.y, .4 * j + .17 * i - q.x);
+    };
+    for (const auto &q : qs)
+        for (const auto &[i, j] : pairs)
+        {
+            auto &v = response[q][i][j];
+            v.create(large[i], large[j]);
+            for (int a = 0; a < v.nr; ++a)
+                for (int b = 0; b < v.nc; ++b) v(a, b) = element(3 * i + a, 3 * j + b, q);
+        }
+    assert(!shrink(response, qs, tiles, large, small, grid, grid.myid == 0 ? 1 : 0, device));
+    auto missing = response;
+    if (missing.count(qs.back())) missing.at(qs.back()).erase(0);
+    assert(!shrink(missing, qs, tiles, large, small, grid, 0, device));
+    assert(shrink(response, qs, tiles, large, small, grid, 0, device));
+    for (const auto &q : qs)
+        for (const auto &[i, j] : pairs)
+        {
+            const auto &v = response.at(q).at(i).at(j);
+            const auto &x = u.at(q);
+            assert(v.nr == int(small[i]) && v.nc == int(small[j]));
+            for (int a = 0; a < v.nr; ++a)
+                for (int b = 0; b < v.nc; ++b)
+                {
+                    Z ref{};
+                    for (int k = 0; k < 5; ++k)
+                        for (int h = 0; h < 5; ++h)
+                        {
+                            const auto z = k >= 3 && h < 3 ? std::conj(element(h, k, q))
+                                                           : element(k, h, q);
+                            ref += x(i + a, k) * z * std::conj(x(j + b, h));
+                        }
+                    assert(std::abs(v(a, b) - ref) < 2.e-12);
+                }
+        }
     // Independent complex W blocks. The diagonal atom blocks deliberately
     // contain two different triangles and the off-diagonal has a missing partner.
     WBlocks wc;
@@ -295,6 +380,7 @@ int main(int argc, char **argv)
         check_abf_pack(grid, 2);
         check_abf_pack(grid, 15);
 #endif
+        check_collection(grid);
         check(grid, 1);
         check(grid, 1, true);
         check_distributed(grid, false);
@@ -317,6 +403,7 @@ int main(int argc, char **argv)
         check_abf_pack(grid, 3);
 #endif
         check_distributed(grid, false);
+        check_collection(grid);
         check(grid, 2);
         check(grid, 2, true);
         if (grid.myid == 0) std::cout << "test_chi0_q_batch passed\n";

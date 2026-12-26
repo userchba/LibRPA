@@ -14,6 +14,7 @@
 #include "../io/global_io.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "mpi_test_config.h"
 
 namespace
@@ -178,6 +179,26 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
         assert(static_cast<std::size_t>(ad.m_loc()) * ad.n_loc() <=
                static_cast<std::size_t>(std::numeric_limits<int>::max()));
     Chi0 chi(mf, wfc, aux, pbc, symmetry, times, kctx, wd, inconsistent && grid.myid != 0 ? !enabled : enabled, dense_symmetry);
+    if (!inconsistent)
+    {
+        // Check the actual communicator, including 4 points / 4 ranks,
+        // a partial last wave and matrices split across multiple ranks.
+        const bool eligible = enabled && kctx.comm_blacs_h.nprocs == 1;
+        auto &opts = global::dev_opts;
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, true);
+        assert(chi.gpu_q_batch() == (eligible && !opts.use_wc_q_batch));
+        assert(chi.wc_q_batch() == (eligible || opts.use_wc_q_batch));
+        opts.use_gpu_q_batch = false;
+        assert(!chi.gpu_q_batch() && chi.wc_q_batch() == opts.use_wc_q_batch);
+        opts.use_gpu_q_batch = true;
+        assert(chi.gpu_q_batch() && chi.wc_q_batch());
+        opts.use_gpu_q_batch.reset();
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBRI, true);
+        assert(!chi.gpu_q_batch());
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, false);
+        assert(!chi.gpu_q_batch());
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, gpu);
+    }
     Chi0QMap response;
     atpair_k_cplx_mat_t veps, vwc;
     // Oversized controls intentionally retain tiny input blocks. The size guard
@@ -392,7 +413,7 @@ int main(int argc, char **argv)
         {
             for (int groups : {1, 2, 4})
                 if (grid.nprocs % groups == 0)
-                    for (int nq : {1, 3, 5})
+                    for (int nq : {1, 2, 3, 4, 5})
                         if (groups <= nq)
                             for (bool enabled : {false, true})
                                 check(grid, nq, groups, gpu, cpu, enabled);
@@ -421,6 +442,19 @@ int main(int argc, char **argv)
                         // collection fallback, just as full-grid W does.
                         check(grid, 3, 2, gpu, cpu, enabled, false, false,
                               interleaved, false, 0, true, shell_metadata);
+        if (!preparation_only && grid.nprocs == 4)
+        {
+            // Different q per group, a partial last wave, sparse source
+            // ownership, and a single-rank or multi-rank BLACS pool.
+            global::dev_opts.use_wc_q_batch = true;
+            for (bool interleaved : {false, true})
+            {
+                check(grid, 5, 2, gpu, cpu, true, false, false, interleaved);
+                check(grid, 7, 4, gpu, cpu, true, false, false, interleaved);
+                check(grid, 3, 2, gpu, cpu, true, false, false, interleaved, false, 0, true);
+            }
+            global::dev_opts.use_wc_q_batch = false;
+        }
         if (grid.nprocs == 4 && !gpu && !cpu)
             for (bool interleaved : {false, true})
             {

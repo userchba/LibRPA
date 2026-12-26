@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace librpa_int {
@@ -16,7 +17,8 @@ struct DevOptions
     bool use_delayed_ft_shrink;
     bool use_chi0_q_batch;
     bool use_wc_q_batch;
-    bool use_gpu_q_batch;
+    // Unset selects by the SCF distribution. Explicit false disables automatic batching.
+    std::optional<bool> use_gpu_q_batch;
     bool use_real_dense_gw_wc;
     // Experimental FP64 real/complex products; no public C/Fortran ABI field.
     bool use_mixed_type_ddla;
