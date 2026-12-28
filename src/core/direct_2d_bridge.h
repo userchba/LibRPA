@@ -111,6 +111,13 @@ inline void clear_blacs_chi0(const Chi0 *key)
     blacs_chi0_registry().erase(key);
 }
 
+// Room for n numbers. Real ones are left uninitialized, std::vector would fill them serially.
+template <typename T>
+std::unique_ptr<T[]> host_room(std::size_t n)
+{
+    return std::unique_ptr<T[]>(new T[n]);
+}
+
 // Precomputed mapping from global atom indices to 2D BLACS (pr, pc) sub-runs.
 struct BlacsAtomScatterPlan
 {
@@ -167,13 +174,15 @@ struct BlacsAtomScatterPlan
         }
     }
 
+    // Returns the local tile. The blocks are freed as soon as they are packed, and the tile is
+    // allocated after the send buffer is gone.
     template <typename Tdata, typename Tblacs, typename LocalChi0Map>
-    void scatter_gamma_upper_to_blacs(const LocalChi0Map &local_chi0s,
-                                      double factor,
-                                      Tblacs *blacs_out,
-                                      int ld_out,
-                                      MPI_Comm comm) const
+    std::unique_ptr<Tblacs[]> scatter_gamma_upper_to_blacs(LocalChi0Map &&local_chi0s,
+                                                           double factor,
+                                                           int ld_out,
+                                                           MPI_Comm comm) const
     {
+        static_assert(!std::is_lvalue_reference_v<LocalChi0Map>, "the blocks are consumed");
         struct TileHdr { int lrow, lcol, rlen, clen; };
         struct PackTask
         {
@@ -289,7 +298,7 @@ struct BlacsAtomScatterPlan
         flat_sh.clear(); flat_sh.shrink_to_fit();
 
         // Pass 2: OpenMP-parallel direct pack into single flat_sv buffer (zero duplicate copy)
-        std::vector<Tblacs> flat_sv(tot_sv);
+        auto flat_sv = host_room<Tblacs>(tot_sv);
         auto conv = [factor](const Tdata &v, bool do_conj) -> Tblacs {
             if constexpr (std::is_same_v<Tdata, double>)
             {
@@ -314,7 +323,7 @@ struct BlacsAtomScatterPlan
         for (std::size_t t = 0; t < n_tasks; ++t)
         {
             const auto &tk = tasks[t];
-            Tblacs *dst_p = flat_sv.data() + sd_v[tk.dst] + tk.val_off;
+            Tblacs *dst_p = flat_sv.get() + sd_v[tk.dst] + tk.val_off;
             if (!tk.reflect)
             {
                 // Store col-major (r_len x c_len) for fast contiguous copy on receiver
@@ -338,15 +347,17 @@ struct BlacsAtomScatterPlan
             }
         }
         tasks.clear(); tasks.shrink_to_fit();
+        local_chi0s.clear();
 
-        std::vector<Tblacs> flat_rv(tot_rv);
+        auto flat_rv = host_room<Tblacs>(tot_rv);
         MPI_Datatype vtype = std::is_same_v<Tblacs, double> ? MPI_DOUBLE : MPI_CXX_DOUBLE_COMPLEX;
-        MPI_Alltoallv(flat_sv.data(), sc_v.data(), sd_v.data(), vtype,
-                      flat_rv.data(), rc_v.data(), rd_v.data(), vtype, comm);
-        flat_sv.clear(); flat_sv.shrink_to_fit();
+        MPI_Alltoallv(flat_sv.get(), sc_v.data(), sd_v.data(), vtype,
+                      flat_rv.get(), rc_v.data(), rd_v.data(), vtype, comm);
+        flat_sv.reset();
 
         // Zero output and scatter received tiles in parallel
         const std::size_t total_out = std::size_t(ld_out) * n_loc;
+        auto blacs_out = host_room<Tblacs>(total_out);
 #pragma omp parallel for schedule(static) if(total_out >= 65536)
         for (std::size_t k = 0; k < total_out; ++k) blacs_out[k] = Tblacs{};
 
@@ -365,11 +376,12 @@ struct BlacsAtomScatterPlan
             const int lcol = flat_rh[4 * t + 1];
             const int rlen = flat_rh[4 * t + 2];
             const int clen = flat_rh[4 * t + 3];
-            const Tblacs *src = flat_rv.data() + tile_val_off[t];
+            const Tblacs *src = flat_rv.get() + tile_val_off[t];
             for (int j = 0; j < clen; ++j)
                 std::copy_n(src + std::size_t(j) * rlen, rlen,
-                            blacs_out + std::size_t(lcol + j) * ld_out + lrow);
+                            blacs_out.get() + std::size_t(lcol + j) * ld_out + lrow);
         }
+        return blacs_out;
     }
 };
 
@@ -522,23 +534,24 @@ struct BlacsToGdlaWPlan
         plan_ready = true;
     }
 
+    // Frees blacs_in as soon as it is packed.
     template <typename Tblacs>
     std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>>
-    extract_real_gamma(const Tblacs *blacs_in, int ld_in, MPI_Comm comm) const
+    extract_real_gamma(std::unique_ptr<Tblacs[]> blacs_in, int ld_in, MPI_Comm comm) const
     {
         ensure_plan(comm);
 
         // Step 1: OpenMP-parallel pure column-major sequential pack into flat_sv
-        std::vector<double> flat_sv(tot_sv);
+        auto flat_sv = host_room<double>(tot_sv);
         const std::size_t n_send = send_tiles.size();
 #pragma omp parallel for schedule(static) if(n_send >= 64)
         for (std::size_t t = 0; t < n_send; ++t)
         {
             const auto &st = send_tiles[t];
-            double *dst_p = flat_sv.data() + st.val_off;
+            double *dst_p = flat_sv.get() + st.val_off;
             for (int j = 0; j < st.c_len; ++j)
             {
-                const Tblacs *col_src = blacs_in + std::size_t(st.lcol + j) * ld_in + st.lrow;
+                const Tblacs *col_src = blacs_in.get() + std::size_t(st.lcol + j) * ld_in + st.lrow;
                 double *col_dst = dst_p + std::size_t(j) * st.r_len;
                 if constexpr (std::is_same_v<Tblacs, double>)
                     std::copy_n(col_src, st.r_len, col_dst);
@@ -547,13 +560,13 @@ struct BlacsToGdlaWPlan
                         col_dst[i] = col_src[i].real();
             }
         }
+        blacs_in.reset();
 
         // Step 2: Single MPI_Alltoallv (no header exchange needed)
-        std::vector<double> flat_rv(tot_rv);
-        MPI_Alltoallv(flat_sv.data(), sc_v.data(), sd_v.data(), MPI_DOUBLE,
-                      flat_rv.data(), rc_v.data(), rd_v.data(), MPI_DOUBLE, comm);
-        flat_sv.clear();
-        flat_sv.shrink_to_fit();
+        auto flat_rv = host_room<double>(tot_rv);
+        MPI_Alltoallv(flat_sv.get(), sc_v.data(), sd_v.data(), MPI_DOUBLE,
+                      flat_rv.get(), rc_v.data(), rd_v.data(), MPI_DOUBLE, comm);
+        flat_sv.reset();
 
         // Step 3: Allocate owned RI::Tensor<double> blocks
         std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>> out;
@@ -577,7 +590,7 @@ struct BlacsToGdlaWPlan
         {
             const auto &rt = recv_tiles[t];
             const int stride = atom_nb[rt.J];
-            const double *src = flat_rv.data() + rt.val_off;
+            const double *src = flat_rv.get() + rt.val_off;
             double *dst = pair_ptrs[rt.pair_slot];
             for (int j = 0; j < rt.c_len; ++j)
             {

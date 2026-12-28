@@ -2789,8 +2789,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // Takes the place of direct_chi0_q_blacs if the Green's functions and U are real.
     std::map<double, std::map<Vector3_Order<double>, Matd>> direct_chi0_q_blacs_real;
     bool real_direct_chi0 = false;
-    std::vector<double> direct_chi0_large_real, direct_chi0_small_real;
-    std::vector<std::complex<double>> direct_chi0_large_cplx, direct_chi0_small_cplx;
+    std::vector<double> direct_chi0_small_real;
+    std::vector<std::complex<double>> direct_chi0_small_cplx;
     if (use_direct_2d_shrink_chi0)
     {
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
@@ -2812,18 +2812,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             else
                 zeros(direct_chi0_q_blacs[freq][qlist[0]]);
         }
-        const std::size_t n_large = std::size_t(direct_chi0_proj->large().m_loc()) * direct_chi0_proj->large().n_loc();
         const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
         if (real_direct_chi0)
-        {
-            direct_chi0_large_real.resize(std::max<std::size_t>(1, n_large));
             direct_chi0_small_real.resize(std::max<std::size_t>(1, n_small));
-        }
         else
-        {
-            direct_chi0_large_cplx.resize(std::max<std::size_t>(1, n_large));
             direct_chi0_small_cplx.resize(std::max<std::size_t>(1, n_small));
-        }
         if (comm_h.is_root())
             lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d large=%d small=%d\n",
                        int(direct_chi0_proj->on_device()), int(direct_chi0_proj->u_is_real()),
@@ -3190,13 +3183,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 const int nfreq = as_int(tfg.get_n_grids());
                 if (real_direct_chi0)
                 {
-                    direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, double>(
-                        local_chi0s, spin_factor, direct_chi0_large_real.data(), ld_desc.m_loc(), active_comm);
-                    local_chi0s.clear();
+                    auto large = direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, double>(
+                        std::move(local_chi0s), spin_factor, ld_desc.m_loc(), active_comm);
                     global::profiler.stop("direct_chi0_2d_scatter");
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached real U)");
-                    direct_chi0_proj->apply_real_cached(
-                        direct_chi0_large_real.data(), direct_chi0_small_real.data(), false);
+                    direct_chi0_proj->apply_real_cached(large.get(), direct_chi0_small_real.data(), false);
+                    large.reset();
                     direct_chi0_proj->release_workspace();
                     global::profiler.stop("direct_chi0_2d_shrink_gpu");
                     global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
@@ -3214,13 +3206,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 }
                 else
                 {
-                    direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, std::complex<double>>(
-                        local_chi0s, spin_factor, direct_chi0_large_cplx.data(), ld_desc.m_loc(), active_comm);
-                    local_chi0s.clear();
+                    auto large = direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, std::complex<double>>(
+                        std::move(local_chi0s), spin_factor, ld_desc.m_loc(), active_comm);
                     global::profiler.stop("direct_chi0_2d_scatter");
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached cplx U)");
-                    direct_chi0_proj->apply_cached(
-                        direct_chi0_large_cplx.data(), direct_chi0_small_cplx.data(), false);
+                    direct_chi0_proj->apply_cached(large.get(), direct_chi0_small_cplx.data(), false);
+                    large.reset();
                     direct_chi0_proj->release_workspace();
                     global::profiler.stop("direct_chi0_2d_shrink_gpu");
                     global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
@@ -3366,9 +3357,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         }
         direct_2d::store_blacs_chi0(this, direct_chi0_proj->small(), std::move(direct_chi0_q_blacs),
                                     std::move(direct_chi0_q_blacs_real));
-        direct_chi0_large_real.clear(); direct_chi0_large_real.shrink_to_fit();
         direct_chi0_small_real.clear(); direct_chi0_small_real.shrink_to_fit();
-        direct_chi0_large_cplx.clear(); direct_chi0_large_cplx.shrink_to_fit();
         direct_chi0_small_cplx.clear(); direct_chi0_small_cplx.shrink_to_fit();
         direct_chi0_proj.reset();
     }

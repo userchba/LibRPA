@@ -21,7 +21,7 @@ static void check_direct_bridge(const BlacsCtxtHandler &grid)
     direct_2d::BlacsAtomScatterPlan scatter;
     scatter.init(grid, desc, basis);
     const int ld = desc.lld();
-    std::vector<double> src(ld * desc.n_loc()), dst(src.size());
+    const std::size_t size = ld * desc.n_loc();
     // Reinitialize to the default layout after using the superatom layout.
     for (bool local : {true, false})
     {
@@ -32,10 +32,11 @@ static void check_direct_bridge(const BlacsCtxtHandler &grid)
         for (int step : {1, 2})
         {
             const auto value = [step](int i, int j) { return 1000 * step + 20 * i + j; };
+            auto src = direct_2d::host_room<double>(size);
             for (int j = 0; j < desc.n_loc(); ++j)
                 for (int i = 0; i < desc.m_loc(); ++i)
                     src[j * ld + i] = value(desc.indx_l2g_r(i), desc.indx_l2g_c(j));
-            const auto blocks = extract.extract_real_gamma(src.data(), ld, grid.comm());
+            auto blocks = extract.extract_real_gamma(std::move(src), ld, grid.comm());
             for (int a = 0; a < 4; ++a)
                 for (int b = 0; b < 4; ++b)
                 {
@@ -50,7 +51,8 @@ static void check_direct_bridge(const BlacsCtxtHandler &grid)
                         for (int j = offset[b]; j < offset[b + 1]; ++j)
                             assert(t.ptr()[(i - offset[a]) * basis[b] + j - offset[b]] == value(i, j));
                 }
-            scatter.scatter_gamma_upper_to_blacs<double, double>(blocks, 2.0, dst.data(), ld, grid.comm());
+            const auto dst = scatter.scatter_gamma_upper_to_blacs<double, double>(std::move(blocks), 2.0, ld, grid.comm());
+            assert(blocks.empty());
             for (int j = 0; j < desc.n_loc(); ++j)
                 for (int i = 0; i < desc.m_loc(); ++i)
                 {

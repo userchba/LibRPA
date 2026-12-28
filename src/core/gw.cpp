@@ -1678,7 +1678,6 @@ void G0W0::build_spacetime(
 
     std::map<double, Matz> Wc_tau_blacs_small;
     std::map<double, Matd> Wc_tau_blacs_small_real;
-    std::vector<double> wc_unfold_large_r_buf;
     std::unique_ptr<DistributedAbfProjection> wc_unfold_proj;
     direct_2d::BlacsToGdlaWPlan wc_extract_plan;
     const auto *tau_group = direct_2d::active_tau_group();
@@ -2327,14 +2326,13 @@ void G0W0::build_spacetime(
                                                   wc_small_proj.ptr(), 1, 1, sd.desc, active_blacs_ptr->ictxt);
                     wc_in.clear();
                 }
-                if (wc_unfold_large_r_buf.size() < std::max<std::size_t>(1, n_large))
-                    wc_unfold_large_r_buf.resize(std::max<std::size_t>(1, n_large));
+                auto large = direct_2d::host_room<double>(n_large);
                 profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
-                wc_unfold_proj->apply_real_cached(wc_small_proj.ptr(), wc_unfold_large_r_buf.data(), true);
+                wc_unfold_proj->apply_real_cached(wc_small_proj.ptr(), large.get(), true);
                 profiler.stop("direct_wc_unfold_gpu");
                 wc_small_proj.clear();
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.extract_real_gamma(wc_unfold_large_r_buf.data(), ld.m_loc(), active_comm);
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(std::move(large), ld.m_loc(), active_comm);
                 profiler.stop("direct_wc_extract_gdla");
             }
             else
@@ -2390,25 +2388,24 @@ void G0W0::build_spacetime(
 #pragma omp parallel for schedule(static) if(n_small >= 65536)
                 for (std::size_t k = 0; k < n_small; ++k) small_r[k] = p[k].real();
                 wc_small_proj.clear();
-                if (wc_unfold_large_r_buf.size() < std::max<std::size_t>(1, n_large))
-                    wc_unfold_large_r_buf.resize(std::max<std::size_t>(1, n_large));
+                auto large = direct_2d::host_room<double>(n_large);
                 profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
-                wc_unfold_proj->apply_real_cached(small_r.data(), wc_unfold_large_r_buf.data(), true);
+                wc_unfold_proj->apply_real_cached(small_r.data(), large.get(), true);
                 profiler.stop("direct_wc_unfold_gpu");
                 small_r.clear(); small_r.shrink_to_fit();
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.extract_real_gamma(wc_unfold_large_r_buf.data(), ld.m_loc(), active_comm);
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(std::move(large), ld.m_loc(), active_comm);
                 profiler.stop("direct_wc_extract_gdla");
             }
             else
             {
-                std::vector<cplxdb> large_c(std::max<std::size_t>(1, n_large));
+                auto large = direct_2d::host_room<cplxdb>(n_large);
                 profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
-                wc_unfold_proj->apply_cached(wc_small_proj.ptr(), large_c.data(), true);
+                wc_unfold_proj->apply_cached(wc_small_proj.ptr(), large.get(), true);
                 profiler.stop("direct_wc_unfold_gpu");
                 wc_small_proj.clear();
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.extract_real_gamma(large_c.data(), ld.m_loc(), active_comm);
+                Wc_libri_tau = wc_extract_plan.extract_real_gamma(std::move(large), ld.m_loc(), active_comm);
                 profiler.stop("direct_wc_extract_gdla");
             }
             }
