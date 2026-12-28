@@ -40,6 +40,8 @@ struct BlacsChi0Entry
 {
     ArrayDesc desc;
     std::map<double, std::map<Vector3_Order<double>, Matz>> blocks;
+    //! Used instead of blocks if chi0(i omega) is real.
+    std::map<double, std::map<Vector3_Order<double>, Matd>> real_blocks;
 };
 
 inline std::map<const Chi0 *, BlacsChi0Entry> &blacs_chi0_registry()
@@ -49,11 +51,13 @@ inline std::map<const Chi0 *, BlacsChi0Entry> &blacs_chi0_registry()
 }
 
 inline void store_blacs_chi0(const Chi0 *key, const ArrayDesc &desc,
-                             std::map<double, std::map<Vector3_Order<double>, Matz>> &&blocks)
+                             std::map<double, std::map<Vector3_Order<double>, Matz>> &&blocks,
+                             std::map<double, std::map<Vector3_Order<double>, Matd>> &&real_blocks)
 {
     auto &entry = blacs_chi0_registry()[key];
     entry.desc = desc;
     entry.blocks = std::move(blocks);
+    entry.real_blocks = std::move(real_blocks);
 }
 
 inline bool has_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<double> &q)
@@ -61,9 +65,11 @@ inline bool has_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<dou
     const auto &reg = blacs_chi0_registry();
     auto it = reg.find(key);
     if (it == reg.end()) return false;
-    auto fit = it->second.blocks.find(freq);
-    if (fit == it->second.blocks.end()) return false;
-    return fit->second.count(q) > 0;
+    const auto holds = [&](const auto &blocks) {
+        const auto fit = blocks.find(freq);
+        return fit != blocks.end() && fit->second.count(q) > 0;
+    };
+    return holds(it->second.blocks) || holds(it->second.real_blocks);
 }
 
 inline const ArrayDesc &get_blacs_chi0_desc(const Chi0 *key)
@@ -75,12 +81,28 @@ inline Matz take_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<do
 {
     auto &reg = blacs_chi0_registry();
     auto &entry = reg.at(key);
-    auto fit = entry.blocks.find(freq);
-    auto qit = fit->second.find(q);
-    Matz out = std::move(qit->second);
-    fit->second.erase(qit);
-    if (fit->second.empty()) entry.blocks.erase(fit);
-    if (entry.blocks.empty()) reg.erase(key);
+    const auto take = [&](auto &blocks) {
+        auto fit = blocks.find(freq);
+        auto qit = fit->second.find(q);
+        auto block = std::move(qit->second);
+        fit->second.erase(qit);
+        if (fit->second.empty()) blocks.erase(fit);
+        return block;
+    };
+    Matz out;
+    if (entry.real_blocks.count(freq))
+    {
+        const auto block = take(entry.real_blocks);
+        out = Matz(block.nr(), block.nc(), block.major());
+        const std::size_t n = block.size();
+        const double *src = block.ptr();
+        auto *dst = out.ptr();
+#pragma omp parallel for schedule(static) if(n >= 65536)
+        for (std::size_t k = 0; k < n; ++k) dst[k] = src[k];
+    }
+    else
+        out = take(entry.blocks);
+    if (entry.blocks.empty() && entry.real_blocks.empty()) reg.erase(key);
     return out;
 }
 

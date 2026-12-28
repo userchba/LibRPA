@@ -2412,6 +2412,7 @@ void G0W0::build_spacetime(
                 profiler.stop("direct_wc_extract_gdla");
             }
             }
+            wc_unfold_proj->release_workspace();
             profiler.stop("direct_wc_unfold_stream");
             for (const auto &w : Wc_libri_tau) n_obj_wc_libri += w.second.size();
 #ifdef LIBRPA_USE_LIBGDLA

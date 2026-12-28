@@ -61,21 +61,23 @@ void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, in
 {
     DistributedAbfProjection projection(grid, n, m, true);
     assert(projection.on_device() == device);
-    const Q first{0.1, 0.2, 0.3}, second{0.4, 0.2, 0.3};
+    const Q first{0.1, 0.2, 0.3}, second{0.4, 0.2, 0.3}, gamma{0, 0, 0};
     std::map<Q, ComplexMatrix> matrices;
-    for (const auto &q : {first, second})
+    for (const auto &q : {first, second, gamma})
     {
         auto &u = matrices[q];
         u.create(m, n);
         for (int i = 0; i < m; ++i)
-            for (int j = 0; j < n; ++j) u(i, j) = Z(0.07 * i - 0.09 * j, q.x + 0.1 + 0.02 * i * j);
+            for (int j = 0; j < n; ++j) u(i, j) = Z(0.07 * i - 0.09 * j, q == gamma ? 0 : q.x + 0.1 + 0.02 * i * j);
     }
     const auto tiles = distribute_transform(grid, matrices);
-    auto x = [](int i, int j) { return Z(0.31 + 0.02 * i, 0.05 * j - 0.2); };
     // apply() must replace the cached tile when q changes.
-    for (const auto &step : {std::pair{first, false}, {first, true}, {second, false}, {first, false}})
+    for (const auto &step : {std::pair{first, false}, {first, true}, {gamma, false}, {gamma, true},
+                             {second, false}, {first, false}})
     {
         const Q &q = step.first;
+        const bool real = q == gamma;
+        auto x = [real](int i, int j) { return Z(0.31 + 0.02 * i, real ? 0 : 0.05 * j - 0.2); };
         const bool unfold = step.second;
         const auto &u = matrices.at(q);
         const auto &a = unfold ? projection.small() : projection.large();
@@ -86,6 +88,18 @@ void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, in
             for (int i = 0; i < a.m_loc(); ++i)
                 in[i + j * a.lld()] = x(a.indx_l2g_r(i), a.indx_l2g_c(j));
         projection.apply(tiles, q, in.data(), out.data(), unfold);
+        std::vector<double> real_out(out.size());
+        if (real)
+        {
+            std::vector<double> real_in(in.size());
+            for (std::size_t k = 0; k < in.size(); ++k) real_in[k] = in[k].real();
+            projection.set_U(tiles, q);
+            assert(projection.u_is_real());
+            projection.apply_real_cached(real_in.data(), real_out.data(), unfold);
+            // The products must also work after the workspace is gone.
+            projection.release_workspace();
+            projection.apply_real_cached(real_in.data(), real_out.data(), unfold);
+        }
         auto left = [&](int i, int k) { return unfold ? std::conj(u(k, i)) : u(i, k); };
         for (int j = 0; j < b.n_loc(); ++j)
             for (int i = 0; i < b.m_loc(); ++i)
@@ -95,6 +109,7 @@ void check_distributed(const BlacsCtxtHandler &grid, bool device, int n = 11, in
                     for (int l = 0; l < a.n(); ++l)
                         ref += left(b.indx_l2g_r(i), k) * x(k, l) * std::conj(left(b.indx_l2g_c(j), l));
                 assert(std::abs(out[i + j * b.lld()] - ref) < 2.e-12);
+                assert(!real || std::abs(real_out[i + j * b.lld()] - ref) < 2.e-12);
             }
     }
 }

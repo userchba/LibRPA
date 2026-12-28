@@ -2786,6 +2786,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     std::unique_ptr<DistributedAbfProjection> direct_chi0_proj;
     direct_2d::BlacsAtomScatterPlan direct_chi0_scatter;
     std::map<double, std::map<Vector3_Order<double>, Matz>> direct_chi0_q_blacs;
+    // Takes the place of direct_chi0_q_blacs if the Green's functions and U are real.
+    std::map<double, std::map<Vector3_Order<double>, Matd>> direct_chi0_q_blacs_real;
+    bool real_direct_chi0 = false;
     std::vector<double> direct_chi0_large_real, direct_chi0_small_real;
     std::vector<std::complex<double>> direct_chi0_large_cplx, direct_chi0_small_cplx;
     if (use_direct_2d_shrink_chi0)
@@ -2795,16 +2798,23 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             use_gpu || gpu_q_batch());
         direct_chi0_proj->set_U(sinvS, qlist[0]);
         direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
+        real_direct_chi0 = std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real();
         const auto &sd = direct_chi0_proj->small();
+        const auto zeros = [&](auto &mat)
+        {
+            mat = init_local_mat<std::decay_t<decltype(*mat.ptr())>>(sd, MAJOR::COL);
+            mat.zero_out();
+        };
         for (const auto &freq : tfg.get_freq_nodes())
         {
-            auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-            mat = init_local_mat<std::complex<double>>(sd, MAJOR::COL);
-            mat.zero_out();
+            if (real_direct_chi0)
+                zeros(direct_chi0_q_blacs_real[freq][qlist[0]]);
+            else
+                zeros(direct_chi0_q_blacs[freq][qlist[0]]);
         }
         const std::size_t n_large = std::size_t(direct_chi0_proj->large().m_loc()) * direct_chi0_proj->large().n_loc();
         const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
-        if (std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real())
+        if (real_direct_chi0)
         {
             direct_chi0_large_real.resize(std::max<std::size_t>(1, n_large));
             direct_chi0_small_real.resize(std::max<std::size_t>(1, n_small));
@@ -3178,7 +3188,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 const auto &sd_desc = direct_chi0_proj->small();
                 const std::size_t n_small = std::size_t(sd_desc.m_loc()) * sd_desc.n_loc();
                 const int nfreq = as_int(tfg.get_n_grids());
-                if (std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real())
+                if (real_direct_chi0)
                 {
                     direct_chi0_scatter.scatter_gamma_upper_to_blacs<Tdata, double>(
                         local_chi0s, spin_factor, direct_chi0_large_real.data(), ld_desc.m_loc(), active_comm);
@@ -3187,17 +3197,18 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached real U)");
                     direct_chi0_proj->apply_real_cached(
                         direct_chi0_large_real.data(), direct_chi0_small_real.data(), false);
+                    direct_chi0_proj->release_workspace();
                     global::profiler.stop("direct_chi0_2d_shrink_gpu");
                     global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
                     for (int ifreq = 0; ifreq < nfreq; ++ifreq)
                     {
                         const double freq = tfg.get_freq_nodes()[ifreq];
                         const double trans = tfg.get_costrans_t2f()(ifreq, it);
-                        auto *dst = direct_chi0_q_blacs[freq][qlist[0]].ptr();
+                        double *dst = direct_chi0_q_blacs_real.at(freq).at(qlist[0]).ptr();
                         const double *src = direct_chi0_small_real.data();
 #pragma omp parallel for schedule(static) if(n_small >= 65536)
                         for (std::size_t k = 0; k < n_small; ++k)
-                            dst[k] += std::complex<double>(trans * src[k], 0.0);
+                            dst[k] += trans * src[k];
                     }
                     global::profiler.stop("direct_chi0_2d_ft_tw");
                 }
@@ -3210,6 +3221,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached cplx U)");
                     direct_chi0_proj->apply_cached(
                         direct_chi0_large_cplx.data(), direct_chi0_small_cplx.data(), false);
+                    direct_chi0_proj->release_workspace();
                     global::profiler.stop("direct_chi0_2d_shrink_gpu");
                     global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
                     for (int ifreq = 0; ifreq < nfreq; ++ifreq)
@@ -3329,64 +3341,31 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             global::profiler.start("direct_chi0_2d_inter_reduce", "Inter-group reduce chi0(w) to owner group");
             const auto &freq_nodes = tfg.get_freq_nodes();
             const std::size_t n_freq = freq_nodes.size();
-            const bool real_only_chi0 = std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real();
             std::vector<MPI_Request> reqs;
             reqs.reserve(n_freq * 2);
-            if (real_only_chi0)
+            const auto reduce = [&](auto &blocks)
             {
-                // Real chi0(i*omega) at Gamma with real U: pack real part to halve inter-group bandwidth.
-                std::vector<std::vector<double>> re_bufs(n_freq);
                 for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
                 {
-                    const double freq = freq_nodes[ifreq];
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    const std::size_t n_elem = mat.size();
-                    re_bufs[ifreq].resize(n_elem);
-                    const auto *src = mat.ptr();
-                    double *dst = re_bufs[ifreq].data();
-#pragma omp parallel for schedule(static) if(n_elem >= 65536)
-                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = src[k].real();
-                    if (tau_group->group_id != owner)
-                        direct_chi0_q_blacs.erase(freq);
-                    direct_2d::mpi_ireduce_sum_doubles(dst, n_elem, owner, tau_group->inter_comm, reqs);
+                    auto &mat = blocks.at(freq_nodes[ifreq]).at(qlist[0]);
+                    const std::size_t n_doubles = mat.size() * (sizeof(*mat.ptr()) / sizeof(double));
+                    direct_2d::mpi_ireduce_sum_doubles(mat.ptr(), n_doubles, as_int(ifreq) % tau_group->n_groups,
+                                                       tau_group->inter_comm, reqs);
                 }
                 if (!reqs.empty())
                     MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
                 for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    if (tau_group->group_id != owner) continue;
-                    const double freq = freq_nodes[ifreq];
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    const std::size_t n_elem = mat.size();
-                    auto *dst = mat.ptr();
-                    const double *src = re_bufs[ifreq].data();
-#pragma omp parallel for schedule(static) if(n_elem >= 65536)
-                    for (std::size_t k = 0; k < n_elem; ++k) dst[k] = std::complex<double>(src[k], 0.0);
-                }
-            }
+                    if (tau_group->group_id != as_int(ifreq) % tau_group->n_groups)
+                        blocks.erase(freq_nodes[ifreq]);
+            };
+            if (real_direct_chi0)
+                reduce(direct_chi0_q_blacs_real);
             else
-            {
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const double freq = freq_nodes[ifreq];
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    auto &mat = direct_chi0_q_blacs[freq][qlist[0]];
-                    direct_2d::mpi_ireduce_sum_doubles(mat.ptr(), mat.size() * 2, owner, tau_group->inter_comm, reqs);
-                }
-                if (!reqs.empty())
-                    MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
-                for (std::size_t ifreq = 0; ifreq < n_freq; ++ifreq)
-                {
-                    const int owner = as_int(ifreq) % tau_group->n_groups;
-                    if (tau_group->group_id != owner)
-                        direct_chi0_q_blacs.erase(freq_nodes[ifreq]);
-                }
-            }
+                reduce(direct_chi0_q_blacs);
             global::profiler.stop("direct_chi0_2d_inter_reduce");
         }
-        direct_2d::store_blacs_chi0(this, direct_chi0_proj->small(), std::move(direct_chi0_q_blacs));
+        direct_2d::store_blacs_chi0(this, direct_chi0_proj->small(), std::move(direct_chi0_q_blacs),
+                                    std::move(direct_chi0_q_blacs_real));
         direct_chi0_large_real.clear(); direct_chi0_large_real.shrink_to_fit();
         direct_chi0_small_real.clear(); direct_chi0_small_real.shrink_to_fit();
         direct_chi0_large_cplx.clear(); direct_chi0_large_cplx.shrink_to_fit();

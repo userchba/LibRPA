@@ -72,6 +72,17 @@ int main(int argc, char **argv)
         grid.init();
         grid.set_square_grid();
         check_direct_bridge(grid);
+        // A real chi0 comes back complex, and the last matrix removes the entry.
+        const Vector3_Order<double> q{0, 0, 0};
+        Matd chi(2, 3, MAJOR::COL);
+        for (int k = 0; k < 6; ++k) chi.ptr()[k] = k - 2.5;
+        std::map<double, std::map<Vector3_Order<double>, Matd>> real_blocks;
+        real_blocks[0.5][q] = chi;
+        direct_2d::store_blacs_chi0(nullptr, ArrayDesc(grid), {}, std::move(real_blocks));
+        assert(direct_2d::has_blacs_chi0(nullptr, 0.5, q) && !direct_2d::has_blacs_chi0(nullptr, 1.0, q));
+        const auto back = direct_2d::take_blacs_chi0(nullptr, 0.5, q);
+        for (int k = 0; k < 6; ++k) assert(back.ptr()[k] == std::complex<double>(k - 2.5));
+        assert(!direct_2d::has_blacs_chi0(nullptr, 0.5, q));
         if (grid.myid == 0) std::cout << "direct 2D bridge checks passed" << std::endl;
     }
     MPI_Finalize();
