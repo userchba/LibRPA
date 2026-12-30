@@ -1,10 +1,12 @@
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <utility>
 #include <vector>
 
+#include "../core/abf_projection.h"
 #include "../core/ri.h"
 #include "../core/direct_2d_bridge.h"
 
@@ -66,6 +68,147 @@ static void check_direct_bridge(const BlacsCtxtHandler &grid)
     }
 }
 
+static void check_sym_packed_and_panels(const BlacsCtxtHandler &grid)
+{
+    const AtomicBasis basis(std::vector<std::size_t>{6, 8, 5, 7, 6, 8}); // n = 40
+    const int n = as_int(basis.nb_total);
+    const int m = 16;
+    const Vector3_Order<double> q{0, 0, 0};
+
+    DistributedAbfProjection proj(grid, n, m, false);
+    const auto &ld_desc = proj.large();
+    const auto &sd_desc = proj.small();
+    const int block = ld_desc.nb();
+
+    // 1. Test SymPackedLayout pack / axpy_from_full / unpack_full_host & sym chi0 registry
+    direct_2d::SymPackedLayout sym_layout;
+    sym_layout.init(sd_desc);
+    const auto sym_val = [](int i, int j) {
+        const int a = std::min(i, j), b = std::max(i, j);
+        return 0.3 * a - 0.17 * b + 0.05 * (a * b % 13) + (i == j ? 2.0 : 0.0);
+    };
+    Matd full_s(sd_desc.m_loc(), sd_desc.n_loc(), MAJOR::COL);
+    for (int j = 0; j < sd_desc.n_loc(); ++j)
+        for (int i = 0; i < sd_desc.m_loc(); ++i)
+            full_s(i, j) = sym_val(sd_desc.indx_l2g_r(i), sd_desc.indx_l2g_c(j));
+
+    std::vector<double> packed(sym_layout.packed_size, 0.0);
+    sym_layout.pack(full_s.ptr(), packed.data());
+    sym_layout.axpy_from_full(0.5, full_s.ptr(), packed.data());
+    const auto unpacked = sym_layout.unpack_full_host(packed.data(), sd_desc);
+    for (int j = 0; j < sd_desc.n_loc(); ++j)
+        for (int i = 0; i < sd_desc.m_loc(); ++i)
+            assert(std::abs(unpacked(i, j) - 1.5 * full_s(i, j)) < 1e-13);
+
+    {
+        std::map<double, std::map<Vector3_Order<double>, std::vector<double>>> sym_map;
+        sym_map[0.25][q] = packed;
+        direct_2d::store_blacs_chi0_sym(nullptr, sd_desc, std::move(sym_map));
+        assert(direct_2d::has_blacs_chi0(nullptr, 0.25, q));
+        assert(direct_2d::has_blacs_chi0_sym(nullptr, 0.25, q));
+        const auto real_back = direct_2d::take_blacs_chi0_real(nullptr, 0.25, q);
+        for (std::size_t k = 0; k < full_s.size(); ++k)
+            assert(std::abs(real_back.ptr()[k] - 1.5 * full_s.ptr()[k]) < 1e-13);
+        assert(!direct_2d::has_blacs_chi0(nullptr, 0.25, q));
+    }
+
+    // 2. Test real_tiles AbfTransform + multi-panel shrink & unfold parity against apply_real_cached
+    AbfTransform u_real(grid, m, n);
+    Matd u_tile(u_real.desc.m_loc(), u_real.desc.n_loc(), MAJOR::COL);
+    for (int j = 0; j < u_real.desc.n_loc(); ++j)
+        for (int i = 0; i < u_real.desc.m_loc(); ++i)
+            u_tile(i, j) = std::sin(0.7 * u_real.desc.indx_l2g_r(i) + 1.1 * u_real.desc.indx_l2g_c(j));
+    u_real.real_tiles.emplace(q, std::move(u_tile));
+    proj.set_U(u_real, q);
+    assert(proj.u_is_real());
+
+    // Build symmetric large matrix and atom-pair upper blocks
+    const auto large_val = [](int i, int j) {
+        const int a = std::min(i, j), b = std::max(i, j);
+        return std::cos(0.3 * a + 0.2 * b) + (i == j ? 1.5 : 0.0);
+    };
+    const int ld_l = ld_desc.m_loc();
+    auto large_full = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(ld_l) * ld_desc.n_loc()));
+    for (int j = 0; j < ld_desc.n_loc(); ++j)
+        for (int i = 0; i < ld_desc.m_loc(); ++i)
+            large_full[std::size_t(j) * ld_l + i] = large_val(ld_desc.indx_l2g_r(i), ld_desc.indx_l2g_c(j));
+
+    std::vector<double> ref_shrink(std::max<std::size_t>(1, std::size_t(sd_desc.m_loc()) * sd_desc.n_loc()));
+    proj.apply_real_cached(large_full.get(), ref_shrink.data(), false);
+
+    direct_2d::BlacsToGdlaWPlan extract_ref, extract_panel;
+    extract_ref.init(grid, ld_desc, basis);
+    extract_panel.init(grid, ld_desc, basis);
+    auto large_copy = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(ld_l) * ld_desc.n_loc()));
+    std::copy_n(large_full.get(), std::size_t(ld_l) * ld_desc.n_loc(), large_copy.get());
+    auto blocks_orig = extract_ref.extract_real_gamma(std::move(large_copy), ld_l, grid.comm());
+
+    direct_2d::BlacsAtomScatterPlan scatter;
+    scatter.init(grid, ld_desc, basis);
+
+    // Reference unfold from full_s
+    auto ref_unfold = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(ld_l) * ld_desc.n_loc()));
+    proj.apply_real_cached(full_s.ptr(), ref_unfold.get(), true);
+    auto ref_unfold_blocks = extract_ref.extract_real_gamma(std::move(ref_unfold), ld_l, grid.comm());
+
+    // Pack full_s for symmetric unfold
+    std::vector<double> full_s_packed(sym_layout.packed_size, 0.0);
+    sym_layout.pack(full_s.ptr(), full_s_packed.data());
+
+    const int stride = block * ld_desc.npcols();
+    const int max_p = std::max(1, (n + stride - 1) / stride);
+    for (int req_p : {1, 2, 3})
+    {
+        proj.set_panel_count(req_p);
+        assert(static_cast<int>(proj.panels().size()) == std::min(req_p, max_p));
+        auto blocks_copy = blocks_orig;
+        const auto &panels = proj.panels();
+
+        // Streamed panel scatter + shrink
+        proj.begin_real_shrink();
+        for (std::size_t p = 0; p < panels.size(); ++p)
+        {
+            const auto &cp = panels[p];
+            auto pbuf = scatter.scatter_gamma_upper_to_blacs_panel<double, double>(
+                blocks_copy, 1.0, cp.large_panel.m_loc(), cp.large_panel.n_loc(),
+                cp.col_begin, cp.col_end, grid.comm(), (p + 1 == panels.size()) ? &blocks_copy : nullptr);
+            proj.accumulate_real_shrink_panel(as_int(p), pbuf.get());
+        }
+        assert(blocks_copy.empty());
+        std::vector<double> got_shrink(ref_shrink.size(), 0.0);
+        proj.finish_real_shrink(got_shrink.data());
+        for (std::size_t k = 0; k < std::size_t(sd_desc.m_loc()) * sd_desc.n_loc(); ++k)
+            assert(std::abs(got_shrink[k] - ref_shrink[k]) < 1e-12);
+
+        // Streamed panel symmetric unfold + extract
+        auto upper = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(sd_desc.m_loc()) * sd_desc.n_loc()));
+        sym_layout.unpack_upper_half_diag(full_s_packed.data(), upper.get());
+        proj.begin_real_unfold_upper_half_diag(upper.get());
+        std::vector<double *> pair_ptrs;
+        auto got_blocks = extract_panel.allocate_real_gamma_panels(proj.panel_ranges(), grid.comm(), pair_ptrs);
+        for (std::size_t p = 0; p < panels.size(); ++p)
+        {
+            const auto &cp = panels[p];
+            const std::size_t np = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
+            auto pbuf = direct_2d::host_room<double>(std::max<std::size_t>(1, np));
+            proj.compute_real_unfold_panel(as_int(p), pbuf.get());
+            extract_panel.extract_real_gamma_panel(as_int(p), std::move(pbuf),
+                                                   cp.large_panel.m_loc(), pair_ptrs, grid.comm());
+        }
+        proj.end_real_unfold();
+
+        assert(got_blocks.size() == ref_unfold_blocks.size());
+        for (const auto &[I, rights] : ref_unfold_blocks)
+            for (const auto &[key, t_ref] : rights)
+            {
+                const auto &t_got = got_blocks.at(I).at(key);
+                assert(t_got.get_shape_all() == t_ref.get_shape_all());
+                for (std::size_t k = 0; k < t_ref.get_shape_all(); ++k)
+                    assert(std::abs(t_got.ptr()[k] - t_ref.ptr()[k]) < 1e-12);
+            }
+    }
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -74,6 +217,7 @@ int main(int argc, char **argv)
         grid.init();
         grid.set_square_grid();
         check_direct_bridge(grid);
+        check_sym_packed_and_panels(grid);
         // A real chi0 comes back complex, and the last matrix removes the entry.
         const Vector3_Order<double> q{0, 0, 0};
         Matd chi(2, 3, MAJOR::COL);

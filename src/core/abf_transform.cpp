@@ -33,6 +33,17 @@ Matz AbfTransform::on(const ArrayDesc &target, const Vector3_Order<double> &q) c
 {
     if (target.m() != desc.m() || target.n() != desc.n())
         throw std::invalid_argument("The auxiliary transformation has another shape");
+    if (!tiles.count(q) && real_tiles.count(q))
+    {
+        const Matd real = on_real(target, q);
+        Matz result(real.nr(), real.nc(), MAJOR::COL);
+        const std::size_t n = real.size();
+        const double *src = real.ptr();
+        auto *dst = result.ptr();
+#pragma omp parallel for schedule(static) if(n >= 65536)
+        for (std::size_t k = 0; k < n; ++k) dst[k] = src[k];
+        return result;
+    }
     const Matz &tile = tiles.at(q);
     if (target.ictxt() == desc.ictxt())
     {
@@ -52,6 +63,35 @@ Matz AbfTransform::on(const ArrayDesc &target, const Vector3_Order<double> &q) c
         const bool mine = grid == label;
         redistribute_matrix(desc.m(), desc.n(), tile.ptr(), &desc, mine ? result.ptr() : nullptr,
                             mine ? &target : nullptr, desc.ictxt());
+    }
+    return result;
+}
+
+Matd AbfTransform::on_real(const ArrayDesc &target, const Vector3_Order<double> &q) const
+{
+    if (target.m() != desc.m() || target.n() != desc.n())
+        throw std::invalid_argument("The auxiliary transformation has another shape");
+    const Matd &tile = real_tiles.at(q);
+    if (target.ictxt() == desc.ictxt())
+    {
+        if (target.mb() != desc.mb() || target.nb() != desc.nb())
+            throw std::invalid_argument("The auxiliary transformation has another block size");
+        return tile;
+    }
+
+    int label = desc.myid();
+    MPI_Bcast(&label, 1, MPI_INT, 0, target.comm());
+    std::vector<int> labels(desc.nprocs());
+    MPI_Allgather(&label, 1, MPI_INT, labels.data(), 1, MPI_INT, desc.comm());
+    auto result = init_local_mat<double>(target, MAJOR::COL);
+    int dummy[9]{};
+    dummy[1] = -1;
+    for (const int grid : std::set<int>(labels.begin(), labels.end()))
+    {
+        const bool mine = grid == label;
+        ScalapackConnector::pgemr2d_f(desc.m(), desc.n(), tile.ptr(), 1, 1, desc.desc,
+                                      mine ? result.ptr() : nullptr, 1, 1,
+                                      mine ? target.desc : dummy, desc.ictxt());
     }
     return result;
 }

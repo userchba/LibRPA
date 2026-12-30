@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -22,24 +23,39 @@ namespace librpa_int
 // path when U (e.g. Gamma point) and input matrices are purely real.
 class DistributedAbfProjection
 {
+public:
+    struct ColumnPanel
+    {
+        int col_begin = 0;
+        int col_end = 0;
+        int u_local_col_off = 0;
+        ArrayDesc large_panel;
+        ArrayDesc rect_panel;
+    };
+
+private:
     using Z = std::complex<double>;
     ArrayDesc large_, small_, rect_;
-    std::size_t rect_size_ = 1, square_size_ = 1;
+    std::size_t rect_size_ = 1, square_size_ = 1, small_size_ = 1;
+    std::size_t max_panel_large_ = 1, max_panel_rect_ = 1;
+    std::vector<ColumnPanel> panels_;
     // The tile of the last set_U and its key in the transformation.
     Matz local_u_;
+    Matd local_u_real_mat_;
     const Matz *u_key_ = nullptr;
+    const Matd *u_real_key_ = nullptr;
     std::vector<Z> host_tmp_;
-    std::vector<double> local_u_real_, host_tmp_real_;
+    std::vector<double> local_u_real_, host_tmp_real_, host_accum_;
     bool u_is_real_ = false;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
-    // U in the type of its values, and the two matrices that a product needs besides it.
-    std::optional<ddla::vector<double>> device_u_, device_work_;
+    // U in the type of its values, the persistent small accumulator/input, and panel scratch.
+    std::optional<ddla::vector<double>> device_u_, device_accum_, device_work_;
 
     // Room for n elements of T. A change of size loses the content.
     template <typename T>
     T *device_room(std::optional<ddla::vector<double>> &room, std::size_t n)
     {
-        const std::size_t size = n * (sizeof(T) / sizeof(double));
+        const std::size_t size = std::max<std::size_t>(1, n) * (sizeof(T) / sizeof(double));
         if (!room || room->size() != size) room.emplace(rect_.ddla_handle(), size);
         return reinterpret_cast<T *>(room->data());
     }
@@ -55,6 +71,66 @@ class DistributedAbfProjection
     static std::size_t count(const ArrayDesc &d)
     {
         return std::size_t(d.m_loc()) * d.n_loc();
+    }
+
+    const double *host_u_real_ptr() const
+    {
+        return local_u_real_mat_.size() > 0 ? local_u_real_mat_.ptr() : local_u_real_.data();
+    }
+
+    static double resolve_panel_budget_bytes()
+    {
+        // Default 1024 MiB/rank: keeps panels=1 on 72/288/576BN (avoiding redundant U broadcasts)
+        // while automatically streaming 2-4+ panels on 1152/2304BN+ where large tiles exceed 1 GiB/rank.
+        double mb = 1024.0;
+        if (const char *env = std::getenv("LIBRPA_DIRECT_PANEL_MB"))
+        {
+            const double req = std::atof(env);
+            if (req <= 0.0) return 0.0;
+            mb = req;
+        }
+        return mb * 1024.0 * 1024.0;
+    }
+
+    void build_panels(int n_panels_req)
+    {
+        const int n = large_.n();
+        const int m = small_.m();
+        const int block = rect_.mb();
+        const int stride = block * rect_.npcols();
+        const int n_strides = std::max(1, (n + stride - 1) / stride);
+        const int n_panels = std::max(1, std::min(n_panels_req, n_strides));
+
+        panels_.clear();
+        panels_.reserve(static_cast<std::size_t>(n_panels));
+        max_panel_large_ = 1;
+        max_panel_rect_ = 1;
+        for (int p = 0; p < n_panels; ++p)
+        {
+            const int s0 = (n_strides * p) / n_panels;
+            const int s1 = (n_strides * (p + 1)) / n_panels;
+            const int c0 = s0 * stride;
+            const int c1 = std::min(n, s1 * stride);
+            if (c0 >= c1) continue;
+            ColumnPanel cp;
+            cp.col_begin = c0;
+            cp.col_end = c1;
+            cp.u_local_col_off = s0 * block;
+            cp.large_panel = ArrayDesc(large_);
+            cp.large_panel.init(n, c1 - c0, block, block, 0, 0);
+            cp.rect_panel = ArrayDesc(rect_);
+            cp.rect_panel.init(m, c1 - c0, block, block, 0, 0);
+#ifdef LIBRPA_USE_DDLA
+            if (rect_.ddla_handle())
+            {
+                cp.large_panel.set_ddla_handle(rect_.ddla_handle());
+                cp.rect_panel.set_ddla_handle(rect_.ddla_handle());
+            }
+#endif
+            max_panel_large_ = std::max(max_panel_large_, count(cp.large_panel));
+            max_panel_rect_ = std::max(max_panel_rect_, count(cp.rect_panel));
+            panels_.push_back(std::move(cp));
+        }
     }
 
     void products(bool unfold, const Z *in, const Z *u, Z *tmp, Z *out) const
@@ -108,7 +184,17 @@ public:
         small_.init(m, m, block, block, 0, 0);
         large_.init(n, n, block, block, 0, 0);
         rect_size_ = std::max<std::size_t>(1, count(rect_));
-        square_size_ = std::max({std::size_t(1), count(large_), count(small_)});
+        small_size_ = std::max<std::size_t>(1, count(small_));
+        square_size_ = std::max({std::size_t(1), count(large_), small_size_});
+        int n_panels_init = 1;
+        const double budget_bytes = resolve_panel_budget_bytes();
+        if (budget_bytes > 0.0)
+        {
+            double local_bytes = static_cast<double>(count(large_)) * sizeof(double);
+            MPI_Allreduce(MPI_IN_PLACE, &local_bytes, 1, MPI_DOUBLE, MPI_MAX, rect_.comm());
+            n_panels_init = std::max(1, static_cast<int>(std::ceil(local_bytes / budget_bytes)));
+        }
+        build_panels(n_panels_init);
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (request_gpu)
         {
@@ -119,8 +205,12 @@ public:
                 ddla::DDLA_CHECK(ddla::ddlaSetDevice(h));
                 try
                 {
-                    // Only a check. set_U and the products take what their type needs.
-                    device_work_.emplace(h, 2 * (2 * rect_size_ + square_size_));
+                    // Probe the real panel-streamed working set so large systems do not falsely
+                    // fall back to CPU because of an unpaneled complex probe.
+                    const std::size_t probe_doubles =
+                        rect_size_ + small_size_ +
+                        std::max(small_size_, max_panel_large_ + max_panel_rect_);
+                    device_work_.emplace(h, probe_doubles);
                     ready = 1;
                 }
                 catch (const std::exception &e)
@@ -132,6 +222,11 @@ public:
             if (ready)
             {
                 for (auto d : {&large_, &small_, &rect_}) d->set_ddla_handle(h);
+                for (auto &cp : panels_)
+                {
+                    cp.large_panel.set_ddla_handle(h);
+                    cp.rect_panel.set_ddla_handle(h);
+                }
                 release_workspace();
                 return;
             }
@@ -145,12 +240,42 @@ public:
 
     const ArrayDesc &large() const { return large_; }
     const ArrayDesc &small() const { return small_; }
+    const std::vector<ColumnPanel> &panels() const { return panels_; }
+    std::vector<std::pair<int, int>> panel_ranges() const
+    {
+        std::vector<std::pair<int, int>> ranges;
+        ranges.reserve(panels_.size());
+        for (const auto &cp : panels_) ranges.emplace_back(cp.col_begin, cp.col_end);
+        return ranges;
+    }
+    void set_panel_count(int n_panels) { build_panels(n_panels); }
     bool on_device() const { return host_tmp_.empty(); }
     bool u_is_real() const { return u_is_real_; }
 
     // Collective on the grid of u, which can be larger than the grid of this object.
     void set_U(const AbfTransform &u, const Vector3_Order<double> &q)
     {
+        if (u.has_real(q))
+        {
+            local_u_ = Matz();
+            u_key_ = nullptr;
+            std::vector<double>().swap(local_u_real_);
+            local_u_real_mat_ = u.on_real(rect_, q);
+            u_real_key_ = &u.real_tiles.at(q);
+            u_is_real_ = true;
+            if (!on_device()) host_tmp_real_.resize(rect_size_);
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+            if (on_device())
+            {
+                upload_u(local_u_real_mat_.ptr());
+                local_u_real_mat_ = Matd();
+            }
+#endif
+            return;
+        }
+
+        local_u_real_mat_ = Matd();
+        u_real_key_ = nullptr;
         local_u_ = u.on(rect_, q);
         u_key_ = &u.tiles.at(q);
         const Z *values = local_u_.ptr();
@@ -185,7 +310,7 @@ public:
 
     void apply_cached(const Z *in, Z *out, bool unfold)
     {
-        if (u_key_ == nullptr) throw std::logic_error("set_U must be called before apply_cached");
+        if (u_key_ == nullptr) throw std::logic_error("set_U with complex tiles must be called before apply_cached");
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
@@ -210,7 +335,7 @@ public:
 
     void apply_real_cached(const double *in, double *out, bool unfold)
     {
-        if (u_key_ == nullptr || !u_is_real_)
+        if ((u_key_ == nullptr && u_real_key_ == nullptr) || !u_is_real_)
             throw std::logic_error("apply_real_cached requires cached real U");
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
@@ -225,7 +350,164 @@ public:
             return;
         }
 #endif
-        products_real(unfold, in, local_u_real_.data(), host_tmp_real_.data(), out);
+        products_real(unfold, in, host_u_real_ptr(), host_tmp_real_.data(), out);
+    }
+
+    // Streamed real shrink: out = sum_p (U P_p) U_p^T where P_p holds columns [col_begin, col_end).
+    void begin_real_shrink()
+    {
+        if ((u_key_ == nullptr && u_real_key_ == nullptr) || !u_is_real_)
+            throw std::logic_error("begin_real_shrink requires cached real U");
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            device_room<double>(device_accum_, small_size_);
+            return;
+        }
+#endif
+        host_accum_.assign(small_size_, 0.0);
+    }
+
+    void accumulate_real_shrink_panel(int panel_idx, const double *panel_in)
+    {
+        const auto &cp = panels_.at(static_cast<std::size_t>(panel_idx));
+        const int n = large_.m();
+        const int m = small_.m();
+        const int ncols = cp.col_end - cp.col_begin;
+        const double beta = panel_idx == 0 ? 0.0 : 1.0;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            double *du = device_u_->data();
+            double *accum = device_accum_->data();
+            double *work = device_room<double>(device_work_, max_panel_large_ + max_panel_rect_);
+            double *d_panel = work;
+            double *d_tmp = work + max_panel_large_;
+            LaConnector::copy_local(d_panel, panel_in, count(cp.large_panel), cp.large_panel);
+            LaConnector::pgemm('N', 'N', m, ncols, n, 1.0, du, 1, 1, rect_,
+                               d_panel, 1, 1, cp.large_panel, 0.0, d_tmp, 1, 1, cp.rect_panel);
+            const double *du_k = cp.rect_panel.n_loc() > 0
+                                     ? du + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                     : du;
+            LaConnector::pgemm('N', 'T', m, m, ncols, 1.0, d_tmp, 1, 1, cp.rect_panel,
+                               du_k, 1, 1, cp.rect_panel, beta, accum, 1, 1, small_);
+            return;
+        }
+#endif
+        const double *hu = host_u_real_ptr();
+        if (host_tmp_real_.size() < max_panel_rect_) host_tmp_real_.resize(max_panel_rect_);
+        LaConnector::pgemm('N', 'N', m, ncols, n, 1.0, hu, 1, 1, rect_,
+                           panel_in, 1, 1, cp.large_panel, 0.0, host_tmp_real_.data(), 1, 1,
+                           cp.rect_panel);
+        const double *hu_k = cp.rect_panel.n_loc() > 0
+                                 ? hu + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                 : hu;
+        LaConnector::pgemm('N', 'T', m, m, ncols, 1.0, host_tmp_real_.data(), 1, 1, cp.rect_panel,
+                           hu_k, 1, 1, cp.rect_panel, beta, host_accum_.data(), 1, 1, small_);
+    }
+
+    void finish_real_shrink(double *small_out)
+    {
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            LaConnector::copy_local(small_out, device_accum_->data(), count(small_), small_);
+            LaConnector::synchronize(small_);
+            device_accum_.reset();
+            release_workspace();
+            return;
+        }
+#endif
+        std::copy_n(host_accum_.data(), count(small_), small_out);
+        std::vector<double>().swap(host_accum_);
+    }
+
+    // Streamed real unfold: panel_p = U^T (W_small U_p).
+    void begin_real_unfold(const double *small_in)
+    {
+        if ((u_key_ == nullptr && u_real_key_ == nullptr) || !u_is_real_)
+            throw std::logic_error("begin_real_unfold requires cached real U");
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            double *d_small = device_room<double>(device_accum_, small_size_);
+            LaConnector::copy_local(d_small, small_in, count(small_), small_);
+            LaConnector::synchronize(small_);
+            return;
+        }
+#endif
+        host_accum_.assign(small_in, small_in + count(small_));
+    }
+
+    // Same as begin_real_unfold, reconstructing full symmetric W_small = upper + upper^T on backend.
+    void begin_real_unfold_upper_half_diag(const double *upper_half_diag_in)
+    {
+        if ((u_key_ == nullptr && u_real_key_ == nullptr) || !u_is_real_)
+            throw std::logic_error("begin_real_unfold_upper_half_diag requires cached real U");
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            double *d_small = device_room<double>(device_accum_, small_size_);
+            double *d_upper = device_room<double>(
+                device_work_, std::max(small_size_, max_panel_large_ + max_panel_rect_));
+            LaConnector::copy_local(d_upper, upper_half_diag_in, count(small_), small_);
+            LaConnector::symmetrize_from_upper_half_diag(small_.m(), d_upper, d_small, small_);
+            LaConnector::synchronize(small_);
+            return;
+        }
+#endif
+        host_accum_.resize(small_size_);
+        LaConnector::symmetrize_from_upper_half_diag(small_.m(), upper_half_diag_in,
+                                                     host_accum_.data(), small_);
+    }
+
+    void compute_real_unfold_panel(int panel_idx, double *panel_out)
+    {
+        const auto &cp = panels_.at(static_cast<std::size_t>(panel_idx));
+        const int n = large_.m();
+        const int m = small_.m();
+        const int ncols = cp.col_end - cp.col_begin;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            double *du = device_u_->data();
+            double *d_small = device_accum_->data();
+            double *work = device_room<double>(
+                device_work_, std::max(small_size_, max_panel_large_ + max_panel_rect_));
+            double *d_panel = work;
+            double *d_tmp = work + max_panel_large_;
+            const double *du_k = cp.rect_panel.n_loc() > 0
+                                     ? du + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                     : du;
+            LaConnector::pgemm('N', 'N', m, ncols, m, 1.0, d_small, 1, 1, small_,
+                               du_k, 1, 1, cp.rect_panel, 0.0, d_tmp, 1, 1, cp.rect_panel);
+            LaConnector::pgemm('T', 'N', n, ncols, m, 1.0, du, 1, 1, rect_,
+                               d_tmp, 1, 1, cp.rect_panel, 0.0, d_panel, 1, 1, cp.large_panel);
+            LaConnector::copy_local(panel_out, d_panel, count(cp.large_panel), cp.large_panel);
+            LaConnector::synchronize(cp.large_panel);
+            return;
+        }
+#endif
+        const double *hu = host_u_real_ptr();
+        if (host_tmp_real_.size() < max_panel_rect_) host_tmp_real_.resize(max_panel_rect_);
+        const double *hu_k = cp.rect_panel.n_loc() > 0
+                                 ? hu + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                 : hu;
+        LaConnector::pgemm('N', 'N', m, ncols, m, 1.0, host_accum_.data(), 1, 1, small_,
+                           hu_k, 1, 1, cp.rect_panel, 0.0, host_tmp_real_.data(), 1, 1,
+                           cp.rect_panel);
+        LaConnector::pgemm('T', 'N', n, ncols, m, 1.0, hu, 1, 1, rect_,
+                           host_tmp_real_.data(), 1, 1, cp.rect_panel, 0.0, panel_out, 1, 1,
+                           cp.large_panel);
+    }
+
+    void end_real_unfold()
+    {
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        device_accum_.reset();
+#endif
+        std::vector<double>().swap(host_accum_);
+        release_workspace();
     }
 
     //! Free the device matrices that only the products need. U stays on the device.

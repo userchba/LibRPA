@@ -100,6 +100,8 @@ using WcFreqQ = std::map<double, std::map<Vector3_Order<double>, matrix_m<T>>>;
 struct WcFreqQResult
 {
     WcFreqQ<double> real_q;
+    //! Upper-triangle packed real symmetric Gamma tiles (g_row <= g_col), half the host RAM of real_q.
+    std::map<double, std::map<Vector3_Order<double>, std::vector<double>>> real_sym_q;
     WcFreqQ<std::complex<double>> complex_q;
 };
 

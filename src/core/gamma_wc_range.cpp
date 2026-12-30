@@ -145,6 +145,16 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
 
     Buffer u(desc_u);
     double norm = 0.0;
+    if (transform.has_real(q))
+    {
+        const Matd &tile = transform.real_tiles.at(q);
+        const std::size_t size = tile.size();
+#pragma omp parallel for schedule(static) reduction(+ : norm)
+        for (std::size_t k = 0; k < size; ++k) norm += tile.ptr()[k] * tile.ptr()[k];
+        MPI_Allreduce(MPI_IN_PLACE, &norm, 1, MPI_DOUBLE, MPI_SUM, comm);
+        upload(u, tile.ptr(), desc_u);
+    }
+    else
     {
         const Matz &tile = transform.tiles.at(q);
         const std::size_t size = tile.size();
@@ -201,19 +211,16 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
         const auto desc_r = descriptor(rank, n);
         Buffer reduced(desc_r);
         multiply('T', 'N', 1.0, basis, desc_q, u, desc_u, 0.0, reduced, desc_r);
-        const auto values = download(reduced, desc_r);
-        auto tile = init_local_mat<cplxdb>(range->u.desc, MAJOR::COL);
+        auto tile = init_local_mat<double>(range->u.desc, MAJOR::COL);
+        LaConnector::copy_local(tile.ptr(), reduced.data(), tile_size(desc_r), desc_r);
+        LaConnector::synchronize(desc_r);
         double kept = 0.0;
 #pragma omp parallel for schedule(static) reduction(+ : kept)
-        for (std::size_t k = 0; k < tile.size(); ++k)
-        {
-            tile.ptr()[k] = values[k];
-            kept += values[k] * values[k];
-        }
+        for (std::size_t k = 0; k < tile.size(); ++k) kept += tile.ptr()[k] * tile.ptr()[k];
         MPI_Allreduce(MPI_IN_PLACE, &kept, 1, MPI_DOUBLE, MPI_SUM, comm);
         if (!(std::abs(norm - kept) <= 1e-10 * norm))
             return reject("the basis does not span the range of the transformation");
-        range->u.tiles.emplace(q, std::move(tile));
+        range->u.real_tiles.emplace(q, std::move(tile));
     }
 
     // V' = V - lambda0 e e^T
@@ -295,23 +302,35 @@ WcFreqQResult compute_Wc_gamma_range(const Chi0 &chi0, const Vector3_Order<doubl
     std::vector<double>().swap(range.v_perp);
 
     WcFreqQResult result;
+    direct_2d::SymPackedLayout sym_layout;
+    sym_layout.init(desc);
+    auto tile = init_local_mat<double>(desc, MAJOR::COL);
     const auto &frequencies = chi0.tfg.get_freq_nodes();
     for (std::size_t ifreq = 0; ifreq < frequencies.size(); ++ifreq)
     {
         profiler.start("epsilon_wc_work_q_omega");
-        auto tile = init_local_mat<double>(desc, MAJOR::COL);
+        const double freq = frequencies[ifreq];
+        if (direct_2d::has_blacs_chi0_sym(&chi0, freq, q))
         {
-            const auto response = direct_2d::take_blacs_chi0(&chi0, frequencies[ifreq], q);
-#pragma omp parallel for schedule(static)
-            for (std::size_t k = 0; k < tile.size(); ++k) tile.ptr()[k] = response.ptr()[k].real();
+            const auto packed_chi = direct_2d::take_blacs_chi0_sym(&chi0, freq, q);
+            sym_layout.unpack_upper_half_diag(packed_chi.data(), tile.ptr());
+            upload(lu, tile.ptr(), desc);
+            LaConnector::symmetrize_from_upper_half_diag(desc.m(), lu.data(), wc.data(), desc);
+            LaConnector::synchronize(desc);
         }
-        upload(wc, tile.ptr(), desc);
+        else
+        {
+            const auto response = direct_2d::take_blacs_chi0_real(&chi0, freq, q);
+            upload(wc, response.ptr(), desc);
+        }
         headwing.compute_gamma_headwing_wc_direct_real(
             as_int(ifreq), range.lambda0, e.data(), desc_e, v.data(), wc.data(), lu.data(), desc,
             global::dev_opts.wc_direct_solver, pivots.data(), strict_2d, true, &range);
         LaConnector::copy_local(tile.ptr(), wc.data(), tile_size(desc), desc);
         LaConnector::synchronize(desc);
-        result.real_q[frequencies[ifreq]].emplace(q, std::move(tile));
+        std::vector<double> packed_wc(sym_layout.packed_size);
+        sym_layout.pack(tile.ptr(), packed_wc.data());
+        result.real_sym_q[freq].emplace(q, std::move(packed_wc));
         profiler.stop("epsilon_wc_work_q_omega");
         global::lib_printf_root("Time for Wc(i_q=1, i_omega=%zu) (seconds, Wall/CPU): %f %f\n",
                                 ifreq + 1, profiler.get_wall_time_last("epsilon_wc_work_q_omega"),

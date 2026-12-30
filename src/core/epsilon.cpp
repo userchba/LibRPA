@@ -3764,37 +3764,28 @@ WcFreqQResult compute_Wc_freq_q_impl(
             else if (direct_2d::has_blacs_chi0(&chi0, freq, q))
             {
                 const auto src_desc = direct_2d::get_blacs_chi0_desc(&chi0);
-                auto direct_block = direct_2d::take_blacs_chi0(&chi0, freq, q);
                 if (use_real_gamma)
                 {
+                    auto direct_real = direct_2d::take_blacs_chi0_real(&chi0, freq, q);
                     const bool same_desc = (src_desc.mb() == work_desc.mb() && src_desc.nb() == work_desc.nb() &&
                         src_desc.irsrc() == work_desc.irsrc() && src_desc.icsrc() == work_desc.icsrc() &&
                         src_desc.m_loc() == work_desc.m_loc() && src_desc.n_loc() == work_desc.n_loc() &&
-                        direct_block.is_col_major());
+                        direct_real.is_col_major());
                     if (same_desc)
                     {
-                        const std::size_t ne = direct_block.size();
-                        const auto *src = direct_block.ptr();
-                        auto *dst = real_chi.ptr();
-#pragma omp parallel for schedule(static) if(ne >= 65536)
-                        for (std::size_t k = 0; k < ne; ++k) dst[k] = src[k].real();
+                        const std::size_t ne = direct_real.size();
+                        if (ne > 0) std::copy_n(direct_real.ptr(), ne, real_chi.ptr());
                     }
                     else
                     {
-                        if (direct_block.is_row_major()) direct_block.swap_to_col_major();
-                        Matd direct_real(src_desc.m_loc(), src_desc.n_loc(), MAJOR::COL);
-                        const std::size_t ne = direct_block.size();
-                        const auto *src = direct_block.ptr();
-                        auto *dst = direct_real.ptr();
-#pragma omp parallel for schedule(static) if(ne >= 65536)
-                        for (std::size_t k = 0; k < ne; ++k) dst[k] = src[k].real();
-                        direct_block.clear();
+                        if (direct_real.is_row_major()) direct_real.swap_to_col_major();
                         ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_real.ptr(), 1, 1,
                             src_desc.desc, real_chi.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
                     }
                 }
                 else
                 {
+                    auto direct_block = direct_2d::take_blacs_chi0(&chi0, freq, q);
                     ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_block.ptr(), 1, 1,
                         src_desc.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
                 }

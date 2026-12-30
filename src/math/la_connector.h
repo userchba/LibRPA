@@ -735,6 +735,27 @@ inline void ptrsm(char side, char uplo, char trans, char diag, int m, int n, dou
             &first, bd.desc);
 }
 
+// Reconstruct full = upper + upper^T for an n x n distributed real matrix where upper holds the
+// strict upper triangle, half the diagonal, and zeros below. upper and full must not alias.
+inline void symmetrize_from_upper_half_diag(int n, const double* upper, double* full,
+                                            const ArrayDesc& desc)
+{
+#ifdef LIBRPA_USE_DDLA
+    const auto handle = desc.ddla_handle();
+    if ((handle != nullptr && ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU) ||
+        use_ddla_cpu(desc))
+    {
+        ddla::pgeadd(handle, 'T', 'N', n, n, 1.0, upper, 1, 1, desc.desc, 1.0, upper, 1, 1,
+                     desc.desc, full, 1, 1, desc.desc);
+        return;
+    }
+#endif
+    const std::size_t local = desc.m_loc() > 0 ? std::size_t(desc.lld()) * desc.n_loc() : 0;
+    if (local > 0) std::copy_n(upper, local, full);
+    ScalapackConnector::pgeadd_f('T', n, n, 1.0, upper, 1, 1, desc.desc, 1.0, full, 1, 1,
+                                 desc.desc);
+}
+
 template <typename T>
 inline void pgesv(
     const int& n, const int& nrhs,

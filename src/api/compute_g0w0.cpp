@@ -853,6 +853,10 @@ void librpa_int::api::build_gw_sigma_for_task(
         return;
     }
 
+    // Build EXX before wc_range and chi0 allocate frequency tiles, so EXX temporaries do not
+    // stack on top of the 16-frequency chi0 peak.
+    ensure_exx();
+
     const bool use_shrink_abfs = opts.use_shrink_abfs == LIBRPA_SWITCH_ON;
     const bool shrink_chi_from_full_abfs =
         use_shrink_abfs && opts.use_shrink_chi == LIBRPA_SWITCH_ON;
@@ -919,9 +923,24 @@ void librpa_int::api::build_gw_sigma_for_task(
                  pds->p_headwing && !pds->epsmacs_imagfreq.empty())
         {
             profiler.start("gamma_wc_range", "Setup the range of the auxiliary transformation");
-            wc_range = make_gamma_wc_range(pds->sinvS, pds->pbc.klist_coul[0],
+            const auto &q0 = pds->pbc.klist_coul[0];
+            wc_range = make_gamma_wc_range(pds->sinvS, q0,
                                            opts.use_fullcoul_wc ? pds->vq : pds->vq_cut,
                                            pds->basis_aux_shrink, *pds->p_headwing, pds->blacs_h);
+            if (wc_range && pds->sinvS.tiles.count(q0))
+            {
+                // make_gamma_wc_range verified pds->sinvS(q0) is purely real; compact to real_tiles
+                // losslessly (AbfTransform::on falls back to real_tiles), halving host RAM.
+                const Matz &ctile = pds->sinvS.tiles.at(q0);
+                Matd rtile(ctile.nr(), ctile.nc(), MAJOR::COL);
+                const std::size_t n_el = ctile.size();
+                const auto *src = ctile.ptr();
+                double *dst = rtile.ptr();
+#pragma omp parallel for schedule(static) if(n_el >= 65536)
+                for (std::size_t k = 0; k < n_el; ++k) dst[k] = src[k].real();
+                pds->sinvS.real_tiles.emplace(q0, std::move(rtile));
+                pds->sinvS.tiles.erase(q0);
+            }
             release_free_mem();
             profiler.stop("gamma_wc_range");
         }
@@ -1023,6 +1042,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     const auto &coul_eps = opts.use_fullcoul_eps ? pds->vq : pds->vq_cut;
     auto &coul_wc = opts.use_fullcoul_wc ? pds->vq : pds->vq_cut;
     std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
+    std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> Wc_gamma_freq_sym_R;
 #ifdef LIBRPA_USE_LIBRI
     const auto &wc_blacs_h = tau_group_ctx ? tau_group_ctx->sub_blacs_h : pds->blacs_h;
     const auto &wc_desc_use = tau_group_ctx ? tau_group_ctx->sub_desc_abf_shrink
@@ -1068,8 +1088,9 @@ void librpa_int::api::build_gw_sigma_for_task(
                              chi0.active_qpoints().size(), pds->pbc.klist.size());
         const bool use_direct_2d_shrink_wc =
             routing == LIBRPA_ROUTING_LIBGDLA && !opts.output_wc_rf && !restore_full_grid &&
-            (!Wc.complex_q.empty() || !Wc.real_q.empty()) && pds->pbc.klist_coul.size() == 1 &&
-            pds->pbc.Rlist.size() == 1 && pds->mf.get_n_spinor() == 1;
+            (!Wc.complex_q.empty() || !Wc.real_q.empty() || !Wc.real_sym_q.empty()) &&
+            pds->pbc.klist_coul.size() == 1 && pds->pbc.Rlist.size() == 1 &&
+            pds->mf.get_n_spinor() == 1;
         if (!use_direct_2d_shrink_wc)
         {
             profiler.start("collect_Wc_blacs_to_atom_pairs",
@@ -1082,16 +1103,23 @@ void librpa_int::api::build_gw_sigma_for_task(
         }
         else
         {
-            if (Wc.complex_q.empty() && !Wc.real_q.empty())
+            const Vector3_Order<int> origin{0, 0, 0};
+            if (Wc.complex_q.empty() && !Wc.real_sym_q.empty())
             {
-                const Vector3_Order<int> origin{0, 0, 0};
+                for (auto &[frequency, tiles] : Wc.real_sym_q)
+                    Wc_gamma_freq_sym_R[frequency].emplace(origin, std::move(tiles.begin()->second));
+                Wc.real_sym_q.clear();
+            }
+            else if (Wc.complex_q.empty() && !Wc.real_q.empty())
+            {
                 for (auto &[frequency, tiles] : Wc.real_q)
                     Wc_gamma_freq_R[frequency].emplace(origin, std::move(tiles.begin()->second));
                 Wc.real_q.clear();
             }
             if (pds->comm_h.is_root())
-                lib_printf("Direct 2D BLACS Wc path active: skipping BLACS->atom-pair collection (real=%d)\n",
-                           Wc_gamma_freq_R.empty() ? 0 : 1);
+                lib_printf("Direct 2D BLACS Wc path active: skipping BLACS->atom-pair collection (real=%d sym=%d)\n",
+                           (Wc_gamma_freq_R.empty() && Wc_gamma_freq_sym_R.empty()) ? 0 : 1,
+                           Wc_gamma_freq_sym_R.empty() ? 0 : 1);
         }
     }
     else if (Wc.complex_q.empty())
@@ -1102,6 +1130,7 @@ void librpa_int::api::build_gw_sigma_for_task(
         Wc.real_q.clear();
     }
     const bool have_real_Wc = !Wc_gamma_freq_R.empty();
+    const bool have_real_sym_Wc = !Wc_gamma_freq_sym_R.empty();
     profiler.stop("g0w0_wc");
 
     if (global::should_output(LIBRPA_VERBOSE_DEBUG))
@@ -1136,7 +1165,8 @@ void librpa_int::api::build_gw_sigma_for_task(
     profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy");
     // HACK: choice of space-time is hard-coded. May need to change when more approaches are implemented
     const bool pass_direct_2d_shrink_wc =
-        use_shrink_abfs && Wc_freq_q_atom_pair.empty() && (!Wc_freq_q.empty() || have_real_Wc);
+        use_shrink_abfs && Wc_freq_q_atom_pair.empty() &&
+        (!Wc_freq_q.empty() || have_real_Wc || have_real_sym_Wc);
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
         pass_direct_2d_shrink_wc ? wc_desc_use : pds->desc_abf,
@@ -1152,7 +1182,8 @@ void librpa_int::api::build_gw_sigma_for_task(
                                               : pds->desc_wfc_kb_full)
             : nullptr,
         have_real_Wc ? &Wc_gamma_freq_R : nullptr,
-        opts.use_gpu == LIBRPA_SWITCH_ON);
+        opts.use_gpu == LIBRPA_SWITCH_ON,
+        have_real_sym_Wc ? &Wc_gamma_freq_sym_R : nullptr);
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 

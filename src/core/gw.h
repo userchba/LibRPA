@@ -150,7 +150,8 @@ public:
         const BlacsCtxtHandler *blacs_ctxt_h = nullptr,
         const ArrayDesc *desc_wfc_in = nullptr,
         std::map<double, std::map<Vector3_Order<int>, Matd>> *Wc_gamma_freq_R = nullptr,
-        bool use_gpu = false);
+        bool use_gpu = false,
+        std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> *Wc_gamma_freq_sym_R = nullptr);
 
     void build_sigc_matrix_KS_kgrid(const Atoms &geometry = Atoms());
     void build_sigc_matrix_KS_band(const std::map<int, std::map<int, std::map<int, ComplexMatrix>>> &wfc_band,

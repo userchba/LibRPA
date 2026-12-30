@@ -20,16 +20,20 @@ struct AbfTransform
     ArrayDesc desc;
     //! Column-major. Every rank of the grid has the same q points.
     std::map<Vector3_Order<double>, Matz> tiles;
+    //! Optional real storage (half the host memory of tiles) when U(q) is purely real.
+    std::map<Vector3_Order<double>, Matd> real_tiles;
 
     AbfTransform() = default;
     AbfTransform(const BlacsCtxtHandler &grid, int n_compressed, int n_full);
 
-    bool empty() const { return tiles.empty(); }
+    bool empty() const { return tiles.empty() && real_tiles.empty(); }
+    bool has_real(const Vector3_Order<double> &q) const { return real_tiles.count(q) > 0; }
 
     //! The tile of q in the layout of target, which has the same shape. It shares its memory
     //! with tiles if target is on the grid of desc. The other grids must split the grid of
     //! desc into parts. Then every part gets the matrix, and all ranks must make this call.
     Matz on(const ArrayDesc &target, const Vector3_Order<double> &q) const;
+    Matd on_real(const ArrayDesc &target, const Vector3_Order<double> &q) const;
 };
 
 //! Collective. Extend U from the representative q points to the full mesh. The two bases have
