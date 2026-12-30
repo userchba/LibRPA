@@ -2794,7 +2794,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     if (use_direct_2d_shrink_chi0)
     {
         direct_chi0_proj = std::make_unique<DistributedAbfProjection>(
-            active_blacs_h, abf_Cs.nb_total, atbasis_abf.nb_total,
+            active_blacs_h, abf_Cs.nb_total, sinvS.desc.m(),
             use_gpu || gpu_q_batch());
         direct_chi0_proj->set_U(sinvS, qlist[0]);
         direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
@@ -2820,8 +2820,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         if (comm_h.is_root())
             lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d large=%d small=%d\n",
                        int(direct_chi0_proj->on_device()), int(direct_chi0_proj->u_is_real()),
-                       as_int(abf_Cs.nb_total), as_int(atbasis_abf.nb_total));
+                       as_int(abf_Cs.nb_total), sinvS.desc.m());
     }
+    else if (use_shrink_chi && sinvS.desc.m() != as_int(atbasis_abf.nb_total))
+        throw LIBRPA_RUNTIME_ERROR("Only the direct Gamma route accepts a transformation to the range of U");
 
     for (size_t it = 0; it != tfg.size(); it++)
     {

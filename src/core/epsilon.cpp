@@ -3305,24 +3305,6 @@ WcFreqQResult compute_Wc_freq_q_impl(
             }
         }
 
-        const auto solve_gamma_head = [&](const auto* v, auto* scratch, auto* u) {
-#ifdef LIBRPA_USE_DDLA
-            if (work_desc.use_ddla_linear())
-            {
-                double residual = 0.0;
-                const int cycles = find_largest_eigenpair_krylov(
-                    v, scratch, work_desc, direct_lambda0, u, desc_gamma_head, residual);
-                printf_comm_root(comm_h,
-                    "Direct Wc Gamma head DDLA Krylov LA cycles=%d lambda=%.16e residual=%.3e\n",
-                    cycles, direct_lambda0, residual);
-                return;
-            }
-#else
-            (void)scratch;
-#endif
-            find_largest_eigenpair_lanczos(v, work_desc, n_abf, direct_lambda0, u, desc_gamma_head);
-        };
-
         // The square-root path drops the Coulomb modes below the threshold, but the direct solve
         // uses V itself. A successful Cholesky factorization shows that V has no such mode.
         const auto has_negative_mode = [&](const auto *v, auto *scratch) {
@@ -3385,7 +3367,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         real_u0_ptr = real_head_device->data();
                     }
 #endif
-                    solve_gamma_head(real_s_ptr, real_work_ptr, real_u0_ptr);
+                    find_largest_coulomb_mode(real_s_ptr, real_work_ptr, work_desc, direct_lambda0,
+                                              real_u0_ptr, desc_gamma_head);
                     if (gamma_full_headwing)
                     {
                         LaConnector::pgemm('N', 'T', n_abf, n_abf, 1, -direct_lambda0,
@@ -3436,7 +3419,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         complex_u0_ptr = gamma_head_eigen_device;
                     }
 #endif
-                    solve_gamma_head(coul_block_ptr, coul_chi0_block_ptr, complex_u0_ptr);
+                    find_largest_coulomb_mode(coul_block_ptr, coul_chi0_block_ptr, work_desc,
+                                              direct_lambda0, complex_u0_ptr, desc_gamma_head);
                     if (gamma_full_headwing)
                     {
                         LaConnector::pgemm('N', 'C', n_abf, n_abf, 1,

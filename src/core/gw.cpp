@@ -1860,14 +1860,14 @@ void G0W0::build_spacetime(
         }
 
         wc_unfold_proj = std::make_unique<DistributedAbfProjection>(
-            *active_blacs_ptr, basis_aux_unfold->nb_total, basis_aux_compressed->nb_total,
+            *active_blacs_ptr, basis_aux_unfold->nb_total, sinvS->desc.m(),
             use_gpu || global::dev_opts.use_gpu_q_batch.value_or(false));
         wc_unfold_proj->set_U(*sinvS, q0);
         wc_extract_plan.init(*active_blacs_ptr, wc_unfold_proj->large(), atbasis_abf);
         if (comm_h.is_root())
             global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d groups=%d\n",
                        int(wc_unfold_proj->on_device()), int(wc_unfold_proj->u_is_real()),
-                       as_int(basis_aux_unfold->nb_total), as_int(basis_aux_compressed->nb_total),
+                       as_int(basis_aux_unfold->nb_total), sinvS->desc.m(),
                        use_tau_group_gw ? tau_group->n_groups : 1);
         profiler.stop("g0w0_build_spacetime_ct_ft_wc");
     }

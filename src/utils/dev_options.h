@@ -26,6 +26,8 @@ struct DevOptions
     std::string libri_option = "libri";
     // Solve (I - V chi0) Wc = V chi0 V directly with Lanczos+Householder (lambda0, u0) head/wing.
     bool use_direct_wc;
+    // Keep chi0 and Wc at Gamma in the range of the auxiliary transformation (gamma_wc_range.h).
+    bool use_gamma_wc_range;
     // Direct Wc linear solver variant: bpiv, nopiv, lu, or cholesky_v.
     std::string wc_direct_solver;
 

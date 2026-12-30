@@ -266,6 +266,11 @@ if(LIBRPA_USE_LIBRI)
   set_tests_properties(test_strict_2d_gw_wc test_strict_2d_gw_wc_serial test_strict_2d_gw_wc_empty_rank test_strict_2d_gw_wc_kpara
     PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 60)
   set_tests_properties(test_strict_2d_gw_wc_kpara PROPERTIES PROCESSORS 4)
+  config_test(test_gamma_wc_range 4)
+  add_test(NAME test_gamma_wc_range_np1 COMMAND $<TARGET_FILE:test_gamma_wc_range>)
+  set_tests_properties(test_gamma_wc_range test_gamma_wc_range_np1
+    PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
+  config_backend_tests(test_gamma_wc_range)
 endif()
 
 # Each restored Coulomb block must enter the additive LibRI communication exactly

@@ -716,6 +716,25 @@ inline void ppotrs(char uplo, int n, int nrhs, T* a, int ia, int ja,
         b, ib, jb, bd.desc, info);
 }
 
+// Solve op(A) X = B (side L) or X op(A) = B (side R) with a triangular A. X replaces B (m x n).
+inline void ptrsm(char side, char uplo, char trans, char diag, int m, int n, double* a,
+                  const ArrayDesc& ad, double* b, const ArrayDesc& bd)
+{
+#ifdef LIBRPA_USE_DDLA
+    const auto handle = ad.ddla_handle();
+    if ((handle != nullptr && ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU) ||
+        use_ddla_cpu(ad))
+    {
+        ddla::ptrtrs(handle, side, uplo, trans, diag, m, n, a, ad.desc, b, bd.desc);
+        return;
+    }
+#endif
+    const int first = 1;
+    const double unit = 1.0;
+    pdtrsm_(&side, &uplo, &trans, &diag, &m, &n, &unit, a, &first, &first, ad.desc, b, &first,
+            &first, bd.desc);
+}
+
 template <typename T>
 inline void pgesv(
     const int& n, const int& nrhs,

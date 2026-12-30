@@ -723,6 +723,7 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, use_real_dense_gw_wc);
     _parse_bool(dev_opts, use_mixed_type_ddla);
     _parse_bool(dev_opts, use_direct_wc);
+    _parse_bool(dev_opts, use_gamma_wc_range);
     if (get_last_assigned_value(parser, "wc_direct_solver", stmp))
     {
         if (stmp != "bpiv" && stmp != "nopiv" && stmp != "lu" && stmp != "cholesky_v")

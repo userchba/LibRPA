@@ -150,6 +150,7 @@ list(APPEND lib_sources
         core/coulmat.cpp
         core/dielecmodel.cpp
         core/wc_direct_solver.cpp
+        core/gamma_wc_range.cpp
         core/epsilon.cpp
         core/exx.cpp
         core/hartree.cpp

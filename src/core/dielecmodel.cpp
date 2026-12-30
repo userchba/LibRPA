@@ -32,7 +32,9 @@
 #include <ddla/ddla_vector.h>
 #endif
 #include "atomic_basis.h"
+#include "epsilon.h"
 #include "meanfield_mpi.h"
+#include "gamma_wc_range.h"
 #include "wc_direct_solver.h"
 #include "pbc.h"
 #include "ri.h"
@@ -134,10 +136,6 @@ bool solve_dielectric_system(double* epsilon, double* rhs, const ArrayDesc& desc
     return solve_dielectric_system_impl(epsilon, rhs, desc, desc,
         allow_lu_fallback ? DielectricSolve::CholeskyWithLURetry : DielectricSolve::Cholesky, backup);
 }
-
-std::complex<double> compute_pi_det_blacs_2d(Matz &loc_piT, const ArrayDesc &arrdesc_pi, int *ipiv,
-                                             int &info, Matz* solve_rhs = nullptr,
-                                             const ArrayDesc* rhs_desc = nullptr);
 
 std::vector<HeadwingFourierTarget> build_headwing_full_bz_fourier_targets(
     const std::vector<Vector3_Order<double>> &kfrac_list)
@@ -4286,7 +4284,7 @@ void diele_func::compute_gamma_headwing_wc_direct_real(
     const double *v_perp_ptr,
     double *chi0_wc_ptr, double *m_lu_ptr,
     const ArrayDesc &desc, const std::string &direct_solver,
-    int *ipiv_work, const bool strict_2d_mode, const bool reuse_body)
+    int *ipiv_work, const bool strict_2d_mode, const bool reuse_body, const GammaWcRange *range)
 {
     using Z = std::complex<double>;
     const int n = desc.m();
@@ -4312,48 +4310,66 @@ void diele_func::compute_gamma_headwing_wc_direct_real(
     LaConnector::Buffer<double> p_vec(desc_u0), q_vec(desc_u0);
     LaConnector::Buffer<double> buf_1x6(desc_1x6), buf_6x1(desc_6x1), buf_6x6(desc_6x6), buf_1x1(desc_1x1);
 
-    // 1. Upload wing_mu as n x 6 real [Re(w), Im(w)] and project out dominant mode: w6 <- (I - u0 u0^T) w6.
+    if (range)
     {
-        std::vector<double> w_host(w6.count(), 0.0);
-        const auto &w_mu = wing_mu.at(ifreq);
-        for (int j = 0; j < desc_w6.n_loc(); ++j)
-        {
-            const int gj = desc_w6.indx_l2g_c(j);
-            const int col3 = gj < 3 ? gj : gj - 3;
-            const bool is_im = gj >= 3;
-            for (int i = 0; i < desc_w6.m_loc(); ++i)
-            {
-                const Z val = w_mu(desc_w6.indx_l2g_r(i), col3);
-                w_host[i + desc_w6.lld() * j] = is_im ? val.imag() : val.real();
-            }
-        }
-        const std::size_t w_raw = static_cast<std::size_t>(desc_w6.lld()) * desc_w6.n_loc();
-        if (w_raw > 0 && desc_w6.m_loc() > 0)
-            LaConnector::copy_local(w6.data(), w_host.data(), w_raw, desc_w6);
+        // xr6 = Q^T V_perp w comes from range. w6 = chi0^T xr6 takes the place of w in w^T xr6:
+        // with the solved wings X = V_perp w + V_perp chi0 X, w^T X = w^T V_perp w + w6^T X.
+        const auto &source = range->desc_wings;
+        std::vector<double> local(xr6.count(), 0.0);
+        ScalapackConnector::pgemr2d_f(n, 6, range->wings.data(), 1, 6 * ifreq + 1, source.desc,
+                                      local.data(), 1, 1, desc_w6.desc, desc.ictxt());
+        if (desc_w6.m_loc() > 0)
+            LaConnector::copy_local(xr6.data(), local.data(),
+                                    static_cast<std::size_t>(desc_w6.lld()) * desc_w6.n_loc(), desc_w6);
         LaConnector::synchronize(desc_w6);
+        LaConnector::pgemm('T', 'N', n, 6, n, 1.0, chi0_wc_ptr, 1, 1, desc,
+                           xr6.data(), 1, 1, desc_w6, 0.0, w6.data(), 1, 1, desc_w6);
     }
-    LaConnector::pgemm('T', 'N', 1, 6, n, 1.0, u0_ptr, 1, 1, desc_u0,
-                       w6.data(), 1, 1, desc_w6, 0.0, buf_1x6.data(), 1, 1, desc_1x6);
-    LaConnector::pgemm('N', 'N', n, 6, 1, -1.0, u0_ptr, 1, 1, desc_u0,
-                       buf_1x6.data(), 1, 1, desc_1x6, 1.0, w6.data(), 1, 1, desc_w6);
+    else
+    {
+        // 1. Upload wing_mu as n x 6 real [Re(w), Im(w)] and project out dominant mode: w6 <- (I - u0 u0^T) w6.
+        {
+            std::vector<double> w_host(w6.count(), 0.0);
+            const auto &w_mu = wing_mu.at(ifreq);
+            for (int j = 0; j < desc_w6.n_loc(); ++j)
+            {
+                const int gj = desc_w6.indx_l2g_c(j);
+                const int col3 = gj < 3 ? gj : gj - 3;
+                const bool is_im = gj >= 3;
+                for (int i = 0; i < desc_w6.m_loc(); ++i)
+                {
+                    const Z val = w_mu(desc_w6.indx_l2g_r(i), col3);
+                    w_host[i + desc_w6.lld() * j] = is_im ? val.imag() : val.real();
+                }
+            }
+            const std::size_t w_raw = static_cast<std::size_t>(desc_w6.lld()) * desc_w6.n_loc();
+            if (w_raw > 0 && desc_w6.m_loc() > 0)
+                LaConnector::copy_local(w6.data(), w_host.data(), w_raw, desc_w6);
+            LaConnector::synchronize(desc_w6);
+        }
+        LaConnector::pgemm('T', 'N', 1, 6, n, 1.0, u0_ptr, 1, 1, desc_u0,
+                           w6.data(), 1, 1, desc_w6, 0.0, buf_1x6.data(), 1, 1, desc_1x6);
+        LaConnector::pgemm('N', 'N', n, 6, 1, -1.0, u0_ptr, 1, 1, desc_u0,
+                           buf_1x6.data(), 1, 1, desc_1x6, 1.0, w6.data(), 1, 1, desc_w6);
 
-    // 2. Right-hand wing source in ABF space: xr6 = V_perp * w6.
-    LaConnector::pgemm('N', 'N', n, 6, n, 1.0, v_perp_ptr, 1, 1, desc,
-                       w6.data(), 1, 1, desc_w6, 0.0, xr6.data(), 1, 1, desc_w6);
+        // 2. Right-hand wing source in ABF space: xr6 = V_perp * w6.
+        LaConnector::pgemm('N', 'N', n, 6, n, 1.0, v_perp_ptr, 1, 1, desc,
+                           w6.data(), 1, 1, desc_w6, 0.0, xr6.data(), 1, 1, desc_w6);
 
-    // 3. Project chi0 in-place: chi0 <- (I - u0 u0^T) chi0 (I - u0 u0^T).
-    LaConnector::pgemm('N', 'N', n, 1, n, 1.0, chi0_wc_ptr, 1, 1, desc,
-                       u0_ptr, 1, 1, desc_u0, 0.0, p_vec.data(), 1, 1, desc_u0);
-    LaConnector::pgemm('T', 'N', n, 1, n, 1.0, chi0_wc_ptr, 1, 1, desc,
-                       u0_ptr, 1, 1, desc_u0, 0.0, q_vec.data(), 1, 1, desc_u0);
-    LaConnector::pgemm('T', 'N', 1, 1, n, 1.0, u0_ptr, 1, 1, desc_u0,
-                       q_vec.data(), 1, 1, desc_u0, 0.0, buf_1x1.data(), 1, 1, desc_1x1);
-    LaConnector::pgemm('N', 'N', n, 1, 1, -1.0, u0_ptr, 1, 1, desc_u0,
-                       buf_1x1.data(), 1, 1, desc_1x1, 1.0, q_vec.data(), 1, 1, desc_u0);
-    LaConnector::pgemm('N', 'T', n, n, 1, -1.0, p_vec.data(), 1, 1, desc_u0,
-                       u0_ptr, 1, 1, desc_u0, 1.0, chi0_wc_ptr, 1, 1, desc);
-    LaConnector::pgemm('N', 'T', n, n, 1, -1.0, u0_ptr, 1, 1, desc_u0,
-                       q_vec.data(), 1, 1, desc_u0, 1.0, chi0_wc_ptr, 1, 1, desc);
+        // 3. Project chi0 in-place: chi0 <- (I - u0 u0^T) chi0 (I - u0 u0^T).
+        LaConnector::pgemm('N', 'N', n, 1, n, 1.0, chi0_wc_ptr, 1, 1, desc,
+                           u0_ptr, 1, 1, desc_u0, 0.0, p_vec.data(), 1, 1, desc_u0);
+        LaConnector::pgemm('T', 'N', n, 1, n, 1.0, chi0_wc_ptr, 1, 1, desc,
+                           u0_ptr, 1, 1, desc_u0, 0.0, q_vec.data(), 1, 1, desc_u0);
+        LaConnector::pgemm('T', 'N', 1, 1, n, 1.0, u0_ptr, 1, 1, desc_u0,
+                           q_vec.data(), 1, 1, desc_u0, 0.0, buf_1x1.data(), 1, 1, desc_1x1);
+        LaConnector::pgemm('N', 'N', n, 1, 1, -1.0, u0_ptr, 1, 1, desc_u0,
+                           buf_1x1.data(), 1, 1, desc_1x1, 1.0, q_vec.data(), 1, 1, desc_u0);
+        LaConnector::pgemm('N', 'T', n, n, 1, -1.0, p_vec.data(), 1, 1, desc_u0,
+                           u0_ptr, 1, 1, desc_u0, 1.0, chi0_wc_ptr, 1, 1, desc);
+        LaConnector::pgemm('N', 'T', n, n, 1, -1.0, u0_ptr, 1, 1, desc_u0,
+                           q_vec.data(), 1, 1, desc_u0, 1.0, chi0_wc_ptr, 1, 1, desc);
+    }
 
     // 4. Form P = V_perp * chi0_proj (in m_lu_ptr), B_perp = P * V_perp (in chi0_wc_ptr),
     //    and M_perp = I - P (in m_lu_ptr) in real FP64.
@@ -4381,13 +4397,16 @@ void diele_func::compute_gamma_headwing_wc_direct_real(
     }
     factor_nonhermitian_direct(n, m_lu_ptr, desc, lu_solver, piv);
     solve_factored_nonhermitian_direct('N', n, n, m_lu_ptr, desc, chi0_wc_ptr, desc, lu_solver, piv);
-    if (reuse_body)
+    if (reuse_body && !range)
         gamma_wc_body_wings_real6(chi0_wc_ptr, desc, w6.data(), desc_w6, xr6.data(), xl6.data());
     else
         solve_factored_nonhermitian_direct('N', n, 6, m_lu_ptr, desc, xr6.data(), desc_w6, lu_solver, piv);
     LaConnector::pgemm('T', 'N', 6, 6, n, 1.0, w6.data(), 1, 1, desc_w6,
                        xr6.data(), 1, 1, desc_w6, 0.0, buf_6x6.data(), 1, 1, desc_6x6);
-    if (!reuse_body)
+    if (range)  // V_perp and chi0 are symmetric
+        LaConnector::copy_local(xl6.data(), xr6.data(),
+                                static_cast<std::size_t>(desc_w6.lld()) * desc_w6.n_loc(), desc_w6);
+    else if (!reuse_body)
     {
         solve_factored_nonhermitian_direct('T', n, 6, m_lu_ptr, desc, w6.data(), desc_w6, lu_solver, piv);
         LaConnector::pgemm('N', 'N', n, 6, n, 1.0, v_perp_ptr, 1, 1, desc,
@@ -4409,6 +4428,8 @@ void diele_func::compute_gamma_headwing_wc_direct_real(
                 if (r >= 0 && c >= 0) g6[i + 6 * j] = local6[r + desc_6x6.lld() * c];
             }
         MPI_Allreduce(MPI_IN_PLACE, g6.data(), 36, MPI_DOUBLE, MPI_SUM, desc.comm());
+        if (range)
+            for (int k = 0; k != 36; ++k) g6[k] += range->wing_wing[ifreq][k];
     }
     std::array<Z, 9> zha{};
     for (int j = 0; j != 3; ++j)

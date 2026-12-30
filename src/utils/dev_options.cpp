@@ -12,6 +12,7 @@ DevOptions::DevOptions() :
     use_real_dense_gw_wc(false),
     use_mixed_type_ddla(false),
     use_direct_wc(true),
+    use_gamma_wc_range(true),
     wc_direct_solver("bpiv")
 {}
 

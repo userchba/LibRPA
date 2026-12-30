@@ -65,6 +65,10 @@ extern "C"
     void pdpotrs_(const char *uplo, const int *n, const int *nrhs, const double *a,
                    const int *ia, const int *ja, const int *desca, double *b,
                    const int *ib, const int *jb, const int *descb, int *info);
+    void pdtrsm_(const char *side, const char *uplo, const char *transa, const char *diag,
+                 const int *m, const int *n, const double *alpha, const double *a, const int *ia,
+                 const int *ja, const int *desca, double *b, const int *ib, const int *jb,
+                 const int *descb);
     void pcpotrf_(const char *uplo, const int *n, std::complex<float> *a, const int *ia,
                    const int *ja, const int *desca, int *info);
     void pcpotrs_(const char *uplo, const int *n, const int *nrhs, const std::complex<float> *a,

@@ -6,6 +6,7 @@
 #include <limits>
 #include <string>
 
+#include "../io/global_io.h"
 #include "../math/la_connector.h"
 #include "../math/scalapack_connector.h"
 #include "../math/matrix_m.h"
@@ -91,6 +92,28 @@ int find_largest_eigenpair_krylov(const T* A, T* scratch, const ArrayDesc& desc_
                                   double& lambda0, T* u0, const ArrayDesc& desc_u0,
                                   double& relative_residual);
 #endif
+
+/// Largest eigenvalue of the Coulomb matrix and its eigenvector, which is the head direction.
+template <typename T>
+void find_largest_coulomb_mode(const T* v, T* scratch, const ArrayDesc& desc, double& lambda0,
+                               T* u0, const ArrayDesc& desc_u0)
+{
+#ifdef LIBRPA_USE_DDLA
+    if (desc.use_ddla_linear())
+    {
+        double residual = 0.0;
+        const int cycles =
+            find_largest_eigenpair_krylov(v, scratch, desc, lambda0, u0, desc_u0, residual);
+        global::lib_printf_root(
+            "Direct Wc Gamma head DDLA Krylov LA cycles=%d lambda=%.16e residual=%.3e\n", cycles,
+            lambda0, residual);
+        return;
+    }
+#else
+    (void)scratch;
+#endif
+    find_largest_eigenpair_lanczos(v, desc, desc.m(), lambda0, u0, desc_u0);
+}
 
 /// Construct Householder vector w (||w||=1) and phase sigma (|sigma|=1) such that
 /// H = I - 2 w w^H satisfies H u0 = sigma e0 and H e0 = conj(sigma) u0.
