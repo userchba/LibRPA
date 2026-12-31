@@ -1,6 +1,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <utility>
@@ -225,6 +226,64 @@ static void check_sym_packed_and_panels(const BlacsCtxtHandler &grid)
                     for (std::size_t k = 0; k < t_ref.get_shape_all(); ++k)
                         assert(std::abs(t_got.ptr()[k] - t_ref.ptr()[k]) < 1e-12);
                 }
+        }
+
+        // B-2 active-pair mask: extract only symmetric active subset and verify exact values & omission
+        {
+            const int na = as_int(basis.n_atoms);
+            std::vector<std::uint8_t> mask(std::size_t(na) * na, 0);
+            for (int I = 0; I < na; ++I)
+                for (int J = 0; J < na; ++J)
+                    if (std::abs(I - J) <= 1) mask[std::size_t(I) * na + J] = 1;
+            extract_panel.set_active_pairs(mask);
+            for (bool upper_only : {false, true})
+            {
+                auto upper = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(sd_desc.m_loc()) * sd_desc.n_loc()));
+                sym_layout.unpack_upper_half_diag(full_s_packed.data(), upper.get());
+                proj.begin_real_unfold_upper_half_diag(upper.get());
+                std::vector<double *> pair_ptrs;
+                const auto ranges = proj.panel_ranges();
+                const auto row_ends = upper_only ? extract_panel.compute_panel_upper_row_ends(ranges)
+                                                 : std::vector<int>{};
+                auto got_blocks = extract_panel.allocate_real_gamma_panels(ranges, grid.comm(), pair_ptrs, upper_only);
+                for (std::size_t p = 0; p < panels.size(); ++p)
+                {
+                    const auto &cp = panels[p];
+                    if (upper_only)
+                    {
+                        const int r_end = row_ends[p];
+                        const auto ud = proj.upper_unfold_desc(as_int(p), r_end);
+                        const std::size_t np = std::size_t(ud.m_loc()) * ud.n_loc();
+                        auto pbuf = direct_2d::host_room<double>(std::max<std::size_t>(1, np));
+                        proj.compute_real_unfold_panel_upper(as_int(p), r_end, pbuf.get());
+                        extract_panel.extract_real_gamma_panel(as_int(p), std::move(pbuf),
+                                                               ud.m_loc(), pair_ptrs, grid.comm());
+                    }
+                    else
+                    {
+                        const std::size_t np = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
+                        auto pbuf = direct_2d::host_room<double>(std::max<std::size_t>(1, np));
+                        proj.compute_real_unfold_panel(as_int(p), pbuf.get());
+                        extract_panel.extract_real_gamma_panel(as_int(p), std::move(pbuf),
+                                                               cp.large_panel.m_loc(), pair_ptrs, grid.comm());
+                    }
+                }
+                proj.end_real_unfold();
+
+                for (const auto &[I, rights] : ref_unfold_blocks)
+                    for (const auto &[key, t_ref] : rights)
+                    {
+                        const int J = key.first;
+                        const bool present = got_blocks.count(I) && got_blocks.at(I).count(key);
+                        assert(present == (mask[std::size_t(I) * na + J] != 0));
+                        if (!present) continue;
+                        const auto &t_got = got_blocks.at(I).at(key);
+                        assert(t_got.get_shape_all() == t_ref.get_shape_all());
+                        for (std::size_t k = 0; k < t_ref.get_shape_all(); ++k)
+                            assert(std::abs(t_got.ptr()[k] - t_ref.ptr()[k]) < 1e-12);
+                    }
+            }
+            extract_panel.set_active_pairs({});
         }
     }
     unsetenv("LIBRPA_SCATTER_CHUNK_MB");

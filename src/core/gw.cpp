@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -2317,11 +2319,184 @@ void G0W0::build_spacetime(
     double wc_wall = 0, wc_cpu = 0;
     const int nfreq = tfg.get_n_grids();
 
+    const bool use_b2_active_w_mask =
+        use_direct_2d_shrink_wc && !use_complex_tensor && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1;
+    std::vector<std::uint64_t> b2_cs_bits;
+    std::size_t b2_nwords = 0;
+    double b2_cs_dens = 1.0;
+    if (use_b2_active_w_mask && natom > 0)
+    {
+        std::vector<std::uint8_t> cs_adj(std::size_t(natom) * natom, 0);
+        const auto &cs_src = use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri;
+        for (const auto &[I, rights] : cs_src)
+        {
+            if (I < 0 || I >= natom) continue;
+            for (const auto &[JR, tensor] : rights)
+            {
+                const int K = JR.first;
+                if (K < 0 || K >= natom || tensor.empty()) continue;
+                if (tensor.norm(std::numeric_limits<double>::max()) > this->libri_threshold_C)
+                {
+                    cs_adj[std::size_t(I) * natom + K] = 1;
+                    cs_adj[std::size_t(K) * natom + I] = 1;
+                }
+            }
+        }
+        for (int I = 0; I < natom; ++I) cs_adj[std::size_t(I) * natom + I] = 1;
+        MPI_Allreduce(MPI_IN_PLACE, cs_adj.data(), static_cast<int>(cs_adj.size()),
+                      MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
+        b2_nwords = (static_cast<std::size_t>(natom) + 63) / 64;
+        b2_cs_bits.assign(static_cast<std::size_t>(natom) * b2_nwords, 0ULL);
+        std::size_t cs_cnt = 0;
+        for (int I = 0; I < natom; ++I)
+            for (int K = 0; K < natom; ++K)
+                if (cs_adj[std::size_t(I) * natom + K])
+                {
+                    b2_cs_bits[std::size_t(I) * b2_nwords + (K >> 6)] |= (1ULL << (K & 63));
+                    ++cs_cnt;
+                }
+        b2_cs_dens = static_cast<double>(cs_cnt) / std::max<std::size_t>(1, std::size_t(natom) * natom);
+    }
+
     for (auto itau = 0; itau != nfreq; itau++)
     {
         if (use_tau_group_gw && (itau % tau_group->n_groups != tau_group->group_id))
             continue;
         const auto tau = tfg.get_time_nodes()[itau];
+        std::map<double, dtensor_map> precomputed_tau_gf;
+        bool has_precomputed_gf = false;
+        if (use_b2_active_w_mask && natom > 0)
+        {
+            profiler.start("g0w0_gf_entry_wait", LIBRPA_VERBOSE_DEBUG);
+            MPI_Barrier(active_comm);
+            profiler.stop("g0w0_gf_entry_wait");
+            profiler.start("g0w0_build_spacetime_4", "Compute G(R,t) and G(R,-t)",
+                           LIBRPA_VERBOSE_DEBUG);
+            const std::vector<double> taus{tau, -tau};
+            if (use_tau_group_gw)
+            {
+                const std::vector<bool> empty_mask;
+                precomputed_tau_gf[taus[0]] = tau_group->build_gamma_gf_local_real(
+                    mf, 0, taus[0], empty_mask, atbasis_wfc);
+                precomputed_tau_gf[taus[1]] = tau_group->build_gamma_gf_local_real(
+                    mf, 0, taus[1], empty_mask, atbasis_wfc);
+            }
+            else if (this->is_eigvec_k_distributed_)
+                build_gf_libri_kblacs_para(
+                    mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
+                    0, 0, 0, this->pbc, this->symmetry_context, use_gf_symmetry,
+                    this->pbc.kfrac_list, taus, Rs_gf, precomputed_tau_gf);
+            else
+                build_gf_libri_kserial(mf, atbasis_wfc, 0, 0, 0, this->pbc,
+                                       this->symmetry_context, use_gf_symmetry,
+                                       this->pbc.kfrac_list, taus, IJR_local_gf, precomputed_tau_gf);
+            profiler.stop("g0w0_build_spacetime_4");
+            has_precomputed_gf = true;
+
+            std::vector<std::uint8_t> g_adj(std::size_t(natom) * natom, 0);
+            std::vector<std::uint8_t> g_adj_1e10, g_adj_1e8;
+            const bool log_diag = (itau == 0 || itau + 1 == nfreq);
+            if (log_diag)
+            {
+                g_adj_1e10.assign(std::size_t(natom) * natom, 0);
+                g_adj_1e8.assign(std::size_t(natom) * natom, 0);
+            }
+            for (const double tval : taus)
+            {
+                const auto it_g = precomputed_tau_gf.find(tval);
+                if (it_g == precomputed_tau_gf.end()) continue;
+                for (const auto &[K, rights] : it_g->second)
+                {
+                    if (K < 0 || K >= natom) continue;
+                    for (const auto &[LR, tensor] : rights)
+                    {
+                        const int L = LR.first;
+                        if (L < 0 || L >= natom || tensor.empty()) continue;
+                        const double nrm = tensor.norm(std::numeric_limits<double>::max());
+                        if (nrm > this->libri_threshold_G)
+                        {
+                            g_adj[std::size_t(K) * natom + L] = 1;
+                            g_adj[std::size_t(L) * natom + K] = 1;
+                        }
+                        if (log_diag)
+                        {
+                            if (nrm > 1e-10)
+                            {
+                                g_adj_1e10[std::size_t(K) * natom + L] = 1;
+                                g_adj_1e10[std::size_t(L) * natom + K] = 1;
+                            }
+                            if (nrm > 1e-8)
+                            {
+                                g_adj_1e8[std::size_t(K) * natom + L] = 1;
+                                g_adj_1e8[std::size_t(L) * natom + K] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, g_adj.data(), static_cast<int>(g_adj.size()),
+                          MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
+            std::vector<std::uint64_t> g_bits(static_cast<std::size_t>(natom) * b2_nwords, 0ULL);
+            std::size_t g_cnt = 0;
+            for (int K = 0; K < natom; ++K)
+                for (int L = 0; L < natom; ++L)
+                    if (g_adj[std::size_t(K) * natom + L])
+                    {
+                        g_bits[std::size_t(K) * b2_nwords + (L >> 6)] |= (1ULL << (L & 63));
+                        ++g_cnt;
+                    }
+            std::vector<std::uint64_t> t_bits(static_cast<std::size_t>(natom) * b2_nwords, 0ULL);
+            for (int I = 0; I < natom; ++I)
+            {
+                const std::uint64_t *ci = b2_cs_bits.data() + std::size_t(I) * b2_nwords;
+                std::uint64_t *ti = t_bits.data() + std::size_t(I) * b2_nwords;
+                for (int L = 0; L < natom; ++L)
+                {
+                    const std::uint64_t *gl = g_bits.data() + std::size_t(L) * b2_nwords;
+                    bool hit = false;
+                    for (std::size_t w = 0; w < b2_nwords; ++w)
+                        if (ci[w] & gl[w]) { hit = true; break; }
+                    if (hit) ti[L >> 6] |= (1ULL << (L & 63));
+                }
+            }
+            std::vector<std::uint8_t> w_mask(std::size_t(natom) * natom, 0);
+            std::size_t w_cnt = 0;
+            for (int I = 0; I < natom; ++I)
+            {
+                const std::uint64_t *ti = t_bits.data() + std::size_t(I) * b2_nwords;
+                for (int J = I; J < natom; ++J)
+                {
+                    const std::uint64_t *cj = b2_cs_bits.data() + std::size_t(J) * b2_nwords;
+                    bool hit = false;
+                    for (std::size_t w = 0; w < b2_nwords; ++w)
+                        if (ti[w] & cj[w]) { hit = true; break; }
+                    if (hit)
+                    {
+                        w_mask[std::size_t(I) * natom + J] = 1;
+                        w_mask[std::size_t(J) * natom + I] = 1;
+                        w_cnt += (I == J ? 1 : 2);
+                    }
+                }
+            }
+            const double tot_pairs = std::max<double>(1.0, double(natom) * natom);
+            if (log_diag)
+            {
+                MPI_Allreduce(MPI_IN_PLACE, g_adj_1e10.data(), static_cast<int>(g_adj_1e10.size()),
+                              MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
+                MPI_Allreduce(MPI_IN_PLACE, g_adj_1e8.data(), static_cast<int>(g_adj_1e8.size()),
+                              MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
+                const std::size_t g10 = std::count(g_adj_1e10.begin(), g_adj_1e10.end(), std::uint8_t(1));
+                const std::size_t g8 = std::count(g_adj_1e8.begin(), g_adj_1e8.end(), std::uint8_t(1));
+                printf_comm_root(
+                    comm_h,
+                    "B2 Wc active-pair mask (tau=%d): C_adj=%.1f%% G_active=%.1f%% "
+                    "(G>1e-10=%.1f%% G>1e-8=%.1f%%) W_active=%.1f%% (%zu/%zu pairs)\n",
+                    itau + 1, 100.0 * b2_cs_dens, 100.0 * g_cnt / tot_pairs,
+                    100.0 * g10 / tot_pairs, 100.0 * g8 / tot_pairs,
+                    100.0 * w_cnt / tot_pairs, w_cnt, std::size_t(natom) * natom);
+            }
+            wc_extract_plan.set_active_pairs(std::move(w_mask));
+        }
         if (use_atom_pair_Wc)
         {
             profiler.start("g0w0_build_spacetime_ct_ft_wc", "Tranform Wc (q,t) -> (R,t)");
@@ -2767,16 +2942,21 @@ void G0W0::build_spacetime(
                     dtensor_map sigc_posi_tau, sigc_nega_tau;
                     ztensor_map sigc_posi_tau_cplx, sigc_nega_tau_cplx;
 
+                    std::map<double, dtensor_map> tau_gf_libri;
+                    std::map<double, ztensor_map> tau_gf_libri_cplx;
+                    const std::vector<double> taus{tau, -tau};
+                    if (has_precomputed_gf)
+                    {
+                        tau_gf_libri = std::move(precomputed_tau_gf);
+                        has_precomputed_gf = false;
+                    }
+                    else
+                    {
                     profiler.start("g0w0_gf_entry_wait", LIBRPA_VERBOSE_DEBUG);
                     MPI_Barrier(active_comm);
                     profiler.stop("g0w0_gf_entry_wait");
                     profiler.start("g0w0_build_spacetime_4", "Compute G(R,t) and G(R,-t)",
                                    LIBRPA_VERBOSE_DEBUG);
-                    // global::ofs_myid << "gf size " << gf.size() << endl;
-                    // global::ofs_myid << "t " << gf[tau].size() << " ; -t " << gf[-tau].size() << endl;
-                    std::map<double, dtensor_map> tau_gf_libri;
-                    std::map<double, ztensor_map> tau_gf_libri_cplx;
-                    const std::vector<double> taus{tau, -tau};
                     if (use_complex_tensor)
                     {
                         if (this->is_eigvec_k_distributed_)
@@ -2834,12 +3014,8 @@ void G0W0::build_spacetime(
                                                 this->pbc.kfrac_list,
                                                 taus, IJR_local_gf, tau_gf_libri);
                     }
-                    // if (itau == 0 && ispin == 0)  // debug
-                    // {
-                    //     global::ofs_myid << "tau_gf_libri itau=0 ispin=0" << std::endl;
-                    //     global::ofs_myid << tau_gf_libri << std::endl;
-                    // }
                     profiler.stop("g0w0_build_spacetime_4");
+                    }
 
                     if (n_spinor > 1)
                     {

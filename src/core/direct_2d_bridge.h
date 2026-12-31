@@ -679,6 +679,8 @@ struct BlacsToGdlaWPlan
     std::vector<int> pnum;
     std::vector<AbfRun> local_row_runs, local_col_runs;
     std::vector<int> atom_nb, atom_global_off;
+    // Optional symmetric natom x natom active-pair mask (empty = all pairs active).
+    std::vector<std::uint8_t> active_pairs;
 
     mutable bool plan_ready = false;
     mutable std::vector<SendTile> send_tiles;
@@ -722,10 +724,29 @@ struct BlacsToGdlaWPlan
         local_row_runs = abf_runs(desc.m_loc(), basis, [&](int i) { return desc.indx_l2g_r(i); });
         local_col_runs = abf_runs(desc.n_loc(), basis, [&](int j) { return desc.indx_l2g_c(j); });
         w_axes.clear();
+        active_pairs.clear();
         plan_ready = false;
         panel_plans_ready = false;
         panel_plans.clear();
         panel_owned_pairs.clear();
+    }
+
+    bool is_pair_active(int I, int J) const
+    {
+        return active_pairs.empty() || active_pairs[std::size_t(I) * natom + J] != 0;
+    }
+
+    void set_active_pairs(std::vector<std::uint8_t> mask)
+    {
+        if (mask.size() == std::size_t(natom) * natom &&
+            std::all_of(mask.begin(), mask.end(), [](std::uint8_t v) { return v != 0; }))
+            mask.clear();
+        if (mask != active_pairs)
+        {
+            active_pairs = std::move(mask);
+            plan_ready = false;
+            panel_plans_ready = false;
+        }
     }
 
     int owner(int I, int J) const
@@ -746,6 +767,7 @@ struct BlacsToGdlaWPlan
         for (const auto &cr : local_col_runs)
             for (const auto &rr : local_row_runs)
             {
+                if (!is_pair_active(rr.atom, cr.atom)) continue;
                 const int dst = owner(rr.atom, cr.atom);
                 send_hdrs[dst].push_back({rr.atom, cr.atom, rr.offset, cr.offset, rr.length, cr.length});
                 per_rank_send[dst].push_back({rr.local, cr.local, rr.length, cr.length, rank_v_cnt[dst]});
@@ -957,6 +979,7 @@ struct BlacsToGdlaWPlan
                     if (upper_only && rr.atom > cr.atom) continue;
                     const int I = rr.atom;
                     const int J = cr.atom;
+                    if (!is_pair_active(I, J)) continue;
                     const int dst1 = owner(I, J);
                     if (!upper_only || I == J)
                     {
