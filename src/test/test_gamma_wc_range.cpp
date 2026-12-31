@@ -328,15 +328,17 @@ void test()
         for (std::size_t p = 0; p < panels.size(); ++p)
         {
             const auto &cp = panels[p];
-            const std::size_t np = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
+            const int r_end = std::min(n_large, cp.col_end + 3);
+            const auto ud = proj.upper_unfold_desc(as_int(p), r_end);
+            const std::size_t np = std::size_t(ud.m_loc()) * ud.n_loc();
             std::vector<double> pbuf(std::max<std::size_t>(1, np), 0.0);
-            proj.compute_real_unfold_panel(as_int(p), pbuf.data());
-            for (int j = 0; j < cp.large_panel.n_loc(); ++j)
-                for (int i = 0; i < cp.large_panel.m_loc(); ++i)
+            proj.compute_real_unfold_panel_upper(as_int(p), r_end, pbuf.data());
+            for (int j = 0; j < ud.n_loc(); ++j)
+                for (int i = 0; i < ud.m_loc(); ++i)
                 {
                     const double rv = ref_l[std::size_t(cp.u_local_col_off + j) * ld.m_loc() + i];
                     unfold_err = std::max(unfold_err,
-                        std::abs(pbuf[std::size_t(j) * cp.large_panel.m_loc() + i] - rv));
+                        std::abs(pbuf[std::size_t(j) * ud.m_loc() + i] - rv));
                     unfold_max = std::max(unfold_max, std::abs(rv));
                 }
         }

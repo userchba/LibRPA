@@ -30,6 +30,8 @@ struct DevOptions
     bool use_gamma_wc_range;
     // Release consumed large input containers (sinvS, vq, cs_data_shrink, velocity) during single-shot G0W0.
     bool release_consumed_g0w0_inputs;
+    // Gamma chi0 frequency storage mode: auto (switch when sparse full-ABF < dense range), on, or off.
+    std::string gamma_sparse_freq_stream;
     // Direct Wc linear solver variant: bpiv, nopiv, lu, or cholesky_v.
     std::string wc_direct_solver;
 

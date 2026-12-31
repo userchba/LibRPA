@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <valarray>
@@ -137,6 +139,10 @@ struct BlacsChi0Entry
     std::map<double, std::map<Vector3_Order<double>, Matd>> real_blocks;
     //! Upper-triangle packed real symmetric Gamma tiles (g_row <= g_col).
     std::map<double, std::map<Vector3_Order<double>, std::vector<double>>> real_sym_blocks;
+    //! Lazy per-frequency real BLACS provider (e.g. sparse full-ABF frequency streaming).
+    std::function<Matd(double, const Vector3_Order<double> &)> stream_real_block;
+    std::set<double> stream_freqs;
+    Vector3_Order<double> stream_q;
 };
 
 inline std::map<const Chi0 *, BlacsChi0Entry> &blacs_chi0_registry()
@@ -154,6 +160,8 @@ inline void store_blacs_chi0(const Chi0 *key, const ArrayDesc &desc,
     entry.blocks = std::move(blocks);
     entry.real_blocks = std::move(real_blocks);
     entry.real_sym_blocks.clear();
+    entry.stream_real_block = nullptr;
+    entry.stream_freqs.clear();
 }
 
 inline void store_blacs_chi0_sym(
@@ -165,6 +173,23 @@ inline void store_blacs_chi0_sym(
     entry.blocks.clear();
     entry.real_blocks.clear();
     entry.real_sym_blocks = std::move(real_sym_blocks);
+    entry.stream_real_block = nullptr;
+    entry.stream_freqs.clear();
+}
+
+inline void store_blacs_chi0_stream(
+    const Chi0 *key, const ArrayDesc &desc, const std::vector<double> &freqs,
+    const Vector3_Order<double> &q,
+    std::function<Matd(double, const Vector3_Order<double> &)> provider)
+{
+    auto &entry = blacs_chi0_registry()[key];
+    entry.desc = desc;
+    entry.blocks.clear();
+    entry.real_blocks.clear();
+    entry.real_sym_blocks.clear();
+    entry.stream_real_block = std::move(provider);
+    entry.stream_freqs = std::set<double>(freqs.begin(), freqs.end());
+    entry.stream_q = q;
 }
 
 inline bool has_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<double> &q)
@@ -176,8 +201,11 @@ inline bool has_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<dou
         const auto fit = blocks.find(freq);
         return fit != blocks.end() && fit->second.count(q) > 0;
     };
+    const bool has_stream = it->second.stream_real_block &&
+                            it->second.stream_freqs.count(freq) > 0 &&
+                            q == it->second.stream_q;
     return holds(it->second.blocks) || holds(it->second.real_blocks) ||
-           holds(it->second.real_sym_blocks);
+           holds(it->second.real_sym_blocks) || has_stream;
 }
 
 inline bool has_blacs_chi0_sym(const Chi0 *key, double freq, const Vector3_Order<double> &q)
@@ -222,7 +250,13 @@ inline Matd take_blacs_chi0_real(const Chi0 *key, double freq, const Vector3_Ord
         return block;
     };
     Matd out;
-    if (entry.real_sym_blocks.count(freq))
+    if (entry.stream_real_block && entry.stream_freqs.count(freq) > 0 && q == entry.stream_q)
+    {
+        entry.stream_freqs.erase(freq);
+        out = entry.stream_real_block(freq, q);
+        if (entry.stream_freqs.empty()) entry.stream_real_block = nullptr;
+    }
+    else if (entry.real_sym_blocks.count(freq))
     {
         const auto packed = take(entry.real_sym_blocks);
         SymPackedLayout layout;
@@ -243,7 +277,8 @@ inline Matd take_blacs_chi0_real(const Chi0 *key, double freq, const Vector3_Ord
 #pragma omp parallel for schedule(static) if(n >= 65536)
         for (std::size_t k = 0; k < n; ++k) dst[k] = src[k].real();
     }
-    if (entry.blocks.empty() && entry.real_blocks.empty() && entry.real_sym_blocks.empty())
+    if (entry.blocks.empty() && entry.real_blocks.empty() && entry.real_sym_blocks.empty() &&
+        entry.stream_freqs.empty())
         reg.erase(key);
     return out;
 }
@@ -261,7 +296,19 @@ inline Matz take_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<do
         return block;
     };
     Matz out;
-    if (entry.real_sym_blocks.count(freq))
+    if (entry.stream_real_block && entry.stream_freqs.count(freq) > 0 && q == entry.stream_q)
+    {
+        entry.stream_freqs.erase(freq);
+        const auto block = entry.stream_real_block(freq, q);
+        if (entry.stream_freqs.empty()) entry.stream_real_block = nullptr;
+        out = Matz(block.nr(), block.nc(), block.major());
+        const std::size_t n = block.size();
+        const double *src = block.ptr();
+        auto *dst = out.ptr();
+#pragma omp parallel for schedule(static) if(n >= 65536)
+        for (std::size_t k = 0; k < n; ++k) dst[k] = src[k];
+    }
+    else if (entry.real_sym_blocks.count(freq))
     {
         const auto packed = take(entry.real_sym_blocks);
         SymPackedLayout layout;
@@ -286,7 +333,8 @@ inline Matz take_blacs_chi0(const Chi0 *key, double freq, const Vector3_Order<do
     }
     else
         out = take(entry.blocks);
-    if (entry.blocks.empty() && entry.real_blocks.empty() && entry.real_sym_blocks.empty())
+    if (entry.blocks.empty() && entry.real_blocks.empty() && entry.real_sym_blocks.empty() &&
+        entry.stream_freqs.empty())
         reg.erase(key);
     return out;
 }
@@ -379,6 +427,25 @@ struct BlacsAtomScatterPlan
             (col_begin % stride_cols) != 0)
             throw std::invalid_argument("BlacsAtomScatterPlan panel range must align to nb * npcols");
         const int col_local_shift = (col_begin / stride_cols) * nb;
+        const std::size_t total_out = std::size_t(ld_out) * panel_n_loc;
+        auto blacs_out = host_room<Tblacs>(total_out);
+#pragma omp parallel for schedule(static) if(total_out >= 65536)
+        for (std::size_t k = 0; k < total_out; ++k) blacs_out[k] = Tblacs{};
+
+        // Chunk MPI_Alltoallv across aligned column sub-stripes to bound flat_sv + flat_rv peak.
+        double chunk_mb = 128.0;
+        if (const char *env = std::getenv("LIBRPA_SCATTER_CHUNK_MB"))
+            chunk_mb = std::atof(env);
+        const int n_panel_strides = std::max(1, (col_end - col_begin + stride_cols - 1) / stride_cols);
+        int n_chunks = 1;
+        if (chunk_mb > 0.0 && n_panel_strides > 1)
+        {
+            double max_panel_bytes = static_cast<double>(total_out) * sizeof(Tblacs);
+            MPI_Allreduce(MPI_IN_PLACE, &max_panel_bytes, 1, MPI_DOUBLE, MPI_MAX, comm);
+            const double budget = chunk_mb * 1024.0 * 1024.0;
+            n_chunks = std::max(1, std::min(n_panel_strides,
+                                            static_cast<int>(std::ceil(max_panel_bytes / budget))));
+        }
 
         struct TileHdr { int lrow, lcol, rlen, clen; };
         struct PackTask
@@ -391,97 +458,6 @@ struct BlacsAtomScatterPlan
             std::size_t val_off;
         };
 
-        std::vector<std::vector<TileHdr>> send_hdrs(nprocs);
-        std::vector<std::size_t> rank_v_cnt(nprocs, 0);
-        std::vector<PackTask> tasks;
-        tasks.reserve(16384);
-
-        auto push_block = [&](int row_atom, int col_atom, const Tdata *src, int stride, bool reflect) {
-            for (int pc = 0; pc < npcols; ++pc)
-            {
-                const auto &crs = col_runs[col_atom][pc];
-                if (crs.empty()) continue;
-                for (const auto &cr : crs)
-                {
-                    const int g0 = std::max(cr.global, col_begin);
-                    const int g1 = std::min(cr.global + cr.length, col_end);
-                    if (g0 >= g1) continue;
-                    const int c_off = cr.offset + (g0 - cr.global);
-                    const int c_len = g1 - g0;
-                    const int lcol = cr.local + (g0 - cr.global) - col_local_shift;
-                    for (int pr = 0; pr < nprows; ++pr)
-                    {
-                        const auto &rrs = row_runs[row_atom][pr];
-                        if (rrs.empty()) continue;
-                        const int dst = pnum[pr * npcols + pc];
-                        auto &hdrs = send_hdrs[dst];
-                        for (const auto &rr : rrs)
-                        {
-                            hdrs.push_back({rr.local, lcol, rr.length, c_len});
-                            tasks.push_back({src, stride, rr.offset, c_off, rr.length, c_len,
-                                             dst, reflect, rank_v_cnt[dst]});
-                            rank_v_cnt[dst] += std::size_t(rr.length) * c_len;
-                        }
-                    }
-                }
-            }
-        };
-
-        // Pass 1: collect metadata and exact per-rank value counts (no data copy)
-        for (const auto &[I, rights] : local_chi0s)
-        {
-            for (const auto &[JR, tensor] : rights)
-            {
-                const int J = JR.first;
-                if (I > J) continue;
-                if (tensor.shape.size() != 2 || !tensor.data || tensor.data->size() == 0) continue;
-                const int stride = static_cast<int>(tensor.shape[1]);
-                const Tdata *src = tensor.ptr();
-                push_block(I, J, src, stride, false);
-                if (I < J) push_block(J, I, src, stride, true);
-            }
-        }
-
-        std::vector<int> sc_h(nprocs), rc_h(nprocs), sd_h(nprocs), rd_h(nprocs);
-        std::vector<int> sc_v(nprocs), rc_v(nprocs), sd_v(nprocs), rd_v(nprocs);
-        std::size_t tot_sh = 0, tot_sv = 0;
-        for (int p = 0; p < nprocs; ++p)
-        {
-            sc_h[p] = static_cast<int>(send_hdrs[p].size() * 4);
-            sc_v[p] = static_cast<int>(rank_v_cnt[p]);
-            sd_h[p] = static_cast<int>(tot_sh);
-            sd_v[p] = static_cast<int>(tot_sv);
-            tot_sh += sc_h[p];
-            tot_sv += sc_v[p];
-        }
-        MPI_Alltoall(sc_h.data(), 1, MPI_INT, rc_h.data(), 1, MPI_INT, comm);
-        MPI_Alltoall(sc_v.data(), 1, MPI_INT, rc_v.data(), 1, MPI_INT, comm);
-        std::size_t tot_rh = 0, tot_rv = 0;
-        for (int p = 0; p < nprocs; ++p)
-        {
-            rd_h[p] = static_cast<int>(tot_rh);
-            rd_v[p] = static_cast<int>(tot_rv);
-            tot_rh += rc_h[p];
-            tot_rv += rc_v[p];
-        }
-
-        std::vector<int> flat_sh(tot_sh), flat_rh(tot_rh);
-        for (int p = 0; p < nprocs; ++p)
-        {
-            int *dst = flat_sh.data() + sd_h[p];
-            for (const auto &h : send_hdrs[p])
-            {
-                *dst++ = h.lrow; *dst++ = h.lcol; *dst++ = h.rlen; *dst++ = h.clen;
-            }
-            send_hdrs[p].clear();
-            send_hdrs[p].shrink_to_fit();
-        }
-        MPI_Alltoallv(flat_sh.data(), sc_h.data(), sd_h.data(), MPI_INT,
-                      flat_rh.data(), rc_h.data(), rd_h.data(), MPI_INT, comm);
-        flat_sh.clear(); flat_sh.shrink_to_fit();
-
-        // Pass 2: OpenMP-parallel direct pack into single flat_sv buffer (zero duplicate copy)
-        auto flat_sv = host_room<Tblacs>(tot_sv);
         auto conv = [factor](const Tdata &v, bool do_conj) -> Tblacs {
             if constexpr (std::is_same_v<Tdata, double>)
             {
@@ -501,67 +477,164 @@ struct BlacsAtomScatterPlan
             }
         };
 
-        const std::size_t n_tasks = tasks.size();
-#pragma omp parallel for schedule(static) if(n_tasks >= 64)
-        for (std::size_t t = 0; t < n_tasks; ++t)
-        {
-            const auto &tk = tasks[t];
-            Tblacs *dst_p = flat_sv.get() + sd_v[tk.dst] + tk.val_off;
-            if (!tk.reflect)
-            {
-                for (int j = 0; j < tk.c_len; ++j)
-                {
-                    const int c_idx = tk.c_off + j;
-                    Tblacs *col_p = dst_p + std::size_t(j) * tk.r_len;
-                    for (int i = 0; i < tk.r_len; ++i)
-                        col_p[i] = conv(tk.src[std::size_t(tk.r_off + i) * tk.stride + c_idx], false);
-                }
-            }
-            else
-            {
-                for (int j = 0; j < tk.c_len; ++j)
-                {
-                    const Tdata *row_src = tk.src + std::size_t(tk.c_off + j) * tk.stride + tk.r_off;
-                    Tblacs *col_p = dst_p + std::size_t(j) * tk.r_len;
-                    for (int i = 0; i < tk.r_len; ++i)
-                        col_p[i] = conv(row_src[i], true);
-                }
-            }
-        }
-        tasks.clear(); tasks.shrink_to_fit();
-        if (to_clear) to_clear->clear();
-
-        auto flat_rv = host_room<Tblacs>(tot_rv);
         MPI_Datatype vtype = std::is_same_v<Tblacs, double> ? MPI_DOUBLE : MPI_CXX_DOUBLE_COMPLEX;
-        MPI_Alltoallv(flat_sv.get(), sc_v.data(), sd_v.data(), vtype,
-                      flat_rv.get(), rc_v.data(), rd_v.data(), vtype, comm);
-        flat_sv.reset();
-
-        // Zero output and scatter received tiles in parallel
-        const std::size_t total_out = std::size_t(ld_out) * panel_n_loc;
-        auto blacs_out = host_room<Tblacs>(total_out);
-#pragma omp parallel for schedule(static) if(total_out >= 65536)
-        for (std::size_t k = 0; k < total_out; ++k) blacs_out[k] = Tblacs{};
-
-        const std::size_t n_tiles = tot_rh / 4;
-        std::vector<std::size_t> tile_val_off(n_tiles);
-        std::size_t off = 0;
-        for (std::size_t t = 0; t < n_tiles; ++t)
+        for (int chk = 0; chk < n_chunks; ++chk)
         {
-            tile_val_off[t] = off;
-            off += std::size_t(flat_rh[4 * t + 2]) * flat_rh[4 * t + 3];
-        }
+            const int sub_c0 = col_begin + ((n_panel_strides * chk) / n_chunks) * stride_cols;
+            const int sub_c1 = std::min(col_end,
+                                        col_begin + ((n_panel_strides * (chk + 1)) / n_chunks) * stride_cols);
+            if (sub_c0 >= sub_c1)
+            {
+                if (to_clear && chk + 1 == n_chunks) to_clear->clear();
+                continue;
+            }
+
+            std::vector<std::vector<TileHdr>> send_hdrs(nprocs);
+            std::vector<std::size_t> rank_v_cnt(nprocs, 0);
+            std::vector<PackTask> tasks;
+            tasks.reserve(16384);
+
+            auto push_block = [&](int row_atom, int col_atom, const Tdata *src, int stride, bool reflect) {
+                for (int pc = 0; pc < npcols; ++pc)
+                {
+                    const auto &crs = col_runs[col_atom][pc];
+                    if (crs.empty()) continue;
+                    for (const auto &cr : crs)
+                    {
+                        const int g0 = std::max(cr.global, sub_c0);
+                        const int g1 = std::min(cr.global + cr.length, sub_c1);
+                        if (g0 >= g1) continue;
+                        const int c_off = cr.offset + (g0 - cr.global);
+                        const int c_len = g1 - g0;
+                        const int lcol = cr.local + (g0 - cr.global) - col_local_shift;
+                        for (int pr = 0; pr < nprows; ++pr)
+                        {
+                            const auto &rrs = row_runs[row_atom][pr];
+                            if (rrs.empty()) continue;
+                            const int dst = pnum[pr * npcols + pc];
+                            auto &hdrs = send_hdrs[dst];
+                            for (const auto &rr : rrs)
+                            {
+                                hdrs.push_back({rr.local, lcol, rr.length, c_len});
+                                tasks.push_back({src, stride, rr.offset, c_off, rr.length, c_len,
+                                                 dst, reflect, rank_v_cnt[dst]});
+                                rank_v_cnt[dst] += std::size_t(rr.length) * c_len;
+                            }
+                        }
+                    }
+                }
+            };
+
+            // Pass 1: collect metadata and exact per-rank value counts (no data copy)
+            for (const auto &[I, rights] : local_chi0s)
+            {
+                for (const auto &[JR, tensor] : rights)
+                {
+                    const int J = JR.first;
+                    if (I > J) continue;
+                    if (tensor.shape.size() != 2 || !tensor.data || tensor.data->size() == 0) continue;
+                    const int stride = static_cast<int>(tensor.shape[1]);
+                    const Tdata *src = tensor.ptr();
+                    push_block(I, J, src, stride, false);
+                    if (I < J) push_block(J, I, src, stride, true);
+                }
+            }
+
+            std::vector<int> sc_h(nprocs), rc_h(nprocs), sd_h(nprocs), rd_h(nprocs);
+            std::vector<int> sc_v(nprocs), rc_v(nprocs), sd_v(nprocs), rd_v(nprocs);
+            std::size_t tot_sh = 0, tot_sv = 0;
+            for (int p = 0; p < nprocs; ++p)
+            {
+                sc_h[p] = static_cast<int>(send_hdrs[p].size() * 4);
+                sc_v[p] = static_cast<int>(rank_v_cnt[p]);
+                sd_h[p] = static_cast<int>(tot_sh);
+                sd_v[p] = static_cast<int>(tot_sv);
+                tot_sh += sc_h[p];
+                tot_sv += sc_v[p];
+            }
+            MPI_Alltoall(sc_h.data(), 1, MPI_INT, rc_h.data(), 1, MPI_INT, comm);
+            MPI_Alltoall(sc_v.data(), 1, MPI_INT, rc_v.data(), 1, MPI_INT, comm);
+            std::size_t tot_rh = 0, tot_rv = 0;
+            for (int p = 0; p < nprocs; ++p)
+            {
+                rd_h[p] = static_cast<int>(tot_rh);
+                rd_v[p] = static_cast<int>(tot_rv);
+                tot_rh += rc_h[p];
+                tot_rv += rc_v[p];
+            }
+
+            std::vector<int> flat_sh(tot_sh), flat_rh(tot_rh);
+            for (int p = 0; p < nprocs; ++p)
+            {
+                int *dst = flat_sh.data() + sd_h[p];
+                for (const auto &h : send_hdrs[p])
+                {
+                    *dst++ = h.lrow; *dst++ = h.lcol; *dst++ = h.rlen; *dst++ = h.clen;
+                }
+                send_hdrs[p].clear();
+                send_hdrs[p].shrink_to_fit();
+            }
+            MPI_Alltoallv(flat_sh.data(), sc_h.data(), sd_h.data(), MPI_INT,
+                          flat_rh.data(), rc_h.data(), rd_h.data(), MPI_INT, comm);
+            flat_sh.clear(); flat_sh.shrink_to_fit();
+
+            // Pass 2: OpenMP-parallel direct pack into single flat_sv buffer
+            auto flat_sv = host_room<Tblacs>(tot_sv);
+            const std::size_t n_tasks = tasks.size();
+#pragma omp parallel for schedule(static) if(n_tasks >= 64)
+            for (std::size_t t = 0; t < n_tasks; ++t)
+            {
+                const auto &tk = tasks[t];
+                Tblacs *dst_p = flat_sv.get() + sd_v[tk.dst] + tk.val_off;
+                if (!tk.reflect)
+                {
+                    for (int j = 0; j < tk.c_len; ++j)
+                    {
+                        const int c_idx = tk.c_off + j;
+                        Tblacs *col_p = dst_p + std::size_t(j) * tk.r_len;
+                        for (int i = 0; i < tk.r_len; ++i)
+                            col_p[i] = conv(tk.src[std::size_t(tk.r_off + i) * tk.stride + c_idx], false);
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < tk.c_len; ++j)
+                    {
+                        const Tdata *row_src = tk.src + std::size_t(tk.c_off + j) * tk.stride + tk.r_off;
+                        Tblacs *col_p = dst_p + std::size_t(j) * tk.r_len;
+                        for (int i = 0; i < tk.r_len; ++i)
+                            col_p[i] = conv(row_src[i], true);
+                    }
+                }
+            }
+            tasks.clear(); tasks.shrink_to_fit();
+            if (to_clear && chk + 1 == n_chunks) to_clear->clear();
+
+            auto flat_rv = host_room<Tblacs>(tot_rv);
+            MPI_Alltoallv(flat_sv.get(), sc_v.data(), sd_v.data(), vtype,
+                          flat_rv.get(), rc_v.data(), rd_v.data(), vtype, comm);
+            flat_sv.reset();
+
+            const std::size_t n_tiles = tot_rh / 4;
+            std::vector<std::size_t> tile_val_off(n_tiles);
+            std::size_t off = 0;
+            for (std::size_t t = 0; t < n_tiles; ++t)
+            {
+                tile_val_off[t] = off;
+                off += std::size_t(flat_rh[4 * t + 2]) * flat_rh[4 * t + 3];
+            }
 #pragma omp parallel for schedule(static) if(n_tiles >= 64)
-        for (std::size_t t = 0; t < n_tiles; ++t)
-        {
-            const int lrow = flat_rh[4 * t + 0];
-            const int lcol = flat_rh[4 * t + 1];
-            const int rlen = flat_rh[4 * t + 2];
-            const int clen = flat_rh[4 * t + 3];
-            const Tblacs *src = flat_rv.get() + tile_val_off[t];
-            for (int j = 0; j < clen; ++j)
-                std::copy_n(src + std::size_t(j) * rlen, rlen,
-                            blacs_out.get() + std::size_t(lcol + j) * ld_out + lrow);
+            for (std::size_t t = 0; t < n_tiles; ++t)
+            {
+                const int lrow = flat_rh[4 * t + 0];
+                const int lcol = flat_rh[4 * t + 1];
+                const int rlen = flat_rh[4 * t + 2];
+                const int clen = flat_rh[4 * t + 3];
+                const Tblacs *src = flat_rv.get() + tile_val_off[t];
+                for (int j = 0; j < clen; ++j)
+                    std::copy_n(src + std::size_t(j) * rlen, rlen,
+                                blacs_out.get() + std::size_t(lcol + j) * ld_out + lrow);
+            }
         }
         return blacs_out;
     }
@@ -595,8 +668,9 @@ struct BlacsToGdlaWPlan
     };
     struct RecvTile
     {
-        int J, r_off, c_off, r_len, c_len;
+        int dst_cols, r_off, c_off, r_len, c_len;
         std::size_t val_off, pair_slot;
+        bool transpose = false;
     };
 
     int nprows = 0, npcols = 0, nprocs = 0, myid = 0, natom = 0, nb = 0;
@@ -806,7 +880,7 @@ struct BlacsToGdlaWPlan
         for (std::size_t t = 0; t < n_recv; ++t)
         {
             const auto &rt = recv_tiles[t];
-            const int stride = atom_nb[rt.J];
+            const int stride = atom_nb[rt.dst_cols];
             const double *src = flat_rv.get() + rt.val_off;
             double *dst = pair_ptrs[rt.pair_slot];
             for (int j = 0; j < rt.c_len; ++j)
@@ -820,16 +894,41 @@ struct BlacsToGdlaWPlan
         return out;
     }
 
-    void ensure_panel_plans(const std::vector<std::pair<int, int>> &panels, MPI_Comm comm) const
+    mutable bool panel_plans_upper = false;
+
+    std::vector<int> compute_panel_upper_row_ends(const std::vector<std::pair<int, int>> &panels) const
     {
-        if (panel_plans_ready && panel_plans.size() == panels.size()) return;
+        const int total_n = natom > 0 ? atom_global_off[natom - 1] + atom_nb[natom - 1] : 0;
+        std::vector<int> row_ends(panels.size(), total_n);
+        for (std::size_t p = 0; p < panels.size(); ++p)
+        {
+            const int c0 = panels[p].first;
+            const int c1 = panels[p].second;
+            int r_end = c1;
+            for (int a = 0; a < natom; ++a)
+            {
+                const int a0 = atom_global_off[a];
+                const int a1 = a0 + atom_nb[a];
+                if (a1 > c0 && a0 < c1 && a1 > r_end) r_end = a1;
+            }
+            row_ends[p] = std::min(total_n, r_end);
+        }
+        return row_ends;
+    }
+
+    void ensure_panel_plans(const std::vector<std::pair<int, int>> &panels, MPI_Comm comm,
+                            bool upper_only = false) const
+    {
+        if (panel_plans_ready && panel_plans.size() == panels.size() &&
+            panel_plans_upper == upper_only)
+            return;
         const int stride_cols = nb * npcols;
         panel_plans.clear();
         panel_plans.resize(panels.size());
         panel_owned_pairs.clear();
         std::map<std::pair<int, int>, std::size_t> slots;
 
-        struct TileHdr { int I, J, r_off, c_off, r_len, c_len; };
+        struct TileHdr { int I, J, r_off, c_off, r_len, c_len, flag; };
         for (std::size_t pidx = 0; pidx < panels.size(); ++pidx)
         {
             const int col_begin = panels[pidx].first;
@@ -855,10 +954,37 @@ struct BlacsToGdlaWPlan
                 const int lcol = cr.local + (g0 - cr_g0) - col_local_shift;
                 for (const auto &rr : local_row_runs)
                 {
-                    const int dst = owner(rr.atom, cr.atom);
-                    send_hdrs[dst].push_back({rr.atom, cr.atom, rr.offset, c_off, rr.length, c_len});
-                    per_rank_send[dst].push_back({rr.local, lcol, rr.length, c_len, rank_v_cnt[dst]});
-                    rank_v_cnt[dst] += std::size_t(rr.length) * c_len;
+                    if (upper_only && rr.atom > cr.atom) continue;
+                    const int I = rr.atom;
+                    const int J = cr.atom;
+                    const int dst1 = owner(I, J);
+                    if (!upper_only || I == J)
+                    {
+                        send_hdrs[dst1].push_back({I, J, rr.offset, c_off, rr.length, c_len, 0});
+                        per_rank_send[dst1].push_back({rr.local, lcol, rr.length, c_len, rank_v_cnt[dst1]});
+                        rank_v_cnt[dst1] += std::size_t(rr.length) * c_len;
+                    }
+                    else
+                    {
+                        const int dst2 = owner(J, I);
+                        if (dst2 == dst1)
+                        {
+                            // Single rank owns both (I,J) and (J,I): send once, unpack normal + transposed.
+                            send_hdrs[dst1].push_back({I, J, rr.offset, c_off, rr.length, c_len, 2});
+                            per_rank_send[dst1].push_back({rr.local, lcol, rr.length, c_len, rank_v_cnt[dst1]});
+                            rank_v_cnt[dst1] += std::size_t(rr.length) * c_len;
+                        }
+                        else
+                        {
+                            send_hdrs[dst1].push_back({I, J, rr.offset, c_off, rr.length, c_len, 0});
+                            per_rank_send[dst1].push_back({rr.local, lcol, rr.length, c_len, rank_v_cnt[dst1]});
+                            rank_v_cnt[dst1] += std::size_t(rr.length) * c_len;
+
+                            send_hdrs[dst2].push_back({I, J, rr.offset, c_off, rr.length, c_len, 1});
+                            per_rank_send[dst2].push_back({rr.local, lcol, rr.length, c_len, rank_v_cnt[dst2]});
+                            rank_v_cnt[dst2] += std::size_t(rr.length) * c_len;
+                        }
+                    }
                 }
             }
 
@@ -871,7 +997,7 @@ struct BlacsToGdlaWPlan
             plan.tot_sv = 0;
             for (int p = 0; p < nprocs; ++p)
             {
-                sc_h[p] = static_cast<int>(send_hdrs[p].size() * 6);
+                sc_h[p] = static_cast<int>(send_hdrs[p].size() * 7);
                 plan.sc_v[p] = static_cast<int>(rank_v_cnt[p]);
                 sd_h[p] = static_cast<int>(tot_sh);
                 plan.sd_v[p] = static_cast<int>(plan.tot_sv);
@@ -904,36 +1030,48 @@ struct BlacsToGdlaWPlan
                     *dst++ = h.I; *dst++ = h.J;
                     *dst++ = h.r_off; *dst++ = h.c_off;
                     *dst++ = h.r_len; *dst++ = h.c_len;
+                    *dst++ = h.flag;
                 }
             }
             MPI_Alltoallv(flat_sh.data(), sc_h.data(), sd_h.data(), MPI_INT,
                           flat_rh.data(), rc_h.data(), rd_h.data(), MPI_INT, comm);
 
-            const std::size_t n_recv = tot_rh / 6;
-            plan.recv_tiles.resize(n_recv);
+            const std::size_t n_recv = tot_rh / 7;
+            plan.recv_tiles.reserve(n_recv);
             std::size_t off = 0;
             for (std::size_t t = 0; t < n_recv; ++t)
             {
-                const int I = flat_rh[6 * t + 0];
-                const int J = flat_rh[6 * t + 1];
-                const int r_off = flat_rh[6 * t + 2];
-                const int c_off = flat_rh[6 * t + 3];
-                const int r_len = flat_rh[6 * t + 4];
-                const int c_len = flat_rh[6 * t + 5];
-                const auto slot = slots.emplace(std::make_pair(I, J), panel_owned_pairs.size());
-                if (slot.second) panel_owned_pairs.emplace_back(I, J);
-                plan.recv_tiles[t] = {J, r_off, c_off, r_len, c_len, off, slot.first->second};
+                const int I = flat_rh[7 * t + 0];
+                const int J = flat_rh[7 * t + 1];
+                const int r_off = flat_rh[7 * t + 2];
+                const int c_off = flat_rh[7 * t + 3];
+                const int r_len = flat_rh[7 * t + 4];
+                const int c_len = flat_rh[7 * t + 5];
+                const int flag = flat_rh[7 * t + 6];
+                if (flag == 0 || flag == 2)
+                {
+                    const auto slot = slots.emplace(std::make_pair(I, J), panel_owned_pairs.size());
+                    if (slot.second) panel_owned_pairs.emplace_back(I, J);
+                    plan.recv_tiles.push_back({J, r_off, c_off, r_len, c_len, off, slot.first->second, false});
+                }
+                if (flag == 1 || flag == 2)
+                {
+                    const auto slot = slots.emplace(std::make_pair(J, I), panel_owned_pairs.size());
+                    if (slot.second) panel_owned_pairs.emplace_back(J, I);
+                    plan.recv_tiles.push_back({I, r_off, c_off, r_len, c_len, off, slot.first->second, true});
+                }
                 off += std::size_t(r_len) * c_len;
             }
         }
+        panel_plans_upper = upper_only;
         panel_plans_ready = true;
     }
 
     std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>>
     allocate_real_gamma_panels(const std::vector<std::pair<int, int>> &panels, MPI_Comm comm,
-                               std::vector<double *> &pair_ptrs) const
+                               std::vector<double *> &pair_ptrs, bool upper_only = false) const
     {
-        ensure_panel_plans(panels, comm);
+        ensure_panel_plans(panels, comm, upper_only);
         std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>> out;
         const std::array<int, 3> R0{0, 0, 0};
         pair_ptrs.clear();
@@ -985,15 +1123,27 @@ struct BlacsToGdlaWPlan
         for (std::size_t t = 0; t < n_recv; ++t)
         {
             const auto &rt = plan.recv_tiles[t];
-            const int stride = atom_nb[rt.J];
+            const int stride = atom_nb[rt.dst_cols];
             const double *src = flat_rv.get() + rt.val_off;
             double *dst = pair_ptrs[rt.pair_slot];
-            for (int j = 0; j < rt.c_len; ++j)
+            if (!rt.transpose)
             {
-                const double *col_src = src + std::size_t(j) * rt.r_len;
-                double *col_dst = dst + std::size_t(rt.r_off) * stride + (rt.c_off + j);
-                for (int i = 0; i < rt.r_len; ++i)
-                    col_dst[std::size_t(i) * stride] = col_src[i];
+                for (int j = 0; j < rt.c_len; ++j)
+                {
+                    const double *col_src = src + std::size_t(j) * rt.r_len;
+                    double *col_dst = dst + std::size_t(rt.r_off) * stride + (rt.c_off + j);
+                    for (int i = 0; i < rt.r_len; ++i)
+                        col_dst[std::size_t(i) * stride] = col_src[i];
+                }
+            }
+            else
+            {
+                for (int j = 0; j < rt.c_len; ++j)
+                {
+                    const double *col_src = src + std::size_t(j) * rt.r_len;
+                    double *row_dst = dst + std::size_t(rt.c_off + j) * stride + rt.r_off;
+                    std::copy_n(col_src, rt.r_len, row_dst);
+                }
             }
         }
     }

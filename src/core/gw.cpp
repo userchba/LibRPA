@@ -1958,12 +1958,16 @@ void G0W0::build_spacetime(
             wc_sym_layout.init(sd);
         }
         wc_extract_plan.init(*active_blacs_ptr, wc_unfold_proj->large(), atbasis_abf);
+        const bool upper_sym_unfold =
+            use_direct_2d_shrink_wc_sym && wc_unfold_proj->u_is_real() &&
+            wc_unfold_proj->panels().size() >= 2;
         if (comm_h.is_root())
-            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d groups=%d panels=%zu sym=%d\n",
+            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d large=%d small=%d groups=%d panels=%zu sym=%d upper_unfold=%d\n",
                        int(wc_unfold_proj->on_device()), int(wc_unfold_proj->u_is_real()),
                        as_int(basis_aux_unfold->nb_total), sinvS->desc.m(),
                        use_tau_group_gw ? tau_group->n_groups : 1,
-                       wc_unfold_proj->panels().size(), int(use_direct_2d_shrink_wc_sym));
+                       wc_unfold_proj->panels().size(), int(use_direct_2d_shrink_wc_sym),
+                       int(upper_sym_unfold));
         profiler.stop("g0w0_build_spacetime_ct_ft_wc");
     }
     else if (use_atom_pair_Wc)
@@ -2402,25 +2406,45 @@ void G0W0::build_spacetime(
             const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
             const std::size_t n_large = std::size_t(ld.m_loc()) * ld.n_loc();
             dtensor_map Wc_libri_tau;
-            const auto unfold_and_extract_panels = [&]() {
+            const auto unfold_and_extract_panels = [&](bool use_upper_sym) {
                 std::vector<double *> pair_ptrs;
                 const auto ranges = wc_unfold_proj->panel_ranges();
                 const auto &panels = wc_unfold_proj->panels();
+                const bool upper = use_upper_sym && panels.size() >= 2;
+                const auto row_ends = upper ? wc_extract_plan.compute_panel_upper_row_ends(ranges)
+                                            : std::vector<int>{};
                 profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                Wc_libri_tau = wc_extract_plan.allocate_real_gamma_panels(ranges, active_comm, pair_ptrs);
+                Wc_libri_tau = wc_extract_plan.allocate_real_gamma_panels(ranges, active_comm, pair_ptrs, upper);
                 profiler.stop("direct_wc_extract_gdla");
                 for (std::size_t pidx = 0; pidx < panels.size(); ++pidx)
                 {
                     const auto &cp = panels[pidx];
-                    const std::size_t n_panel = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
-                    auto panel_buf = direct_2d::host_room<double>(std::max<std::size_t>(1, n_panel));
-                    profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
-                    wc_unfold_proj->compute_real_unfold_panel(as_int(pidx), panel_buf.get());
-                    profiler.stop("direct_wc_unfold_gpu");
-                    profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
-                    wc_extract_plan.extract_real_gamma_panel(as_int(pidx), std::move(panel_buf),
-                                                             cp.large_panel.m_loc(), pair_ptrs, active_comm);
-                    profiler.stop("direct_wc_extract_gdla");
+                    if (upper)
+                    {
+                        const int r_end = row_ends[pidx];
+                        const auto ud = wc_unfold_proj->upper_unfold_desc(as_int(pidx), r_end);
+                        const std::size_t n_panel = std::size_t(ud.m_loc()) * ud.n_loc();
+                        auto panel_buf = direct_2d::host_room<double>(std::max<std::size_t>(1, n_panel));
+                        profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
+                        wc_unfold_proj->compute_real_unfold_panel_upper(as_int(pidx), r_end, panel_buf.get());
+                        profiler.stop("direct_wc_unfold_gpu");
+                        profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
+                        wc_extract_plan.extract_real_gamma_panel(as_int(pidx), std::move(panel_buf),
+                                                                 ud.m_loc(), pair_ptrs, active_comm);
+                        profiler.stop("direct_wc_extract_gdla");
+                    }
+                    else
+                    {
+                        const std::size_t n_panel = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
+                        auto panel_buf = direct_2d::host_room<double>(std::max<std::size_t>(1, n_panel));
+                        profiler.start("direct_wc_unfold_gpu", "Direct GPU Wc unfold GEMM");
+                        wc_unfold_proj->compute_real_unfold_panel(as_int(pidx), panel_buf.get());
+                        profiler.stop("direct_wc_unfold_gpu");
+                        profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
+                        wc_extract_plan.extract_real_gamma_panel(as_int(pidx), std::move(panel_buf),
+                                                                 cp.large_panel.m_loc(), pair_ptrs, active_comm);
+                        profiler.stop("direct_wc_extract_gdla");
+                    }
                 }
                 wc_unfold_proj->end_real_unfold();
             };
@@ -2435,7 +2459,7 @@ void G0W0::build_spacetime(
                 wc_unfold_proj->begin_real_unfold_upper_half_diag(upper.get());
                 profiler.stop("direct_wc_unfold_gpu");
                 upper.reset();
-                unfold_and_extract_panels();
+                unfold_and_extract_panels(true);
             }
             else if (use_direct_2d_shrink_wc_real && wc_unfold_proj->u_is_real())
             {
@@ -2460,7 +2484,7 @@ void G0W0::build_spacetime(
                 wc_unfold_proj->begin_real_unfold(wc_small_proj.ptr());
                 profiler.stop("direct_wc_unfold_gpu");
                 wc_small_proj.clear();
-                unfold_and_extract_panels();
+                unfold_and_extract_panels(false);
             }
             else
             {

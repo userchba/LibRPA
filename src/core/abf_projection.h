@@ -105,9 +105,9 @@ private:
 
     static double resolve_panel_budget_bytes()
     {
-        // Default 1024 MiB/rank: keeps panels=1 on 72/288/576BN (avoiding redundant U broadcasts)
-        // while automatically streaming 2-4+ panels on 1152/2304BN+ where large tiles exceed 1 GiB/rank.
-        double mb = 1024.0;
+        // Default 512 MiB/rank: keeps panels=1 on 72BN (434 MiB/rank) while streaming 4 panels
+        // on 576BN-16n (434 MiB/rank) and 7-14 panels on 1152/2304BN+, cutting host/GPU spikes.
+        double mb = 512.0;
         if (const char *env = std::getenv("LIBRPA_DIRECT_PANEL_MB"))
         {
             const double req = std::atof(env);
@@ -540,6 +540,77 @@ public:
         LaConnector::pgemm('T', 'N', n, ncols, m, 1.0, hu, 1, 1, rect_,
                            host_tmp_real_.data(), 1, 1, cp.rect_panel, 0.0, panel_out, 1, 1,
                            cp.large_panel);
+    }
+
+    ArrayDesc upper_unfold_desc(int panel_idx, int row_end) const
+    {
+        const auto &cp = panels_.at(static_cast<std::size_t>(panel_idx));
+        const int n = large_.m();
+        const int nrows = std::max(1, std::min(n, row_end));
+        const int ncols = cp.col_end - cp.col_begin;
+        ArrayDesc desc(large_);
+        desc.init(nrows, ncols, large_.mb(), large_.nb(), 0, 0);
+#ifdef LIBRPA_USE_DDLA
+        if (rect_.ddla_handle()) desc.set_ddla_handle(rect_.ddla_handle());
+#endif
+        return desc;
+    }
+
+    // Streamed symmetric upper-triangle unfold: computes only rows [0, row_end) of U^T (W_small U_p).
+    // Requires row_end >= cp.col_end (clamped to n). Uses zero-copy leading prefix of U.
+    void compute_real_unfold_panel_upper(int panel_idx, int row_end, double *panel_out)
+    {
+        const auto &cp = panels_.at(static_cast<std::size_t>(panel_idx));
+        const int n = large_.m();
+        const int m = small_.m();
+        const int nrows = std::max(1, std::min(n, row_end));
+        if (nrows >= n)
+        {
+            compute_real_unfold_panel(panel_idx, panel_out);
+            return;
+        }
+        const int ncols = cp.col_end - cp.col_begin;
+        ArrayDesc rect_upper(rect_);
+        rect_upper.init(m, nrows, rect_.mb(), rect_.nb(), 0, 0);
+        ArrayDesc large_upper(large_);
+        large_upper.init(nrows, ncols, large_.mb(), large_.nb(), 0, 0);
+#ifdef LIBRPA_USE_DDLA
+        if (rect_.ddla_handle())
+        {
+            rect_upper.set_ddla_handle(rect_.ddla_handle());
+            large_upper.set_ddla_handle(rect_.ddla_handle());
+        }
+        if (on_device())
+        {
+            double *du = device_u_->data();
+            double *d_small = device_accum_->data();
+            double *work = device_room<double>(
+                device_work_, std::max(small_size_, max_panel_large_ + max_panel_rect_));
+            double *d_panel = work;
+            double *d_tmp = work + max_panel_large_;
+            const double *du_k = cp.rect_panel.n_loc() > 0
+                                     ? du + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                     : du;
+            LaConnector::pgemm('N', 'N', m, ncols, m, 1.0, d_small, 1, 1, small_,
+                               du_k, 1, 1, cp.rect_panel, 0.0, d_tmp, 1, 1, cp.rect_panel);
+            LaConnector::pgemm('T', 'N', nrows, ncols, m, 1.0, du, 1, 1, rect_upper,
+                               d_tmp, 1, 1, cp.rect_panel, 0.0, d_panel, 1, 1, large_upper);
+            LaConnector::copy_local(panel_out, d_panel, count(large_upper), large_upper);
+            LaConnector::synchronize(large_upper);
+            return;
+        }
+#endif
+        const double *hu = host_u_real_ptr();
+        if (host_tmp_real_.size() < max_panel_rect_) host_tmp_real_.resize(max_panel_rect_);
+        const double *hu_k = cp.rect_panel.n_loc() > 0
+                                 ? hu + std::size_t(cp.u_local_col_off) * rect_.lld()
+                                 : hu;
+        LaConnector::pgemm('N', 'N', m, ncols, m, 1.0, host_accum_.data(), 1, 1, small_,
+                           hu_k, 1, 1, cp.rect_panel, 0.0, host_tmp_real_.data(), 1, 1,
+                           cp.rect_panel);
+        LaConnector::pgemm('T', 'N', nrows, ncols, m, 1.0, hu, 1, 1, rect_upper,
+                           host_tmp_real_.data(), 1, 1, cp.rect_panel, 0.0, panel_out, 1, 1,
+                           large_upper);
     }
 
     void end_real_unfold()

@@ -725,6 +725,13 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, use_direct_wc);
     _parse_bool(dev_opts, use_gamma_wc_range);
     _parse_bool(dev_opts, release_consumed_g0w0_inputs);
+    if (get_last_assigned_value(parser, "gamma_sparse_freq_stream", stmp))
+    {
+        if (stmp != "auto" && stmp != "on" && stmp != "off")
+            throw std::runtime_error("Invalid gamma_sparse_freq_stream: '" + stmp +
+                                     "'; expected auto, on, or off");
+        dev_opts.gamma_sparse_freq_stream = stmp;
+    }
     if (get_last_assigned_value(parser, "wc_direct_solver", stmp))
     {
         if (stmp != "bpiv" && stmp != "nopiv" && stmp != "lu" && stmp != "cholesky_v")

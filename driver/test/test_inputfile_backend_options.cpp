@@ -24,6 +24,7 @@ void parse(const std::string &path, const std::string &settings, bool set_cpu_de
     librpa_int::global::dev_opts.use_direct_wc = true;
     librpa_int::global::dev_opts.use_gamma_wc_range = true;
     librpa_int::global::dev_opts.release_consumed_g0w0_inputs = false;
+    librpa_int::global::dev_opts.gamma_sparse_freq_stream = "auto";
     librpa_int::global::dev_opts.wc_direct_solver = "bpiv";
     {
         std::ofstream input(path);
@@ -213,12 +214,17 @@ int main(int argc, char **argv)
         catch (const std::runtime_error &) { rejected = true; }
         require(rejected, "ELPA is an eigensolver, not a dense linear backend");
         parse(path, "use_direct_wc = false\nuse_gamma_wc_range = false\nwc_direct_solver = lu\n"
-                    "release_consumed_g0w0_inputs = true\n");
+                    "release_consumed_g0w0_inputs = true\ngamma_sparse_freq_stream = on\n");
         require(!librpa_int::global::dev_opts.use_direct_wc &&
                 !librpa_int::global::dev_opts.use_gamma_wc_range &&
                 librpa_int::global::dev_opts.release_consumed_g0w0_inputs &&
+                librpa_int::global::dev_opts.gamma_sparse_freq_stream == "on" &&
                 librpa_int::global::dev_opts.wc_direct_solver == "lu",
                 "direct Wc dev options must parse");
+        rejected = false;
+        try { parse(path, "gamma_sparse_freq_stream = bogus\n"); }
+        catch (const std::runtime_error &) { rejected = true; }
+        require(rejected, "invalid gamma_sparse_freq_stream must be rejected");
 #ifdef LIBRPA_USE_DDLA
         parse(path, "linear_algorithm = ddla\nwc_direct_solver = nopiv\n");
         require(librpa_int::global::dev_opts.wc_direct_solver == "nopiv",
