@@ -13,6 +13,7 @@ DevOptions::DevOptions() :
     use_mixed_type_ddla(false),
     use_direct_wc(true),
     use_gamma_wc_range(true),
+    release_consumed_g0w0_inputs(false),
     wc_direct_solver("bpiv")
 {}
 

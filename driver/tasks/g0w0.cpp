@@ -22,6 +22,7 @@
 #include "../../src/mpi/collective_stage.h"
 #include "../../src/mpi/global_mpi.h"
 #include "../../src/utils/constants.h"
+#include "../../src/utils/dev_options.h"
 #include "../../src/utils/profiler.h"
 #include "../driver.h"
 #include "../reader/distributed_csr.h"
@@ -778,6 +779,10 @@ void driver::task_g0w0()
         throw LIBRPA_RUNTIME_ERROR("Failed to read DFT xc potential");
     profiler.stop("read_vxc");
 
+    const std::string band_kpath_file =
+        driver_params.input_dir + driver_params.fn_band_kpath_info;
+    const bool has_band_kpath = librpa_int::path_exists(band_kpath_file.c_str());
+
     // Build the self-energy matrix (including exchange and correlation)
     if (driver_params.crpa_enabled)
     {
@@ -789,13 +794,23 @@ void driver::task_g0w0()
     }
     else
     {
-        h.build_g0w0_sigma(opts);
+        // Standalone single-shot k-grid G0W0 driver (without band-path EXX reuse) never
+        // reuses consumed sinvS/vq/cs_data_shrink after EXX + Gamma screening setup.
+        const bool prev_release = librpa_int::global::dev_opts.release_consumed_g0w0_inputs;
+        if (!has_band_kpath) librpa_int::global::dev_opts.release_consumed_g0w0_inputs = true;
+        try
+        {
+            h.build_g0w0_sigma(opts);
+        }
+        catch (...)
+        {
+            librpa_int::global::dev_opts.release_consumed_g0w0_inputs = prev_release;
+            throw;
+        }
+        librpa_int::global::dev_opts.release_consumed_g0w0_inputs = prev_release;
     }
 
     auto pds = librpa_int::api::get_dataset_instance(h);
-    const std::string band_kpath_file =
-        driver_params.input_dir + driver_params.fn_band_kpath_info;
-    const bool has_band_kpath = librpa_int::path_exists(band_kpath_file.c_str());
 
     const int i_state_low = driver_params.i_state_low;
     const int i_state_high = driver_params.i_state_high;

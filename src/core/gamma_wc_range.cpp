@@ -143,7 +143,7 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
     const auto &wing = headwing.get_wing_auxiliary();
     if (wing.empty() || wing[0].nr() != m) return reject("the wings are missing");
 
-    Buffer u(desc_u);
+    auto u = std::make_unique<Buffer>(desc_u);
     double norm = 0.0;
     if (transform.has_real(q))
     {
@@ -152,13 +152,13 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
 #pragma omp parallel for schedule(static) reduction(+ : norm)
         for (std::size_t k = 0; k < size; ++k) norm += tile.ptr()[k] * tile.ptr()[k];
         MPI_Allreduce(MPI_IN_PLACE, &norm, 1, MPI_DOUBLE, MPI_SUM, comm);
-        upload(u, tile.ptr(), desc_u);
+        upload(*u, tile.ptr(), desc_u);
     }
     else
     {
         const Matz &tile = transform.tiles.at(q);
         const std::size_t size = tile.size();
-        std::vector<double> real(u.count());
+        std::vector<double> real(u->count());
         double imag = 0.0;
 #pragma omp parallel for schedule(static) reduction(+ : norm) reduction(max : imag)
         for (std::size_t k = 0; k < size; ++k)
@@ -170,10 +170,10 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
         MPI_Allreduce(MPI_IN_PLACE, &norm, 1, MPI_DOUBLE, MPI_SUM, comm);
         MPI_Allreduce(MPI_IN_PLACE, &imag, 1, MPI_DOUBLE, MPI_MAX, comm);
         if (imag > 1e-14) return reject("the transformation is complex");
-        upload(u, real.data(), desc_u);
+        upload(*u, real.data(), desc_u);
     }
 
-    const int rank = transformation_rank(u, desc_u, desc_m, norm / m);
+    const int rank = transformation_rank(*u, desc_u, desc_m, norm / m);
     if (rank < 1) return reject("the rank of the transformation is not clear");
     if (rank > 0.95 * m) return reject("the transformation has (almost) full rank");
 
@@ -195,7 +195,7 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
                 values[i + std::size_t(desc_x.lld()) * j] = random_element(
                     std::uint64_t(desc_x.indx_l2g_c(j)) * n + desc_x.indx_l2g_r(i));
         upload(x, values.data(), desc_x);
-        multiply('N', 'N', 1.0, u, desc_u, x, desc_x, 0.0, basis, desc_q);
+        multiply('N', 'N', 1.0, *u, desc_u, x, desc_x, 0.0, basis, desc_q);
     }
     for (int step = 0; step < 2; ++step)
     {
@@ -210,7 +210,7 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
     {
         const auto desc_r = descriptor(rank, n);
         Buffer reduced(desc_r);
-        multiply('T', 'N', 1.0, basis, desc_q, u, desc_u, 0.0, reduced, desc_r);
+        multiply('T', 'N', 1.0, basis, desc_q, *u, desc_u, 0.0, reduced, desc_r);
         auto tile = init_local_mat<double>(range->u.desc, MAJOR::COL);
         LaConnector::copy_local(tile.ptr(), reduced.data(), tile_size(desc_r), desc_r);
         LaConnector::synchronize(desc_r);
@@ -222,21 +222,28 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
             return reject("the basis does not span the range of the transformation");
         range->u.real_tiles.emplace(q, std::move(tile));
     }
+    // Release U from GPU/host before allocating the m x m Coulomb buffers.
+    u.reset();
+    LaConnector::synchronize(desc_m);
 
     // V' = V - lambda0 e e^T
-    Buffer v(desc_m), work(desc_m);
-    {
-        const auto tile = scatter_coulomb(coulomb, q, compressed, desc_m, grid);
-        std::vector<double> scratch(v.count());
-        if (!gamma_wc_symmetric(tile.get(), scratch.data(), desc_m))
-            return reject("the Coulomb matrix is not symmetric");
-        upload(v, tile.get(), desc_m);
-    }
-    LaConnector::copy_local(work.data(), v.data(), tile_size(desc_m), desc_m);
-    if (!cholesky(work, desc_m)) return reject("the Coulomb matrix is not positive definite");
+    Buffer v(desc_m);
     const auto desc_e = descriptor(m, 1);
     Buffer e(desc_e);
-    find_largest_coulomb_mode(v.data(), work.data(), desc_m, range->lambda0, e.data(), desc_e);
+    {
+        Buffer work(desc_m);
+        {
+            const auto tile = scatter_coulomb(coulomb, q, compressed, desc_m, grid);
+            std::vector<double> scratch(v.count());
+            if (!gamma_wc_symmetric(tile.get(), scratch.data(), desc_m))
+                return reject("the Coulomb matrix is not symmetric");
+            upload(v, tile.get(), desc_m);
+        }
+        LaConnector::copy_local(work.data(), v.data(), tile_size(desc_m), desc_m);
+        if (!cholesky(work, desc_m)) return reject("the Coulomb matrix is not positive definite");
+        find_largest_coulomb_mode(v.data(), work.data(), desc_m, range->lambda0, e.data(), desc_e);
+        LaConnector::synchronize(desc_m);
+    }
     multiply('N', 'T', -range->lambda0, e, desc_e, e, desc_e, 1.0, v, desc_m);
 
     // The products with the wings, before anything is projected.

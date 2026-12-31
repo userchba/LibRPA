@@ -927,19 +927,48 @@ void librpa_int::api::build_gw_sigma_for_task(
             wc_range = make_gamma_wc_range(pds->sinvS, q0,
                                            opts.use_fullcoul_wc ? pds->vq : pds->vq_cut,
                                            pds->basis_aux_shrink, *pds->p_headwing, pds->blacs_h);
-            if (wc_range && pds->sinvS.tiles.count(q0))
+            if (wc_range)
             {
-                // make_gamma_wc_range verified pds->sinvS(q0) is purely real; compact to real_tiles
-                // losslessly (AbfTransform::on falls back to real_tiles), halving host RAM.
-                const Matz &ctile = pds->sinvS.tiles.at(q0);
-                Matd rtile(ctile.nr(), ctile.nc(), MAJOR::COL);
-                const std::size_t n_el = ctile.size();
-                const auto *src = ctile.ptr();
-                double *dst = rtile.ptr();
+                if (global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
+                    !on_response && !debug)
+                {
+                    // Single-shot G0W0 already built EXX, head/wing, and projected U, V, and wings
+                    // into wc_range; release the consumed full-size inputs before chi0_build.
+                    pds->sinvS.tiles.clear();
+                    pds->sinvS.real_tiles.clear();
+                    if (opts.use_fullcoul_wc)
+                    {
+                        pds->vq.clear();
+                        pds->vq_block_loc.clear();
+                    }
+                    else
+                    {
+                        pds->vq_cut.clear();
+                        pds->vq_cut_block_loc.clear();
+                    }
+                    if (shrink_chi_from_full_abfs) pds->cs_data_shrink.clear();
+                    pds->native_velocity = DistributedVelocity{};
+                    pds->headwing_full_bz_mf = MeanField{};
+                    pds->headwing_full_bz_pbc = PeriodicBoundaryData{};
+                    pds->headwing_full_bz_grids.reset();
+                    pds->headwing_full_bz_ready = false;
+                    if (pds->comm_h.is_root())
+                        lib_printf("Released consumed G0W0 inputs (sinvS, Coulomb, shrink Cs, velocity) after gamma_wc_range setup\n");
+                }
+                else if (pds->sinvS.tiles.count(q0))
+                {
+                    // make_gamma_wc_range verified pds->sinvS(q0) is purely real; compact to
+                    // real_tiles losslessly (AbfTransform::on falls back to real_tiles), halving RAM.
+                    const Matz &ctile = pds->sinvS.tiles.at(q0);
+                    Matd rtile(ctile.nr(), ctile.nc(), MAJOR::COL);
+                    const std::size_t n_el = ctile.size();
+                    const auto *src = ctile.ptr();
+                    double *dst = rtile.ptr();
 #pragma omp parallel for schedule(static) if(n_el >= 65536)
-                for (std::size_t k = 0; k < n_el; ++k) dst[k] = src[k].real();
-                pds->sinvS.real_tiles.emplace(q0, std::move(rtile));
-                pds->sinvS.tiles.erase(q0);
+                    for (std::size_t k = 0; k < n_el; ++k) dst[k] = src[k].real();
+                    pds->sinvS.real_tiles.emplace(q0, std::move(rtile));
+                    pds->sinvS.tiles.erase(q0);
+                }
             }
             release_free_mem();
             profiler.stop("gamma_wc_range");
@@ -1058,8 +1087,16 @@ void librpa_int::api::build_gw_sigma_for_task(
 #endif
     WcFreqQResult Wc;
     if (wc_range)
+    {
         Wc = compute_Wc_gamma_range(chi0, pds->pbc.klist_coul[0], *wc_range, *pds->p_headwing,
                                     strict_2d_complete_wc);
+        if (global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
+            !on_response && !debug)
+        {
+            pds->p_headwing.reset();
+            release_free_mem();
+        }
+    }
     else
         Wc = compute_Wc_freq_q(
             chi0, coul_eps_use, coul_wc_use, opts.sqrt_coulomb_threshold,

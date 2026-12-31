@@ -47,6 +47,7 @@ private:
     std::vector<Z> host_tmp_;
     std::vector<double> local_u_real_, host_tmp_real_, host_accum_;
     bool u_is_real_ = false;
+    bool evict_u_between_phases_ = false;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
     // U in the type of its values, the persistent small accumulator/input, and panel scratch.
     std::optional<ddla::vector<double>> device_u_, device_accum_, device_work_;
@@ -66,7 +67,31 @@ private:
         LaConnector::copy_local(device_room<T>(device_u_, rect_size_), u, count(rect_), rect_);
         LaConnector::synchronize(rect_);
     }
+
+    void ensure_device_u_real()
+    {
+        if (!device_u_ && u_is_real_ && local_u_real_mat_.size() > 0)
+            upload_u(local_u_real_mat_.ptr());
+    }
+
+    void evict_device_u_if_enabled()
+    {
+        if (evict_u_between_phases_ && device_u_ && local_u_real_mat_.size() > 0)
+        {
+            device_u_.reset();
+            LaConnector::synchronize(rect_);
+        }
+    }
 #endif
+
+    static bool resolve_evict_device_u(std::size_t n_panels)
+    {
+        if (const char *env = std::getenv("LIBRPA_EVICT_DEVICE_U"))
+            return std::atoi(env) != 0;
+        // When column-panel streaming is active (large systems / fewer nodes), evict device U
+        // between tau steps so LibGDLA cal_chi0s / cal_Sigmas get the full GPU VRAM headroom.
+        return n_panels >= 2;
+    }
 
     static std::size_t count(const ArrayDesc &d)
     {
@@ -267,8 +292,19 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
             if (on_device())
             {
-                upload_u(local_u_real_mat_.ptr());
-                local_u_real_mat_ = Matd();
+                const bool zero_copy_shared = (local_u_real_mat_.ptr() == u.real_tiles.at(q).ptr());
+                evict_u_between_phases_ =
+                    zero_copy_shared && resolve_evict_device_u(panels_.size());
+                if (evict_u_between_phases_)
+                {
+                    // Keep the zero-copy shared host handle and defer GPU upload until needed.
+                    device_u_.reset();
+                }
+                else
+                {
+                    upload_u(local_u_real_mat_.ptr());
+                    local_u_real_mat_ = Matd();
+                }
             }
 #endif
             return;
@@ -340,6 +376,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
+            ensure_device_u_real();
             auto *du = device_u_->data();
             auto *tmp = device_room<double>(device_work_, rect_size_ + square_size_);
             auto *io = tmp + rect_size_;
@@ -361,6 +398,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
+            ensure_device_u_real();
             device_room<double>(device_accum_, small_size_);
             return;
         }
@@ -415,6 +453,7 @@ public:
             LaConnector::synchronize(small_);
             device_accum_.reset();
             release_workspace();
+            evict_device_u_if_enabled();
             return;
         }
 #endif
@@ -430,6 +469,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
+            ensure_device_u_real();
             double *d_small = device_room<double>(device_accum_, small_size_);
             LaConnector::copy_local(d_small, small_in, count(small_), small_);
             LaConnector::synchronize(small_);
@@ -447,6 +487,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
+            ensure_device_u_real();
             double *d_small = device_room<double>(device_accum_, small_size_);
             double *d_upper = device_room<double>(
                 device_work_, std::max(small_size_, max_panel_large_ + max_panel_rect_));
@@ -508,6 +549,9 @@ public:
 #endif
         std::vector<double>().swap(host_accum_);
         release_workspace();
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        evict_device_u_if_enabled();
+#endif
     }
 
     //! Free the device matrices that only the products need. U stays on the device.

@@ -268,8 +268,9 @@ void test()
     require(error < 1e-10, "Wc in the range of the transformation differs");
     require(without_outside > 1e-6, "the model does not test the wings");
 
-    // Verify DistributedAbfProjection real_tiles + multi-panel shrink/unfold on active backend (GPU/CPU).
+    // Verify DistributedAbfProjection real_tiles + multi-panel shrink/unfold + evict_device_u on active backend (GPU/CPU).
     {
+        setenv("LIBRPA_EVICT_DEVICE_U", "1", 1);
         DistributedAbfProjection proj(grid, n_large, true_rank, gpu);
         proj.set_U(range->u, q);
         require(proj.u_is_real(), "projection with range->u must be real");

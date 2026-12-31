@@ -23,6 +23,7 @@ void parse(const std::string &path, const std::string &settings, bool set_cpu_de
     librpa_int::global::dev_opts.use_mixed_type_ddla = false;
     librpa_int::global::dev_opts.use_direct_wc = true;
     librpa_int::global::dev_opts.use_gamma_wc_range = true;
+    librpa_int::global::dev_opts.release_consumed_g0w0_inputs = false;
     librpa_int::global::dev_opts.wc_direct_solver = "bpiv";
     {
         std::ofstream input(path);
@@ -211,9 +212,11 @@ int main(int argc, char **argv)
         try { parse(path, "linear_algorithm = elpa\n"); }
         catch (const std::runtime_error &) { rejected = true; }
         require(rejected, "ELPA is an eigensolver, not a dense linear backend");
-        parse(path, "use_direct_wc = false\nuse_gamma_wc_range = false\nwc_direct_solver = lu\n");
+        parse(path, "use_direct_wc = false\nuse_gamma_wc_range = false\nwc_direct_solver = lu\n"
+                    "release_consumed_g0w0_inputs = true\n");
         require(!librpa_int::global::dev_opts.use_direct_wc &&
                 !librpa_int::global::dev_opts.use_gamma_wc_range &&
+                librpa_int::global::dev_opts.release_consumed_g0w0_inputs &&
                 librpa_int::global::dev_opts.wc_direct_solver == "lu",
                 "direct Wc dev options must parse");
 #ifdef LIBRPA_USE_DDLA
