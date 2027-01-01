@@ -2831,9 +2831,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 direct_chi0_small_cplx.resize(std::max<std::size_t>(1, n_small));
         }
         if (comm_h.is_root())
-            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d sparse_U=%d large=%d small=%d panels=%zu\n",
+            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d sparse_U=%d ephem_dU=%d large=%d small=%d panels=%zu\n",
                        int(direct_chi0_proj->on_device()), int(direct_chi0_proj->u_is_real()),
-                       int(direct_chi0_proj->u_is_sparse()),
+                       int(direct_chi0_proj->u_is_sparse()), int(direct_chi0_proj->u_device_ephemeral()),
                        as_int(abf_Cs.nb_total), sinvS.desc.m(), direct_chi0_proj->panels().size());
     }
     else if (use_shrink_chi && sinvS.desc.m() != as_int(atbasis_abf.nb_total))

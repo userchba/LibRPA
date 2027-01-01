@@ -3378,6 +3378,19 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         LaConnector::synchronize(work_desc);
                     }
                 }
+#if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
+                if (use_gpu_replace_scalapack && !debug)
+                {
+                    // Coulomb and scratch live on device for the direct frequency loop; release
+                    // their host copies (and transfer buffer if chi0 comes from direct_2d) now.
+                    real_s.clear();
+                    real_work.clear();
+                    if (!prepared && !chi0.tfg.get_freq_nodes().empty() &&
+                        direct_2d::has_blacs_chi0(&chi0, chi0.tfg.get_freq_nodes().front(), q))
+                        real_transfer.clear();
+                    release_free_mem();
+                }
+#endif
             }
             else
             {
@@ -3733,6 +3746,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
         const bool pack_real_sym_wc = request_pack_real_sym && use_real_gamma && shared_coulomb &&
                                       !debug && !global::should_output(LIBRPA_VERBOSE_DEBUG);
         direct_2d::SymPackedLayout wc_sym_layout;
+        direct_2d::SymPackedLayout chi_sym_layout;
+        bool chi_sym_layout_ready = false;
         Matd real_wc_tile;
         bool wc_same_desc = false;
         if (pack_real_sym_wc)
@@ -3758,6 +3773,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
 #endif
             global::profiler.start("epsilon_wc_work_q_omega");
             global::profiler.start("epsilon_prepare_chi0_2d", "Prepare Chi0 2D block");
+            std::vector<double> reused_packed_buf;
+            bool chi0_already_on_device = false;
             // Complex consumers (including symmetry restoration) need only the active frequency.
             if (!prepared && !use_real_gamma) chi0.promote_real_gamma_chi0(freq);
             const auto real_input = chi0.get_real_gamma_chi0().find(freq);
@@ -3781,21 +3798,60 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 const auto src_desc = direct_2d::get_blacs_chi0_desc(&chi0);
                 if (use_real_gamma)
                 {
-                    auto direct_real = direct_2d::take_blacs_chi0_real(&chi0, freq, q);
-                    const bool same_desc = (src_desc.mb() == work_desc.mb() && src_desc.nb() == work_desc.nb() &&
+                    const bool same_sym_desc =
+                        !debug && direct_2d::has_blacs_chi0_sym(&chi0, freq, q) &&
+                        src_desc.ictxt() == work_desc.ictxt() &&
+                        src_desc.mb() == work_desc.mb() && src_desc.nb() == work_desc.nb() &&
                         src_desc.irsrc() == work_desc.irsrc() && src_desc.icsrc() == work_desc.icsrc() &&
                         src_desc.m_loc() == work_desc.m_loc() && src_desc.n_loc() == work_desc.n_loc() &&
-                        direct_real.is_col_major());
-                    if (same_desc)
+                        src_desc.lld() == work_desc.lld();
+                    if (same_sym_desc)
                     {
-                        const std::size_t ne = direct_real.size();
-                        if (ne > 0) std::copy_n(direct_real.ptr(), ne, real_chi.ptr());
+                        if (!chi_sym_layout_ready)
+                        {
+                            chi_sym_layout.init(work_desc);
+                            chi_sym_layout_ready = true;
+                        }
+                        reused_packed_buf = direct_2d::take_blacs_chi0_sym(&chi0, freq, q);
+#if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
+                        if (use_gpu_replace_scalapack)
+                        {
+                            chi_sym_layout.unpack_upper_half_diag(reused_packed_buf.data(), real_chi.ptr());
+                            if (real_count > 0)
+                                LaConnector::copy_local(real_work_ptr, real_chi.ptr(), real_count, work_desc);
+                            LaConnector::symmetrize_from_upper_half_diag(
+                                n_abf, real_work_ptr, real_chi_ptr, work_desc);
+                            LaConnector::synchronize(work_desc);
+                            chi0_already_on_device = true;
+                        }
+                        else
+#endif
+                        {
+                            chi_sym_layout.unpack_upper_half_diag(reused_packed_buf.data(), real_work.ptr());
+                            LaConnector::symmetrize_from_upper_half_diag(
+                                n_abf, real_work.ptr(), real_chi.ptr(), work_desc);
+                        }
+                        if (!pack_real_sym_wc || !wc_same_desc)
+                            std::vector<double>().swap(reused_packed_buf);
                     }
                     else
                     {
-                        if (direct_real.is_row_major()) direct_real.swap_to_col_major();
-                        ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_real.ptr(), 1, 1,
-                            src_desc.desc, real_chi.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                        auto direct_real = direct_2d::take_blacs_chi0_real(&chi0, freq, q);
+                        const bool same_desc = (src_desc.mb() == work_desc.mb() && src_desc.nb() == work_desc.nb() &&
+                            src_desc.irsrc() == work_desc.irsrc() && src_desc.icsrc() == work_desc.icsrc() &&
+                            src_desc.m_loc() == work_desc.m_loc() && src_desc.n_loc() == work_desc.n_loc() &&
+                            direct_real.is_col_major());
+                        if (same_desc)
+                        {
+                            const std::size_t ne = direct_real.size();
+                            if (ne > 0) std::copy_n(direct_real.ptr(), ne, real_chi.ptr());
+                        }
+                        else
+                        {
+                            if (direct_real.is_row_major()) direct_real.swap_to_col_major();
+                            ScalapackConnector::pgemr2d_f(n_abf, n_abf, direct_real.ptr(), 1, 1,
+                                src_desc.desc, real_chi.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                        }
                     }
                 }
                 else
@@ -3871,7 +3927,10 @@ WcFreqQResult compute_Wc_freq_q_impl(
             if (use_gpu_replace_scalapack)
             {
                 if (use_real_gamma)
-                    LaConnector::copy_local(real_chi_ptr, real_chi.ptr(), real_count, work_desc);
+                {
+                    if (!chi0_already_on_device)
+                        LaConnector::copy_local(real_chi_ptr, real_chi.ptr(), real_count, work_desc);
+                }
                 else
                 {
                     LaConnector::copy_local(chi0_block_ptr, chi0_block.ptr(), chi0_block.size(), work_desc);
@@ -4338,9 +4397,17 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     save_tile(real_chi, real_chi_ptr, real_wc_tile);
                     src_ptr = real_wc_tile.ptr();
                 }
-                std::vector<double> packed(wc_sym_layout.packed_size);
-                wc_sym_layout.pack(src_ptr, packed.data());
-                Wc_freq_q.real_sym_q[freq].emplace(q, std::move(packed));
+                if (wc_same_desc && reused_packed_buf.size() == wc_sym_layout.packed_size)
+                {
+                    wc_sym_layout.pack(src_ptr, reused_packed_buf.data());
+                    Wc_freq_q.real_sym_q[freq].emplace(q, std::move(reused_packed_buf));
+                }
+                else
+                {
+                    std::vector<double> packed(wc_sym_layout.packed_size);
+                    wc_sym_layout.pack(src_ptr, packed.data());
+                    Wc_freq_q.real_sym_q[freq].emplace(q, std::move(packed));
+                }
             }
             else if (use_real_gamma)
             {

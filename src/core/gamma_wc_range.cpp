@@ -323,10 +323,11 @@ WcFreqQResult compute_Wc_gamma_range(const Chi0 &chi0, const Vector3_Order<doubl
     {
         profiler.start("epsilon_wc_work_q_omega");
         const double freq = frequencies[ifreq];
+        std::vector<double> packed_buf;
         if (direct_2d::has_blacs_chi0_sym(&chi0, freq, q))
         {
-            const auto packed_chi = direct_2d::take_blacs_chi0_sym(&chi0, freq, q);
-            sym_layout.unpack_upper_half_diag(packed_chi.data(), tile.ptr());
+            packed_buf = direct_2d::take_blacs_chi0_sym(&chi0, freq, q);
+            sym_layout.unpack_upper_half_diag(packed_buf.data(), tile.ptr());
             upload(lu, tile.ptr(), desc);
             LaConnector::symmetrize_from_upper_half_diag(desc.m(), lu.data(), wc.data(), desc);
             LaConnector::synchronize(desc);
@@ -341,9 +342,10 @@ WcFreqQResult compute_Wc_gamma_range(const Chi0 &chi0, const Vector3_Order<doubl
             global::dev_opts.wc_direct_solver, pivots.data(), strict_2d, true, &range);
         LaConnector::copy_local(tile.ptr(), wc.data(), tile_size(desc), desc);
         LaConnector::synchronize(desc);
-        std::vector<double> packed_wc(sym_layout.packed_size);
-        sym_layout.pack(tile.ptr(), packed_wc.data());
-        result.real_sym_q[freq].emplace(q, std::move(packed_wc));
+        if (packed_buf.size() != sym_layout.packed_size)
+            packed_buf.resize(sym_layout.packed_size);
+        sym_layout.pack(tile.ptr(), packed_buf.data());
+        result.real_sym_q[freq].emplace(q, std::move(packed_buf));
         profiler.stop("epsilon_wc_work_q_omega");
         global::lib_printf_root("Time for Wc(i_q=1, i_omega=%zu) (seconds, Wall/CPU): %f %f\n",
                                 ifreq + 1, profiler.get_wall_time_last("epsilon_wc_work_q_omega"),

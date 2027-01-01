@@ -955,11 +955,15 @@ void librpa_int::api::build_gw_sigma_for_task(
                     {
                         pds->vq.clear();
                         pds->vq_block_loc.clear();
+                        pds->vq_cut.clear();
+                        pds->vq_cut_block_loc.clear();
                     }
                     else
                     {
                         pds->vq_cut.clear();
                         pds->vq_cut_block_loc.clear();
+                        pds->vq.clear();
+                        pds->vq_block_loc.clear();
                     }
                     if (shrink_chi_from_full_abfs) pds->cs_data_shrink.clear();
                     pds->native_velocity = DistributedVelocity{};
@@ -987,6 +991,47 @@ void librpa_int::api::build_gw_sigma_for_task(
             }
             release_free_mem();
             profiler.stop("gamma_wc_range");
+        }
+        if (!wc_range && !tau_group_ctx &&
+            global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
+            !on_response && !debug)
+        {
+            // EXX and head/wing are already built; release inputs not needed by chi0/Wc/Sigma.
+            bool released_any = false;
+            if (shrink_chi_from_full_abfs && !pds->cs_data_shrink.data_libri.empty())
+            {
+                pds->cs_data_shrink.clear();
+                released_any = true;
+            }
+            if (opts.use_fullcoul_eps == LIBRPA_SWITCH_ON &&
+                opts.use_fullcoul_wc == LIBRPA_SWITCH_ON && !pds->vq_cut.empty())
+            {
+                pds->vq_cut.clear();
+                pds->vq_cut_block_loc.clear();
+                released_any = true;
+            }
+            else if (opts.use_fullcoul_eps != LIBRPA_SWITCH_ON &&
+                     opts.use_fullcoul_wc != LIBRPA_SWITCH_ON && !pds->vq.empty())
+            {
+                pds->vq.clear();
+                pds->vq_block_loc.clear();
+                released_any = true;
+            }
+            if (!pds->native_velocity.empty() || pds->headwing_full_bz_ready)
+            {
+                pds->native_velocity = DistributedVelocity{};
+                pds->headwing_full_bz_mf = MeanField{};
+                pds->headwing_full_bz_pbc = PeriodicBoundaryData{};
+                pds->headwing_full_bz_grids.reset();
+                pds->headwing_full_bz_ready = false;
+                released_any = true;
+            }
+            if (released_any)
+            {
+                release_free_mem();
+                if (pds->comm_h.is_root())
+                    lib_printf("Released consumed G0W0 inputs (shrink Cs, unused Coulomb, velocity) before chi0_build\n");
+            }
         }
     }
     direct_2d::ScopedTauFreqGroup tau_group_guard(tau_group_ctx.get());
@@ -1126,6 +1171,7 @@ void librpa_int::api::build_gw_sigma_for_task(
         }
     }
     else
+    {
         Wc = compute_Wc_freq_q(
             chi0, coul_eps_use, coul_wc_use, opts.sqrt_coulomb_threshold,
             opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
@@ -1138,6 +1184,19 @@ void librpa_int::api::build_gw_sigma_for_task(
             false
 #endif
             );
+        if (global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
+            !on_response && !debug)
+        {
+            pds->vq.clear();
+            pds->vq_block_loc.clear();
+            pds->vq_cut.clear();
+            pds->vq_cut_block_loc.clear();
+            pds->p_headwing.reset();
+            release_free_mem();
+            if (pds->comm_h.is_root())
+                lib_printf("Released consumed G0W0 screening inputs (Coulomb, head/wing) before self-energy\n");
+        }
+    }
     auto &Wc_freq_q = Wc.complex_q;
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>

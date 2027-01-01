@@ -52,6 +52,7 @@ private:
     std::vector<double> host_u_panel_, host_sub_panel_;
     bool u_is_real_ = false;
     bool evict_u_between_phases_ = false;
+    bool sparse_use_device_u_ = false;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
     // U in the type of its values, the persistent small accumulator/input, and panel scratch.
     std::optional<ddla::vector<double>> device_u_, device_accum_, device_work_;
@@ -74,19 +75,71 @@ private:
 
     void ensure_device_u_real()
     {
-        if (!device_u_ && u_is_real_ && local_u_real_mat_.size() > 0)
+        if (device_u_ || !u_is_real_) return;
+        if (local_u_real_mat_.size() > 0)
+        {
             upload_u(local_u_real_mat_.ptr());
+            return;
+        }
+        if (sparse_u_ptr_ != nullptr && sparse_use_device_u_)
+        {
+            double *du = device_room<double>(device_u_, rect_size_);
+            const int lld = std::max(1, rect_.lld());
+            const int n_loc = rect_.n_loc();
+            if (n_loc > 0 && rect_.m_loc() > 0)
+            {
+                // Stream sparse CSC -> GPU in <= 64 MiB host strips (zero persistent dense host U).
+                constexpr std::size_t kStripDoubles = 64ULL * 1024ULL * 1024ULL / sizeof(double);
+                const int strip_cols = std::max(
+                    1, std::min(n_loc, static_cast<int>(kStripDoubles / static_cast<std::size_t>(lld))));
+                std::vector<double> strip(static_cast<std::size_t>(lld) * strip_cols);
+                for (int c0 = 0; c0 < n_loc; c0 += strip_cols)
+                {
+                    const int c1 = std::min(n_loc, c0 + strip_cols);
+                    sparse_u_ptr_->materialize_col_range(c0, c1, strip.data(), lld);
+                    LaConnector::copy_local(
+                        du + static_cast<std::size_t>(c0) * lld, strip.data(),
+                        static_cast<std::size_t>(c1 - c0) * lld, rect_);
+                    if (c1 < n_loc) LaConnector::synchronize(rect_);
+                }
+            }
+            LaConnector::synchronize(rect_);
+        }
     }
 
     void evict_device_u_if_enabled()
     {
-        if (evict_u_between_phases_ && device_u_ && local_u_real_mat_.size() > 0)
+        if (evict_u_between_phases_ && device_u_ &&
+            (local_u_real_mat_.size() > 0 || (sparse_u_ptr_ != nullptr && sparse_use_device_u_)))
         {
             device_u_.reset();
             LaConnector::synchronize(rect_);
         }
     }
 #endif
+
+    static double resolve_sparse_device_u_budget_bytes()
+    {
+        // Default 2560 MiB/card: materializes ephemeral GPU U from sparse host CSC for fast
+        // 2-GEMM panels up through 1152BN@32n (~2.0 GiB/card), evicted after each tau phase.
+        double mb = 2560.0;
+        if (const char *env = std::getenv("LIBRPA_SPARSE_DEVICE_U_MB"))
+        {
+            const double req = std::atof(env);
+            if (req <= 0.0) return 0.0;
+            mb = req;
+        }
+        return mb * 1024.0 * 1024.0;
+    }
+
+    bool use_panel_streamed_sparse() const
+    {
+        if (sparse_u_ptr_ == nullptr) return false;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device() && sparse_use_device_u_) return false;
+#endif
+        return true;
+    }
 
     static bool resolve_evict_device_u(std::size_t n_panels)
     {
@@ -285,6 +338,7 @@ public:
     bool on_device() const { return host_tmp_.empty(); }
     bool u_is_real() const { return u_is_real_; }
     bool u_is_sparse() const { return sparse_u_ptr_ != nullptr; }
+    bool u_device_ephemeral() const { return sparse_u_ptr_ != nullptr && sparse_use_device_u_; }
 
     // Collective on the grid of u, which can be larger than the grid of this object.
     void set_U(const AbfTransform &u, const Vector3_Order<double> &q)
@@ -299,13 +353,30 @@ public:
             std::vector<double>().swap(local_u_real_);
             sparse_u_ptr_ = &u.sparse_real_tiles.at(q);
             u_is_real_ = true;
+            sparse_use_device_u_ = false;
             evict_u_between_phases_ = false;
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
             device_u_.reset();
+            if (on_device())
+            {
+                const double budget = resolve_sparse_device_u_budget_bytes();
+                if (budget > 0.0)
+                {
+                    double max_rect_bytes = static_cast<double>(rect_size_) * sizeof(double);
+                    MPI_Allreduce(MPI_IN_PLACE, &max_rect_bytes, 1, MPI_DOUBLE, MPI_MAX, rect_.comm());
+                    if (max_rect_bytes <= budget)
+                    {
+                        sparse_use_device_u_ = true;
+                        evict_u_between_phases_ =
+                            resolve_evict_device_u(std::max<std::size_t>(2, panels_.size()));
+                    }
+                }
+            }
 #endif
             return;
         }
         sparse_u_ptr_ = nullptr;
+        sparse_use_device_u_ = false;
         if (u.has_real(q))
         {
             local_u_ = Matz();
@@ -399,7 +470,7 @@ public:
     {
         if ((u_key_ == nullptr && u_real_key_ == nullptr && sparse_u_ptr_ == nullptr) || !u_is_real_)
             throw std::logic_error("apply_real_cached requires cached real U");
-        if (sparse_u_ptr_ != nullptr)
+        if (use_panel_streamed_sparse())
         {
             if (local_u_real_.size() < rect_size_) local_u_real_.resize(rect_size_);
             sparse_u_ptr_->materialize_full(local_u_real_.data(), std::max(1, rect_.lld()));
@@ -449,7 +520,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
-            if (sparse_u_ptr_ == nullptr) ensure_device_u_real();
+            if (!use_panel_streamed_sparse()) ensure_device_u_real();
             device_room<double>(device_accum_, small_size_);
             return;
         }
@@ -464,7 +535,7 @@ public:
         const int m = small_.m();
         const int ncols = cp.col_end - cp.col_begin;
         const double beta = panel_idx == 0 ? 0.0 : 1.0;
-        if (sparse_u_ptr_ != nullptr)
+        if (use_panel_streamed_sparse())
         {
             const int block = rect_.mb();
             const int np = static_cast<int>(panels_.size());
@@ -504,8 +575,10 @@ public:
                 double *d_u_panel = work + max_panel_rect_;
                 double *d_sub_panel = d_u_panel + max_panel_rect_;
                 int cached_q = -1;
-                for (int q = 0; q < np; ++q)
+                // Visit q = panel_idx last so d_u_panel holds U_{panel_idx} for the trailing pgemm.
+                for (int step = 0; step < np; ++step)
                 {
+                    const int q = (panel_idx + 1 + step) % np;
                     const auto &cq = panels_[q];
                     const int k_q = cq.col_end - cq.col_begin;
                     ArrayDesc sub_desc(large_);
@@ -520,7 +593,7 @@ public:
                     LaConnector::copy_local(d_sub_panel, host_sub_panel_.data(), count(sub_desc),
                                             sub_desc);
                     LaConnector::pgemm('N', 'N', m, ncols, k_q, 1.0, d_u_panel, 1, 1, cq.rect_panel,
-                                       d_sub_panel, 1, 1, sub_desc, q == 0 ? 0.0 : 1.0,
+                                       d_sub_panel, 1, 1, sub_desc, step == 0 ? 0.0 : 1.0,
                                        d_tmp, 1, 1, cp.rect_panel);
                     cached_q = q;
                 }
@@ -539,8 +612,9 @@ public:
 #endif
             if (host_tmp_real_.size() < max_panel_rect_) host_tmp_real_.resize(max_panel_rect_);
             int cached_q = -1;
-            for (int q = 0; q < np; ++q)
+            for (int step = 0; step < np; ++step)
             {
+                const int q = (panel_idx + 1 + step) % np;
                 const auto &cq = panels_[q];
                 const int k_q = cq.col_end - cq.col_begin;
                 ArrayDesc sub_desc(large_);
@@ -551,7 +625,7 @@ public:
                 extract_rows(cq, sub_desc);
                 LaConnector::pgemm('N', 'N', m, ncols, k_q, 1.0, host_u_panel_.data(), 1, 1,
                                    cq.rect_panel, host_sub_panel_.data(), 1, 1, sub_desc,
-                                   q == 0 ? 0.0 : 1.0, host_tmp_real_.data(), 1, 1, cp.rect_panel);
+                                   step == 0 ? 0.0 : 1.0, host_tmp_real_.data(), 1, 1, cp.rect_panel);
                 cached_q = q;
             }
             if (cached_q != panel_idx)
@@ -623,7 +697,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
-            if (sparse_u_ptr_ == nullptr) ensure_device_u_real();
+            if (!use_panel_streamed_sparse()) ensure_device_u_real();
             double *d_small = device_room<double>(device_accum_, small_size_);
             LaConnector::copy_local(d_small, small_in, count(small_), small_);
             LaConnector::synchronize(small_);
@@ -641,7 +715,7 @@ public:
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
         if (on_device())
         {
-            if (sparse_u_ptr_ == nullptr) ensure_device_u_real();
+            if (!use_panel_streamed_sparse()) ensure_device_u_real();
             double *d_small = device_room<double>(device_accum_, small_size_);
             double *d_upper = device_room<double>(
                 device_work_, std::max(small_size_, max_panel_large_ + max_panel_rect_));
@@ -658,7 +732,7 @@ public:
 
     void compute_real_unfold_panel(int panel_idx, double *panel_out)
     {
-        if (sparse_u_ptr_ != nullptr)
+        if (use_panel_streamed_sparse())
         {
             compute_real_unfold_panel_upper(panel_idx, large_.m(), panel_out);
             return;
@@ -724,7 +798,7 @@ public:
         const int m = small_.m();
         const int nrows = std::max(1, std::min(n, row_end));
         const int ncols = cp.col_end - cp.col_begin;
-        if (sparse_u_ptr_ != nullptr)
+        if (use_panel_streamed_sparse())
         {
             const int block = rect_.mb();
             const int np = static_cast<int>(panels_.size());
@@ -733,6 +807,10 @@ public:
             const int out_lld = std::max(1, large_upper.lld());
             const int out_nloc = large_upper.n_loc();
             std::size_t max_sub_large = 1;
+            std::vector<int> q_order;
+            q_order.reserve(static_cast<std::size_t>(np));
+            // Visit q = panel_idx first while U_{panel_idx} is already resident in buffer.
+            if (cp.col_begin < nrows) q_order.push_back(panel_idx);
             for (int q = 0; q < np; ++q)
             {
                 if (panels_[q].col_begin >= nrows) break;
@@ -740,6 +818,7 @@ public:
                 ArrayDesc sub(large_);
                 sub.init(k_q, ncols, block, block, 0, 0);
                 max_sub_large = std::max(max_sub_large, count(sub));
+                if (q != panel_idx) q_order.push_back(q);
             }
             if (host_u_panel_.size() < max_panel_rect_) host_u_panel_.resize(max_panel_rect_);
             if (host_sub_panel_.size() < max_sub_large) host_sub_panel_.resize(max_sub_large);
@@ -774,10 +853,9 @@ public:
                 LaConnector::pgemm('N', 'N', m, ncols, m, 1.0, d_small, 1, 1, small_,
                                    d_u_panel, 1, 1, cp.rect_panel, 0.0, d_tmp, 1, 1, cp.rect_panel);
                 int cached_q = panel_idx;
-                for (int q = 0; q < np; ++q)
+                for (int q : q_order)
                 {
                     const auto &cq = panels_[q];
-                    if (cq.col_begin >= nrows) break;
                     const int q_end = std::min(cq.col_end, nrows);
                     const int k_q = q_end - cq.col_begin;
                     ArrayDesc rect_q(rect_);
@@ -814,10 +892,9 @@ public:
                                host_u_panel_.data(), 1, 1, cp.rect_panel, 0.0,
                                host_tmp_real_.data(), 1, 1, cp.rect_panel);
             int cached_q = panel_idx;
-            for (int q = 0; q < np; ++q)
+            for (int q : q_order)
             {
                 const auto &cq = panels_[q];
-                if (cq.col_begin >= nrows) break;
                 const int q_end = std::min(cq.col_end, nrows);
                 const int k_q = q_end - cq.col_begin;
                 ArrayDesc rect_q(rect_);

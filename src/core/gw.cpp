@@ -1964,9 +1964,9 @@ void G0W0::build_spacetime(
             use_direct_2d_shrink_wc_sym && wc_unfold_proj->u_is_real() &&
             wc_unfold_proj->panels().size() >= 2;
         if (comm_h.is_root())
-            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d sparse_U=%d large=%d small=%d groups=%d panels=%zu sym=%d upper_unfold=%d\n",
+            global::lib_printf("Direct 2D BLACS streaming Wc unfold enabled: GPU=%d real_U=%d sparse_U=%d ephem_dU=%d large=%d small=%d groups=%d panels=%zu sym=%d upper_unfold=%d\n",
                        int(wc_unfold_proj->on_device()), int(wc_unfold_proj->u_is_real()),
-                       int(wc_unfold_proj->u_is_sparse()),
+                       int(wc_unfold_proj->u_is_sparse()), int(wc_unfold_proj->u_device_ephemeral()),
                        as_int(basis_aux_unfold->nb_total), sinvS->desc.m(),
                        use_tau_group_gw ? tau_group->n_groups : 1,
                        wc_unfold_proj->panels().size(), int(use_direct_2d_shrink_wc_sym),
