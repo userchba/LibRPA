@@ -2851,7 +2851,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
     bool use_gpu_replace_scalapack, const std::string &eigensolver_method,
     const std::string &linear_algorithm,
     const std::vector<Vector3_Order<double>> &qpts, WcPreparedInputs *prepared,
-    std::size_t q_index_offset = 0)
+    std::size_t q_index_offset = 0, bool request_pack_real_sym = false)
 {
     using std::cout;
     using std::endl;
@@ -3730,6 +3730,21 @@ WcFreqQResult compute_Wc_freq_q_impl(
             global::profiler.stop("epsilon_gamma_head_rank1_update_pgemm");
             global::profiler.stop("epsilon_gamma_head_rank1_update");
         };
+        const bool pack_real_sym_wc = request_pack_real_sym && use_real_gamma && shared_coulomb &&
+                                      !debug && !global::should_output(LIBRPA_VERBOSE_DEBUG);
+        direct_2d::SymPackedLayout wc_sym_layout;
+        Matd real_wc_tile;
+        bool wc_same_desc = false;
+        if (pack_real_sym_wc)
+        {
+            wc_sym_layout.init(ad);
+            wc_same_desc = (work_desc.ictxt() == ad.ictxt() &&
+                            work_desc.mb() == ad.mb() && work_desc.nb() == ad.nb() &&
+                            work_desc.irsrc() == ad.irsrc() && work_desc.icsrc() == ad.icsrc() &&
+                            work_desc.m_loc() == ad.m_loc() && work_desc.n_loc() == ad.n_loc() &&
+                            work_desc.lld() == ad.lld());
+            if (!wc_same_desc) real_wc_tile = init_local_mat<double>(ad, MAJOR::COL);
+        }
         for (const auto &freq : chi0.tfg.get_freq_nodes())
         {
             const auto ifreq = chi0.tfg.get_freq_index(freq);
@@ -4304,7 +4319,30 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 ScalapackConnector::pgemr2d_f(n_abf, n_abf, block.ptr(), 1, 1, work_desc.desc,
                                              output.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
             };
-            if (use_real_gamma)
+            if (pack_real_sym_wc)
+            {
+                const double *src_ptr = nullptr;
+                if (wc_same_desc)
+                {
+#if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
+                    if (use_gpu_replace_scalapack)
+                    {
+                        LaConnector::copy_local(real_chi.ptr(), real_chi_ptr, real_chi.size(), work_desc);
+                        ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
+                    }
+#endif
+                    src_ptr = real_chi.ptr();
+                }
+                else
+                {
+                    save_tile(real_chi, real_chi_ptr, real_wc_tile);
+                    src_ptr = real_wc_tile.ptr();
+                }
+                std::vector<double> packed(wc_sym_layout.packed_size);
+                wc_sym_layout.pack(src_ptr, packed.data());
+                Wc_freq_q.real_sym_q[freq].emplace(q, std::move(packed));
+            }
+            else if (use_real_gamma)
             {
                 auto &output = Wc_freq_q.real_q[freq][q];
                 output = init_local_mat<double>(ad, MAJOR::COL);
@@ -4358,7 +4396,7 @@ WcFreqQResult compute_Wc_freq_q(
     const std::vector<double> &epsmac_LF_imagfreq, diele_func *df_headwing,
     const BlacsCtxtHandler &blacs_h, const ArrayDesc &ad, bool debug, const char *output_dir,
     bool use_gpu_replace_scalapack, const std::string &eigensolver_method,
-    const std::string &linear_algorithm)
+    const std::string &linear_algorithm, bool pack_real_sym)
 {
     const auto &world = blacs_h.comm_h();
     const std::vector<Vector3_Order<double>> qpoints(chi0.active_qpoints().begin(),
@@ -4373,7 +4411,7 @@ WcFreqQResult compute_Wc_freq_q(
         return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
             replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,
             blacs_h, ad, debug, output_dir, use_gpu_replace_scalapack,
-            eigensolver_method, linear_algorithm, qpoints, nullptr);
+            eigensolver_method, linear_algorithm, qpoints, nullptr, 0, pack_real_sym);
     }
 #endif
     const auto &scf = chi0.kblacs_ctxt;
@@ -4398,7 +4436,7 @@ WcFreqQResult compute_Wc_freq_q(
         return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
             replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,
             blacs_h, ad, debug, output_dir, use_gpu_replace_scalapack,
-            eigensolver_method, linear_algorithm, qpoints, nullptr);
+            eigensolver_method, linear_algorithm, qpoints, nullptr, 0, pack_real_sym);
 #ifndef LIBRPA_USE_LIBRI
     throw LIBRPA_RUNTIME_ERROR("W q parallelism requires LibRI");
 #else
@@ -4484,7 +4522,7 @@ WcFreqQResult compute_Wc_freq_q(
                     epsmac_LF_imagfreq, df_headwing, grid, local_desc, debug, output_dir,
                     use_gpu_replace_scalapack, eigensolver_method, linear_algorithm,
                     {qpoints[iq]}, &input, iq);
-                if (!screened.real_q.empty())
+                if (!screened.real_q.empty() || !screened.real_sym_q.empty())
                     throw LIBRPA_RUNTIME_ERROR("W q groups require complex multi-k screening");
                 local = std::move(screened.complex_q);
             }

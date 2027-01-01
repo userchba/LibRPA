@@ -2232,7 +2232,7 @@ static void shrink_abfs_chi0(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = use_device && sinvS.tiles.size() == 1 && qlist.size() == 1;
+    const bool reuse = use_device && sinvS.num_qpoints() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
@@ -2831,8 +2831,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 direct_chi0_small_cplx.resize(std::max<std::size_t>(1, n_small));
         }
         if (comm_h.is_root())
-            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d large=%d small=%d panels=%zu\n",
+            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d sparse_U=%d large=%d small=%d panels=%zu\n",
                        int(direct_chi0_proj->on_device()), int(direct_chi0_proj->u_is_real()),
+                       int(direct_chi0_proj->u_is_sparse()),
                        as_int(abf_Cs.nb_total), sinvS.desc.m(), direct_chi0_proj->panels().size());
     }
     else if (use_shrink_chi && sinvS.desc.m() != as_int(atbasis_abf.nb_total))
@@ -4482,7 +4483,7 @@ void Chi0::unfold_abfs_Wc_q(
 
     // Keep a single immutable transformation on the owning grid for this phase.
     // Multi-q and non-GPU workflows retain the original per-call lifetime.
-    const bool reuse = gpu_q_batch() && sinvS.tiles.size() == 1 && qlist.size() == 1;
+    const bool reuse = gpu_q_batch() && sinvS.num_qpoints() == 1 && qlist.size() == 1;
     std::unique_ptr<DistributedAbfProjection> transient;
     auto &slot = reuse ? phase : transient;
     if (!slot)
@@ -4529,8 +4530,25 @@ void Chi0::unfold_abfs_Wc_q(
     {
         const auto &q = qlist[iq];
         std::array<double, 3> qa = {q.x, q.y, q.z};
-        const auto sinv_iter = find_matching_qpoint(sinvS.tiles, q);
-        if (sinv_iter == sinvS.tiles.end())
+        Vector3_Order<double> sinv_q = q;
+        bool has_sinv = false;
+        if (auto it = find_matching_qpoint(sinvS.tiles, q); it != sinvS.tiles.end())
+        {
+            sinv_q = it->first;
+            has_sinv = true;
+        }
+        else if (auto it = find_matching_qpoint(sinvS.real_tiles, q); it != sinvS.real_tiles.end())
+        {
+            sinv_q = it->first;
+            has_sinv = true;
+        }
+        else if (auto it = find_matching_qpoint(sinvS.sparse_real_tiles, q);
+                 it != sinvS.sparse_real_tiles.end())
+        {
+            sinv_q = it->first;
+            has_sinv = true;
+        }
+        if (!has_sinv)
         {
             throw LIBRPA_RUNTIME_ERROR("Cannot unfold Wc: missing shrink sinvS for q point");
         }
@@ -4593,7 +4611,7 @@ void Chi0::unfold_abfs_Wc_q(
         profiler.stop("unfold_prepare_Wc_2d");
 
         global::profiler.start("unfold_wc_products", "Distributed Wc unfold products");
-        projection.apply(sinvS, sinv_iter->first, Wc_block.ptr(), Wcll_block.ptr(), true);
+        projection.apply(sinvS, sinv_q, Wc_block.ptr(), Wcll_block.ptr(), true);
         global::profiler.stop("unfold_wc_products");
 
         map<int, map<int, matrix_m<complex<double>>>> chi0s_MNmap;

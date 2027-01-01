@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -156,7 +157,7 @@ static void check_sym_packed_and_panels(const BlacsCtxtHandler &grid)
     std::vector<double> full_s_packed(sym_layout.packed_size, 0.0);
     sym_layout.pack(full_s.ptr(), full_s_packed.data());
 
-    const int stride = block * ld_desc.npcols();
+    const int stride = block * std::lcm(std::max(1, ld_desc.nprows()), std::max(1, ld_desc.npcols()));
     const int max_p = std::max(1, (n + stride - 1) / stride);
     setenv("LIBRPA_SCATTER_CHUNK_MB", "0.001", 1);
     for (int req_p : {1, 2, 3, 4})
@@ -284,6 +285,99 @@ static void check_sym_packed_and_panels(const BlacsCtxtHandler &grid)
                     }
             }
             extract_panel.set_active_pairs({});
+        }
+
+        // A2 sparse real U parity: build SparseRealTile from dense U and verify shrink & unfold
+        {
+            AbfTransform u_sparse(grid, m, n);
+            AbfTransform::SparseRealTile sp;
+            sp.m_loc = u_sparse.desc.m_loc();
+            sp.n_loc = u_sparse.desc.n_loc();
+            sp.col_ptr.resize(static_cast<std::size_t>(sp.n_loc) + 1, 0);
+            const Matd dense_u = u_real.on_real(u_sparse.desc, q);
+            for (int lc = 0; lc < sp.n_loc; ++lc)
+            {
+                for (int lr = 0; lr < sp.m_loc; ++lr)
+                {
+                    const double v = dense_u(lr, lc);
+                    if (v != 0.0)
+                    {
+                        sp.row_idx.push_back(lr);
+                        sp.values.push_back(v);
+                    }
+                }
+                sp.col_ptr[static_cast<std::size_t>(lc) + 1] = sp.values.size();
+            }
+            u_sparse.sparse_real_tiles.emplace(q, std::move(sp));
+
+            DistributedAbfProjection proj_sp(grid, n, m, false);
+            proj_sp.set_panel_count(req_p);
+            proj_sp.set_U(u_sparse, q);
+            assert(proj_sp.u_is_real() && proj_sp.u_is_sparse());
+
+            // Sparse shrink parity vs dense ref
+            auto blocks_sp = blocks_orig;
+            const auto &sp_panels = proj_sp.panels();
+            proj_sp.begin_real_shrink();
+            for (std::size_t p = 0; p < sp_panels.size(); ++p)
+            {
+                const auto &cp = sp_panels[p];
+                auto pbuf = scatter.scatter_gamma_upper_to_blacs_panel<double, double>(
+                    blocks_sp, 1.0, cp.large_panel.m_loc(), cp.large_panel.n_loc(),
+                    cp.col_begin, cp.col_end, grid.comm(),
+                    (p + 1 == sp_panels.size()) ? &blocks_sp : nullptr);
+                proj_sp.accumulate_real_shrink_panel(as_int(p), pbuf.get());
+            }
+            assert(blocks_sp.empty());
+            std::vector<double> sp_small(ref_shrink.size(), 0.0);
+            proj_sp.finish_real_shrink(sp_small.data());
+            for (std::size_t k = 0; k < std::size_t(sd_desc.m_loc()) * sd_desc.n_loc(); ++k)
+                assert(std::abs(sp_small[k] - ref_shrink[k]) < 1e-12);
+
+            // Sparse unfold parity (full & upper_only) vs dense ref
+            for (bool upper_only : {false, true})
+            {
+                auto upper = direct_2d::host_room<double>(std::max<std::size_t>(1, std::size_t(sd_desc.m_loc()) * sd_desc.n_loc()));
+                sym_layout.unpack_upper_half_diag(full_s_packed.data(), upper.get());
+                proj_sp.begin_real_unfold_upper_half_diag(upper.get());
+                std::vector<double *> pair_ptrs;
+                const auto ranges = proj_sp.panel_ranges();
+                const auto row_ends = upper_only ? extract_panel.compute_panel_upper_row_ends(ranges)
+                                                 : std::vector<int>{};
+                auto got_blocks = extract_panel.allocate_real_gamma_panels(ranges, grid.comm(), pair_ptrs, upper_only);
+                for (std::size_t p = 0; p < sp_panels.size(); ++p)
+                {
+                    const auto &cp = sp_panels[p];
+                    if (upper_only)
+                    {
+                        const int r_end = row_ends[p];
+                        const auto ud = proj_sp.upper_unfold_desc(as_int(p), r_end);
+                        const std::size_t np = std::size_t(ud.m_loc()) * ud.n_loc();
+                        auto pbuf = direct_2d::host_room<double>(std::max<std::size_t>(1, np));
+                        proj_sp.compute_real_unfold_panel_upper(as_int(p), r_end, pbuf.get());
+                        extract_panel.extract_real_gamma_panel(as_int(p), std::move(pbuf),
+                                                               ud.m_loc(), pair_ptrs, grid.comm());
+                    }
+                    else
+                    {
+                        const std::size_t np = std::size_t(cp.large_panel.m_loc()) * cp.large_panel.n_loc();
+                        auto pbuf = direct_2d::host_room<double>(std::max<std::size_t>(1, np));
+                        proj_sp.compute_real_unfold_panel(as_int(p), pbuf.get());
+                        extract_panel.extract_real_gamma_panel(as_int(p), std::move(pbuf),
+                                                               cp.large_panel.m_loc(), pair_ptrs, grid.comm());
+                    }
+                }
+                proj_sp.end_real_unfold();
+                assert(got_blocks.size() == ref_unfold_blocks.size());
+                for (const auto &[I, rights] : ref_unfold_blocks)
+                    for (const auto &[key, t_ref] : rights)
+                    {
+                        const auto &t_got = got_blocks.at(I).at(key);
+                        assert(t_got.get_shape_all() == t_ref.get_shape_all());
+                        for (std::size_t k = 0; k < t_ref.get_shape_all(); ++k)
+                            assert(std::abs(t_got.ptr()[k] - t_ref.ptr()[k]) < 1e-12);
+                    }
+            }
         }
     }
     unsetenv("LIBRPA_SCATTER_CHUNK_MB");

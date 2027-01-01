@@ -142,12 +142,18 @@ std::unique_ptr<GammaWcRange> make_gamma_wc_range(
     const auto desc_u = descriptor(m, n), desc_m = descriptor(m, m);
     const auto &wing = headwing.get_wing_auxiliary();
     if (wing.empty() || wing[0].nr() != m) return reject("the wings are missing");
+    if (transform.has_sparse_real(q))
+    {
+        const char *force = std::getenv("LIBRPA_GAMMA_WC_RANGE_FORCE_SPARSE");
+        if (!force || std::atoi(force) == 0)
+            return reject("the sparse local transformation is full rank");
+    }
 
     auto u = std::make_unique<Buffer>(desc_u);
     double norm = 0.0;
     if (transform.has_real(q))
     {
-        const Matd &tile = transform.real_tiles.at(q);
+        const Matd tile = transform.on_real(desc_u, q);
         const std::size_t size = tile.size();
 #pragma omp parallel for schedule(static) reduction(+ : norm)
         for (std::size_t k = 0; k < size; ++k) norm += tile.ptr()[k] * tile.ptr()[k];

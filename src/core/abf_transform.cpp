@@ -33,7 +33,7 @@ Matz AbfTransform::on(const ArrayDesc &target, const Vector3_Order<double> &q) c
 {
     if (target.m() != desc.m() || target.n() != desc.n())
         throw std::invalid_argument("The auxiliary transformation has another shape");
-    if (!tiles.count(q) && real_tiles.count(q))
+    if (!tiles.count(q) && (real_tiles.count(q) || sparse_real_tiles.count(q)))
     {
         const Matd real = on_real(target, q);
         Matz result(real.nr(), real.nc(), MAJOR::COL);
@@ -71,7 +71,19 @@ Matd AbfTransform::on_real(const ArrayDesc &target, const Vector3_Order<double> 
 {
     if (target.m() != desc.m() || target.n() != desc.n())
         throw std::invalid_argument("The auxiliary transformation has another shape");
-    const Matd &tile = real_tiles.at(q);
+    Matd materialized;
+    const Matd *tile_ptr = nullptr;
+    if (real_tiles.count(q))
+        tile_ptr = &real_tiles.at(q);
+    else if (sparse_real_tiles.count(q))
+    {
+        materialized = init_local_mat<double>(desc, MAJOR::COL);
+        sparse_real_tiles.at(q).materialize_full(materialized.ptr(), std::max(1, desc.lld()));
+        tile_ptr = &materialized;
+    }
+    else
+        throw std::out_of_range("AbfTransform::on_real: missing real tile for q point");
+    const Matd &tile = *tile_ptr;
     if (target.ictxt() == desc.ictxt())
     {
         if (target.mb() != desc.mb() || target.nb() != desc.nb())

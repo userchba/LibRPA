@@ -581,8 +581,22 @@ collect_w_blacs_to_atom_pairs(
     }
     for (auto &[freq, qs] : wc.real_q)
         collect(freq, qs, 0.0);
+    if (!wc.real_sym_q.empty())
+    {
+        direct_2d::SymPackedLayout sym_layout;
+        sym_layout.init(desc_abf);
+        for (auto &[freq, qs] : wc.real_sym_q)
+        {
+            std::map<Vector3_Order<double>, Matd> unpacked;
+            for (auto &[q, packed] : qs)
+                unpacked.emplace(q, sym_layout.unpack_full_host(packed.data(), desc_abf));
+            qs.clear();
+            collect(freq, unpacked, 0.0);
+        }
+    }
     wc.complex_q.clear();
     wc.real_q.clear();
+    wc.real_sym_q.clear();
 
     return Wc_freq_q_atom_pair;
 }
@@ -936,6 +950,7 @@ void librpa_int::api::build_gw_sigma_for_task(
                     // into wc_range; release the consumed full-size inputs before chi0_build.
                     pds->sinvS.tiles.clear();
                     pds->sinvS.real_tiles.clear();
+                    pds->sinvS.sparse_real_tiles.clear();
                     if (opts.use_fullcoul_wc)
                     {
                         pds->vq.clear();
@@ -1073,10 +1088,23 @@ void librpa_int::api::build_gw_sigma_for_task(
     std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
     std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> Wc_gamma_freq_sym_R;
 #ifdef LIBRPA_USE_LIBRI
+    ArrayDesc wc_desc_gamma_block(pds->blacs_h);
+    const bool use_gamma_block_wc_desc =
+        use_shrink_abfs && !tau_group_ctx && !wc_range &&
+        routing == LIBRPA_ROUTING_LIBGDLA && !opts.output_wc_rf &&
+        pds->pbc.klist_coul.size() == 1 && pds->pbc.Rlist.size() == 1 &&
+        pds->mf.get_n_spinor() == 1 && pds->sinvS.desc.initialized();
+    if (use_gamma_block_wc_desc)
+    {
+        const int m_small = pds->sinvS.desc.m();
+        const int nb_small = pds->sinvS.desc.mb();
+        wc_desc_gamma_block.init(m_small, m_small, nb_small, nb_small, 0, 0);
+    }
     const auto &wc_blacs_h = tau_group_ctx ? tau_group_ctx->sub_blacs_h : pds->blacs_h;
-    const auto &wc_desc_use = tau_group_ctx ? tau_group_ctx->sub_desc_abf_shrink
-                              : wc_range    ? wc_range->desc
-                                            : wc_desc_abf;
+    const auto &wc_desc_use = tau_group_ctx           ? tau_group_ctx->sub_desc_abf_shrink
+                              : wc_range              ? wc_range->desc
+                              : use_gamma_block_wc_desc ? wc_desc_gamma_block
+                                                      : wc_desc_abf;
     const auto &coul_eps_use = tau_group_ctx ? tau_group_ctx->sub_coul_eps : coul_eps;
     const auto &coul_wc_use = tau_group_ctx ? tau_group_ctx->coul_wc_ref() : coul_wc;
 #else
@@ -1103,7 +1131,13 @@ void librpa_int::api::build_gw_sigma_for_task(
             opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
             epsmac_LF_imagfreq, pds->p_headwing.get(), wc_blacs_h, wc_desc_use,
             debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
-            opts.linear_algorithm);
+            opts.linear_algorithm,
+#ifdef LIBRPA_USE_LIBRI
+            use_gamma_block_wc_desc
+#else
+            false
+#endif
+            );
     auto &Wc_freq_q = Wc.complex_q;
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
@@ -1133,7 +1167,7 @@ void librpa_int::api::build_gw_sigma_for_task(
             profiler.start("collect_Wc_blacs_to_atom_pairs",
                            "Collect compressed Wc from BLACS to atom pairs");
             Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
-                Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
+                Wc, pds->basis_aux_shrink, wc_desc_use, pds->comm_h, pds->pbc,
                 pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr,
                 chi0.wc_q_batch());
             profiler.stop("collect_Wc_blacs_to_atom_pairs");
@@ -1162,6 +1196,19 @@ void librpa_int::api::build_gw_sigma_for_task(
     else if (Wc.complex_q.empty())
     {
         const Vector3_Order<int> origin{0, 0, 0};
+        if (!Wc.real_sym_q.empty())
+        {
+            direct_2d::SymPackedLayout sym_layout;
+            sym_layout.init(wc_desc_use);
+            for (auto &[frequency, tiles] : Wc.real_sym_q)
+            {
+                auto &packed = tiles.begin()->second;
+                Wc_gamma_freq_R[frequency].emplace(
+                    origin, sym_layout.unpack_full_host(packed.data(), wc_desc_use));
+                std::vector<double>().swap(packed);
+            }
+            Wc.real_sym_q.clear();
+        }
         for (auto &[frequency, tiles] : Wc.real_q)
             Wc_gamma_freq_R[frequency].emplace(origin, std::move(tiles.begin()->second));
         Wc.real_q.clear();

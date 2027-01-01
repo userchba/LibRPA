@@ -175,6 +175,84 @@ int main(int argc, char **argv)
             });
             require_failure(prefix, 11, 23);
         }
+        // Single-q Gamma v1 real-direct dense and sparse loading
+        {
+            const std::vector<librpa_int::Vector3_Order<double>> gamma_q{{0, 0, 0}};
+            const int gm = 24, gn = 32;
+            auto write_v1_blocks = [&](const std::string &path, const std::vector<Block> &blks,
+                                       double imag_val) {
+                std::ofstream out(path, std::ios::binary);
+                const auto put = [&](const auto value)
+                { out.write(reinterpret_cast<const char *>(&value), sizeof(value)); };
+                const std::int32_t count = static_cast<std::int32_t>(blks.size());
+                put(std::int32_t(-30241621));
+                put(count);
+                std::int64_t offset = 8 + 44 * count;
+                for (const auto &b : blks)
+                {
+                    put(std::int32_t(1));
+                    for (const std::int32_t v : {gm, gn, b.row + 1, b.end_row, b.col + 1, b.end_col})
+                        put(v);
+                    put(1.0);
+                    put(offset);
+                    offset += std::int64_t(sizeof(cplx)) * (b.end_row - b.row) * (b.end_col - b.col);
+                }
+                for (const auto &b : blks)
+                    for (int i = b.row; i < b.end_row; ++i)
+                        for (int j = b.col; j < b.end_col; ++j)
+                            put(cplx(1.0 + i + 0.01 * j, imag_val));
+            };
+
+            // 1. Dense Gamma real -> real_tiles
+            on_root([&] {
+                write_v1_blocks((directory / "gamma_dense_0.dat").string(),
+                                {{0, 0, gm, 0, gn}}, 0.0);
+            });
+            AbfTransform g_dense(grid, gm, gn);
+            librpa::reader::read_shrink_sinvS(mpi_comm_global_h, directory.string(),
+                                              "gamma_dense_", gamma_q, g_dense);
+            assert(g_dense.tiles.empty() && g_dense.sparse_real_tiles.empty() &&
+                   g_dense.real_tiles.size() == 1);
+            const auto &dt = g_dense.real_tiles.at(gamma_q[0]);
+            for (int i = 0; i < dt.nr(); ++i)
+                for (int j = 0; j < dt.nc(); ++j)
+                    assert(std::abs(dt(i, j) - (1.0 + g_dense.desc.indx_l2g_r(i) +
+                                                0.01 * g_dense.desc.indx_l2g_c(j))) < 1e-14);
+
+            // 2. Sparse Gamma real (< 40% coverage) -> sparse_real_tiles
+            on_root([&] {
+                write_v1_blocks((directory / "gamma_sparse_0.dat").string(),
+                                {{0, 0, 6, 0, 8}, {0, 12, 18, 20, 28}}, 0.0);
+            });
+            AbfTransform g_sparse(grid, gm, gn);
+            librpa::reader::read_shrink_sinvS(mpi_comm_global_h, directory.string(),
+                                              "gamma_sparse_", gamma_q, g_sparse);
+            assert(g_sparse.tiles.empty() && g_sparse.real_tiles.empty() &&
+                   g_sparse.sparse_real_tiles.size() == 1);
+            const auto mat_sp = g_sparse.on_real(g_sparse.desc, gamma_q[0]);
+            for (int i = 0; i < mat_sp.nr(); ++i)
+                for (int j = 0; j < mat_sp.nc(); ++j)
+                {
+                    const int gi = g_sparse.desc.indx_l2g_r(i);
+                    const int gj = g_sparse.desc.indx_l2g_c(j);
+                    const bool in_blk = (gi < 6 && gj < 8) ||
+                                        (gi >= 12 && gi < 18 && gj >= 20 && gj < 28);
+                    const double expected = in_blk ? (1.0 + gi + 0.01 * gj) : 0.0;
+                    assert(std::abs(mat_sp(i, j) - expected) < 1e-14);
+                }
+
+            // 3. Single-q complex -> falls back cleanly to tiles
+            on_root([&] {
+                write_v1_blocks((directory / "gamma_cplx_0.dat").string(),
+                                {{0, 0, 6, 0, 8}}, 0.25);
+            });
+            AbfTransform g_cplx(grid, gm, gn);
+            librpa::reader::read_shrink_sinvS(mpi_comm_global_h, directory.string(),
+                                              "gamma_cplx_", gamma_q, g_cplx);
+            assert(g_cplx.real_tiles.empty() && g_cplx.sparse_real_tiles.empty() &&
+                   g_cplx.tiles.size() == 1);
+        }
+
         on_root([&] { std::filesystem::remove_all(directory); });
         if (mpi_comm_global_h.is_root()) std::cout << "test_reader_sinvs passed\n";
     }
