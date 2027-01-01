@@ -1606,7 +1606,8 @@ void G0W0::build_spacetime(
     const ArrayDesc *desc_wfc_in,
     std::map<double, std::map<Vector3_Order<int>, Matd>> *Wc_gamma_freq_R,
     [[maybe_unused]] bool use_gpu,
-    std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> *Wc_gamma_freq_sym_R)
+    std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> *Wc_gamma_freq_sym_R,
+    std::function<void()> on_cs_consumed)
 {
     using global::profiler;
     using global::lib_printf_root;
@@ -2359,6 +2360,12 @@ void G0W0::build_spacetime(
         b2_cs_dens = static_cast<double>(cs_cnt) / std::max<std::size_t>(1, std::size_t(natom) * natom);
     }
 
+    if (on_cs_consumed)
+    {
+        on_cs_consumed();
+        release_free_mem();
+    }
+
     for (auto itau = 0; itau != nfreq; itau++)
     {
         if (use_tau_group_gw && (itau % tau_group->n_groups != tau_group->group_id))
@@ -2594,6 +2601,7 @@ void G0W0::build_spacetime(
                 profiler.stop("direct_wc_extract_gdla");
                 for (std::size_t pidx = 0; pidx < panels.size(); ++pidx)
                 {
+                    if (!wc_extract_plan.panel_has_work(as_int(pidx), active_comm)) continue;
                     const auto &cp = panels[pidx];
                     if (upper)
                     {

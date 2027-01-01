@@ -1,5 +1,6 @@
 #pragma once
 #include <complex>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -116,7 +117,8 @@ WcFreqQResult compute_Wc_freq_q(
     const char *output_dir = ".",
     bool use_gpu_replace_scalapack = false, const std::string &eigensolver_method = "scalapack",
     const std::string &linear_algorithm = "scalapack",
-    bool pack_real_sym = false);
+    bool pack_real_sym = false,
+    std::function<void()> on_coulomb_gathered = nullptr);
 
 // Restore symmetry-reduced W(q) before the compressed atom-pair route consumes
 // an explicitly full input q grid. The dense route uses the same rotation.

@@ -1172,6 +1172,24 @@ void librpa_int::api::build_gw_sigma_for_task(
     }
     else
     {
+        const bool can_release_coulomb_early =
+            global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
+            !on_response && !debug && (opts.use_fullcoul_eps == opts.use_fullcoul_wc)
+#ifdef LIBRPA_USE_LIBRI
+            && !tau_group_ctx
+#endif
+            ;
+        std::function<void()> on_coulomb_gathered;
+        if (can_release_coulomb_early)
+        {
+            on_coulomb_gathered = [pds]() {
+                pds->vq.clear();
+                pds->vq_block_loc.clear();
+                pds->vq_cut.clear();
+                pds->vq_cut_block_loc.clear();
+                release_free_mem();
+            };
+        }
         Wc = compute_Wc_freq_q(
             chi0, coul_eps_use, coul_wc_use, opts.sqrt_coulomb_threshold,
             opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
@@ -1179,11 +1197,11 @@ void librpa_int::api::build_gw_sigma_for_task(
             debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
             opts.linear_algorithm,
 #ifdef LIBRPA_USE_LIBRI
-            use_gamma_block_wc_desc
+            use_gamma_block_wc_desc,
 #else
-            false
+            false,
 #endif
-            );
+            std::move(on_coulomb_gathered));
         if (global::dev_opts.release_consumed_g0w0_inputs && !chi0_export_requested &&
             !on_response && !debug)
         {
@@ -1310,6 +1328,11 @@ void librpa_int::api::build_gw_sigma_for_task(
     const bool pass_direct_2d_shrink_wc =
         use_shrink_abfs && Wc_freq_q_atom_pair.empty() &&
         (!Wc_freq_q.empty() || have_real_Wc || have_real_sym_Wc);
+    bool release_cs_after_setup =
+        global::dev_opts.release_consumed_g0w0_inputs && !debug;
+#ifdef LIBRPA_USE_LIBRI
+    if (tau_group_ctx) release_cs_after_setup = false;
+#endif
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q,
         pass_direct_2d_shrink_wc ? wc_desc_use : pds->desc_abf,
@@ -1326,7 +1349,14 @@ void librpa_int::api::build_gw_sigma_for_task(
             : nullptr,
         have_real_Wc ? &Wc_gamma_freq_R : nullptr,
         opts.use_gpu == LIBRPA_SWITCH_ON,
-        have_real_sym_Wc ? &Wc_gamma_freq_sym_R : nullptr);
+        have_real_sym_Wc ? &Wc_gamma_freq_sym_R : nullptr,
+        release_cs_after_setup
+            ? std::function<void()>([&]() {
+                  pds->cs_data.clear();
+                  if (pds->comm_h.is_root())
+                      lib_printf("Released consumed G0W0 Cs input after self-energy solver setup\n");
+              })
+            : std::function<void()>{});
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 

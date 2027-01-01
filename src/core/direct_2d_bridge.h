@@ -639,6 +639,199 @@ struct BlacsAtomScatterPlan
         return blacs_out;
     }
 
+    // Chunked direct scatter from atpair_k_cplx_mat_t (real part, upper I<=J mirrored to J>I)
+    // into a preallocated column-major 2D BLACS tile without copying Coulomb blocks into RI::Tensor.
+    template <typename CoulMap>
+    void scatter_coulomb_gamma_upper_to_blacs(const CoulMap &coulomb,
+                                              const Vector3_Order<double> &q,
+                                              double *blacs_out,
+                                              int ld_out,
+                                              MPI_Comm comm) const
+    {
+        const int stride_cols = nb * npcols;
+        const std::size_t total_out = std::size_t(ld_out) * n_loc;
+#pragma omp parallel for schedule(static) if(total_out >= 65536)
+        for (std::size_t k = 0; k < total_out; ++k) blacs_out[k] = 0.0;
+
+        double chunk_mb = 128.0;
+        if (const char *env = std::getenv("LIBRPA_SCATTER_CHUNK_MB"))
+            chunk_mb = std::atof(env);
+        const int n_panel_strides = std::max(1, (n_total + stride_cols - 1) / stride_cols);
+        int n_chunks = 1;
+        if (chunk_mb > 0.0 && n_panel_strides > 1)
+        {
+            double max_panel_bytes = static_cast<double>(total_out) * sizeof(double);
+            MPI_Allreduce(MPI_IN_PLACE, &max_panel_bytes, 1, MPI_DOUBLE, MPI_MAX, comm);
+            const double budget = chunk_mb * 1024.0 * 1024.0;
+            n_chunks = std::max(1, std::min(n_panel_strides,
+                                            static_cast<int>(std::ceil(max_panel_bytes / budget))));
+        }
+
+        struct TileHdr { int lrow, lcol, rlen, clen; };
+        struct PackTask
+        {
+            const std::complex<double> *src;
+            int stride;
+            int r_off, c_off, r_len, c_len;
+            int dst;
+            bool reflect;
+            std::size_t val_off;
+        };
+
+        for (int chk = 0; chk < n_chunks; ++chk)
+        {
+            const int sub_c0 = ((n_panel_strides * chk) / n_chunks) * stride_cols;
+            const int sub_c1 = std::min(n_total, ((n_panel_strides * (chk + 1)) / n_chunks) * stride_cols);
+            if (sub_c0 >= sub_c1) continue;
+
+            std::vector<std::vector<TileHdr>> send_hdrs(nprocs);
+            std::vector<std::size_t> rank_v_cnt(nprocs, 0);
+            std::vector<PackTask> tasks;
+            tasks.reserve(16384);
+
+            auto push_block = [&](int row_atom, int col_atom, const std::complex<double> *src, int stride, bool reflect) {
+                for (int pc = 0; pc < npcols; ++pc)
+                {
+                    const auto &crs = col_runs[col_atom][pc];
+                    if (crs.empty()) continue;
+                    for (const auto &cr : crs)
+                    {
+                        const int g0 = std::max(cr.global, sub_c0);
+                        const int g1 = std::min(cr.global + cr.length, sub_c1);
+                        if (g0 >= g1) continue;
+                        const int c_off = cr.offset + (g0 - cr.global);
+                        const int c_len = g1 - g0;
+                        const int lcol = cr.local + (g0 - cr.global);
+                        for (int pr = 0; pr < nprows; ++pr)
+                        {
+                            const auto &rrs = row_runs[row_atom][pr];
+                            if (rrs.empty()) continue;
+                            const int dst = pnum[pr * npcols + pc];
+                            auto &hdrs = send_hdrs[dst];
+                            for (const auto &rr : rrs)
+                            {
+                                hdrs.push_back({rr.local, lcol, rr.length, c_len});
+                                tasks.push_back({src, stride, rr.offset, c_off, rr.length, c_len,
+                                                 dst, reflect, rank_v_cnt[dst]});
+                                rank_v_cnt[dst] += std::size_t(rr.length) * c_len;
+                            }
+                        }
+                    }
+                }
+            };
+
+            for (const auto &[I_raw, rights] : coulomb)
+            {
+                const int I = static_cast<int>(I_raw);
+                for (const auto &[J_raw, points] : rights)
+                {
+                    const int J = static_cast<int>(J_raw);
+                    if (I > J) continue;
+                    const auto &vq = points.at(q);
+                    if (!vq || vq->size == 0) continue;
+                    const int stride = vq->nc;
+                    const auto *src = vq->c;
+                    push_block(I, J, src, stride, false);
+                    if (I < J) push_block(J, I, src, stride, true);
+                }
+            }
+
+            std::vector<int> sc_h(nprocs), rc_h(nprocs), sd_h(nprocs), rd_h(nprocs);
+            std::vector<int> sc_v(nprocs), rc_v(nprocs), sd_v(nprocs), rd_v(nprocs);
+            std::size_t tot_sh = 0, tot_sv = 0;
+            for (int p = 0; p < nprocs; ++p)
+            {
+                sc_h[p] = static_cast<int>(send_hdrs[p].size() * 4);
+                sc_v[p] = static_cast<int>(rank_v_cnt[p]);
+                sd_h[p] = static_cast<int>(tot_sh);
+                sd_v[p] = static_cast<int>(tot_sv);
+                tot_sh += sc_h[p];
+                tot_sv += sc_v[p];
+            }
+            MPI_Alltoall(sc_h.data(), 1, MPI_INT, rc_h.data(), 1, MPI_INT, comm);
+            MPI_Alltoall(sc_v.data(), 1, MPI_INT, rc_v.data(), 1, MPI_INT, comm);
+            std::size_t tot_rh = 0, tot_rv = 0;
+            for (int p = 0; p < nprocs; ++p)
+            {
+                rd_h[p] = static_cast<int>(tot_rh);
+                rd_v[p] = static_cast<int>(tot_rv);
+                tot_rh += rc_h[p];
+                tot_rv += rc_v[p];
+            }
+
+            std::vector<int> flat_sh(tot_sh), flat_rh(tot_rh);
+            for (int p = 0; p < nprocs; ++p)
+            {
+                int *dst = flat_sh.data() + sd_h[p];
+                for (const auto &h : send_hdrs[p])
+                {
+                    *dst++ = h.lrow; *dst++ = h.lcol; *dst++ = h.rlen; *dst++ = h.clen;
+                }
+                send_hdrs[p].clear();
+                send_hdrs[p].shrink_to_fit();
+            }
+            MPI_Alltoallv(flat_sh.data(), sc_h.data(), sd_h.data(), MPI_INT,
+                          flat_rh.data(), rc_h.data(), rd_h.data(), MPI_INT, comm);
+            flat_sh.clear(); flat_sh.shrink_to_fit();
+
+            auto flat_sv = host_room<double>(tot_sv);
+            const std::size_t n_tasks = tasks.size();
+#pragma omp parallel for schedule(static) if(n_tasks >= 64)
+            for (std::size_t t = 0; t < n_tasks; ++t)
+            {
+                const auto &tk = tasks[t];
+                double *dst_p = flat_sv.get() + sd_v[tk.dst] + tk.val_off;
+                if (!tk.reflect)
+                {
+                    for (int j = 0; j < tk.c_len; ++j)
+                    {
+                        const int c_idx = tk.c_off + j;
+                        double *col_p = dst_p + std::size_t(j) * tk.r_len;
+                        for (int i = 0; i < tk.r_len; ++i)
+                            col_p[i] = tk.src[std::size_t(tk.r_off + i) * tk.stride + c_idx].real();
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < tk.c_len; ++j)
+                    {
+                        const auto *row_src = tk.src + std::size_t(tk.c_off + j) * tk.stride + tk.r_off;
+                        double *col_p = dst_p + std::size_t(j) * tk.r_len;
+                        for (int i = 0; i < tk.r_len; ++i)
+                            col_p[i] = row_src[i].real();
+                    }
+                }
+            }
+            tasks.clear(); tasks.shrink_to_fit();
+
+            auto flat_rv = host_room<double>(tot_rv);
+            MPI_Alltoallv(flat_sv.get(), sc_v.data(), sd_v.data(), MPI_DOUBLE,
+                          flat_rv.get(), rc_v.data(), rd_v.data(), MPI_DOUBLE, comm);
+            flat_sv.reset();
+
+            const std::size_t n_tiles = tot_rh / 4;
+            std::vector<std::size_t> tile_val_off(n_tiles);
+            std::size_t off = 0;
+            for (std::size_t t = 0; t < n_tiles; ++t)
+            {
+                tile_val_off[t] = off;
+                off += std::size_t(flat_rh[4 * t + 2]) * flat_rh[4 * t + 3];
+            }
+#pragma omp parallel for schedule(static) if(n_tiles >= 64)
+            for (std::size_t t = 0; t < n_tiles; ++t)
+            {
+                const int lrow = flat_rh[4 * t + 0];
+                const int lcol = flat_rh[4 * t + 1];
+                const int rlen = flat_rh[4 * t + 2];
+                const int clen = flat_rh[4 * t + 3];
+                const double *src = flat_rv.get() + tile_val_off[t];
+                for (int j = 0; j < clen; ++j)
+                    std::copy_n(src + std::size_t(j) * rlen, rlen,
+                                blacs_out + std::size_t(lcol + j) * ld_out + lrow);
+            }
+        }
+    }
+
     // Returns the local tile. The blocks are freed as soon as they are packed, and the tile is
     // allocated after the send buffer is gone.
     template <typename Tdata, typename Tblacs, typename LocalChi0Map>
@@ -1109,6 +1302,15 @@ struct BlacsToGdlaWPlan
             pair_ptrs.push_back(raw);
         }
         return out;
+    }
+
+    bool panel_has_work(int panel_idx, MPI_Comm comm) const
+    {
+        const auto &plan = panel_plans.at(static_cast<std::size_t>(panel_idx));
+        int local_work = (plan.tot_sv > 0 || plan.tot_rv > 0) ? 1 : 0;
+        int global_work = 0;
+        MPI_Allreduce(&local_work, &global_work, 1, MPI_INT, MPI_MAX, comm);
+        return global_work != 0;
     }
 
     template <typename Tblacs>

@@ -56,6 +56,36 @@ inline bool gamma_wc_symmetric(const double* v, double* scratch, const ArrayDesc
     return ok != 0;
 }
 
+// Device symmetry check reusing one host staging buffer (no second host tile needed).
+inline bool gamma_wc_symmetric_device(const double* d_v, double* d_scratch, double* host_stage,
+                                      double max_abs_v, const ArrayDesc& desc)
+{
+#ifdef LIBRPA_USE_DDLA
+    const auto handle = desc.ddla_handle();
+    if (handle != nullptr && ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU)
+    {
+        ddla::pgeadd(handle, 'T', 'N', desc.m(), desc.n(), 1.0, d_v, 1, 1, desc.desc,
+                     -1.0, d_v, 1, 1, desc.desc, d_scratch, 1, 1, desc.desc);
+        const std::size_t count = desc.m_loc() > 0 ? std::size_t(desc.lld()) * desc.n_loc() : 0;
+        if (count > 0) LaConnector::copy_local(host_stage, d_scratch, count, desc);
+        LaConnector::synchronize(desc);
+        const double tol = 32 * std::numeric_limits<double>::epsilon() * std::max(1.0, max_abs_v);
+        int ok = std::isfinite(tol) ? 1 : 0;
+        for (int j = 0; j < desc.n_loc(); ++j)
+            for (int i = 0; i < desc.m_loc(); ++i)
+            {
+                const auto k = std::size_t(j) * desc.lld() + i;
+                if (!(std::abs(host_stage[k]) <= tol)) ok = 0;
+            }
+        MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, desc.comm());
+        return ok != 0;
+    }
+#endif
+    (void)host_stage;
+    (void)max_abs_v;
+    return gamma_wc_symmetric(d_v, d_scratch, desc);
+}
+
 inline void gamma_wc_body_wings(const std::complex<double>* body, const ArrayDesc& desc,
                                 const std::complex<double>* w, const ArrayDesc& wing,
                                 std::complex<double>* xr, std::complex<double>* xl)
