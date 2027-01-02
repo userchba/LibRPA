@@ -4,6 +4,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdlib>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 
 #include "../math/la_connector.h"
 #include "abf_transform.h"
+#include "atomic_basis.h"
 
 #if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
 #include <ddla/ddla_vector.h>
@@ -50,6 +52,9 @@ private:
     std::vector<Z> host_tmp_;
     std::vector<double> local_u_real_, host_tmp_real_, host_accum_;
     std::vector<double> host_u_panel_, host_sub_panel_;
+    ArrayDesc far_rect_, far_sq_;
+    std::vector<double> host_u_q_;
+    bool far_ready_ = false;
     bool u_is_real_ = false;
     bool evict_u_between_phases_ = false;
     bool sparse_use_device_u_ = false;
@@ -961,6 +966,149 @@ public:
         LaConnector::pgemm('T', 'N', nrows, ncols, m, 1.0, hu, 1, 1, rect_upper,
                            host_tmp_real_.data(), 1, 1, cp.rect_panel, 0.0, panel_out, 1, 1,
                            large_upper);
+    }
+
+    const ArrayDesc &far_sq_desc() const { return far_sq_; }
+    bool has_far_projection() const { return far_ready_; }
+
+    // Precompute U_Q = U * Q (m_small x n_far) once from per-atom Q_I (aux[I] x k[I], row-major).
+    // Enables O(1)-time direct w_far(tau) = U_Q^T Wc_small(tau) U_Q without unfolding far pairs.
+    void set_far_Q(const BlacsCtxtHandler &blacs_h, const AtomicBasis &basis_large,
+                   const AtomicBasis &basis_far, const std::map<int, std::vector<double>> &atom_Q)
+    {
+        if (!u_is_real_)
+            throw std::logic_error("set_far_Q requires real U");
+        const int m = small_.m();
+        const int n = large_.m();
+        const int n_far = static_cast<int>(basis_far.nb_total);
+        const int nb = rect_.mb();
+        far_rect_ = ArrayDesc(blacs_h);
+        far_rect_.init(m, n_far, nb, nb, 0, 0);
+        far_sq_ = ArrayDesc(blacs_h);
+        far_sq_.init(n_far, n_far, nb, nb, 0, 0);
+        ArrayDesc desc_q(blacs_h);
+        desc_q.init(n, n_far, nb, nb, 0, 0);
+#ifdef LIBRPA_USE_DDLA
+        if (rect_.ddla_handle())
+        {
+            far_rect_.set_ddla_handle(rect_.ddla_handle());
+            far_sq_.set_ddla_handle(rect_.ddla_handle());
+            desc_q.set_ddla_handle(rect_.ddla_handle());
+        }
+#endif
+        const int q_lld = std::max(1, desc_q.lld());
+        std::vector<double> host_q(std::max<std::size_t>(1, std::size_t(q_lld) * desc_q.n_loc()), 0.0);
+        std::vector<int> row_atom(desc_q.m_loc()), row_off(desc_q.m_loc());
+        for (int i = 0; i < desc_q.m_loc(); ++i)
+            basis_large.get_local_index(desc_q.indx_l2g_r(i), row_atom[i], row_off[i]);
+        for (int j = 0; j < desc_q.n_loc(); ++j)
+        {
+            int aj = 0, oj = 0;
+            basis_far.get_local_index(desc_q.indx_l2g_c(j), aj, oj);
+            const auto &qblk = atom_Q.at(aj);
+            const int ka = static_cast<int>(basis_far[aj]);
+            double *col = host_q.data() + std::size_t(j) * q_lld;
+            for (int i = 0; i < desc_q.m_loc(); ++i)
+                if (row_atom[i] == aj) col[i] = qblk[std::size_t(row_off[i]) * ka + oj];
+        }
+        host_u_q_.assign(std::max<std::size_t>(1, count(far_rect_)), 0.0);
+
+        if (use_panel_streamed_sparse())
+        {
+            const int np = static_cast<int>(panels_.size());
+            if (host_u_panel_.size() < max_panel_rect_) host_u_panel_.resize(max_panel_rect_);
+            for (int p = 0; p < np; ++p)
+            {
+                const auto &cp = panels_[p];
+                const int k_p = cp.col_end - cp.col_begin;
+                ArrayDesc sub_q(blacs_h);
+                sub_q.init(k_p, n_far, nb, nb, 0, 0);
+#ifdef LIBRPA_USE_DDLA
+                if (rect_.ddla_handle()) sub_q.set_ddla_handle(rect_.ddla_handle());
+#endif
+                const int sq_lld = std::max(1, sub_q.lld());
+                std::vector<double> host_sq(std::max<std::size_t>(1, std::size_t(sq_lld) * sub_q.n_loc()), 0.0);
+                for (int lc = 0; lc < sub_q.n_loc(); ++lc)
+                    if (sub_q.m_loc() > 0)
+                        std::copy_n(host_q.data() + std::size_t(lc) * q_lld + cp.u_local_row_off,
+                                    sub_q.m_loc(), host_sq.data() + std::size_t(lc) * sq_lld);
+                sparse_u_ptr_->materialize_col_range(
+                    cp.u_local_col_off, cp.u_local_col_off + cp.rect_panel.n_loc(),
+                    host_u_panel_.data(), std::max(1, cp.rect_panel.lld()));
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+                if (on_device())
+                {
+                    ddla::vector<double> d_up(rect_.ddla_handle(), std::max<std::size_t>(1, count(cp.rect_panel)));
+                    ddla::vector<double> d_sq(rect_.ddla_handle(), std::max<std::size_t>(1, count(sub_q)));
+                    ddla::vector<double> d_uq(rect_.ddla_handle(), std::max<std::size_t>(1, count(far_rect_)));
+                    LaConnector::copy_local(d_up.data(), host_u_panel_.data(), count(cp.rect_panel), cp.rect_panel);
+                    LaConnector::copy_local(d_sq.data(), host_sq.data(), count(sub_q), sub_q);
+                    if (p > 0) LaConnector::copy_local(d_uq.data(), host_u_q_.data(), count(far_rect_), far_rect_);
+                    LaConnector::pgemm('N', 'N', m, n_far, k_p, 1.0, d_up.data(), 1, 1, cp.rect_panel,
+                                       d_sq.data(), 1, 1, sub_q, p == 0 ? 0.0 : 1.0, d_uq.data(), 1, 1, far_rect_);
+                    LaConnector::copy_local(host_u_q_.data(), d_uq.data(), count(far_rect_), far_rect_);
+                    LaConnector::synchronize(far_rect_);
+                    continue;
+                }
+#endif
+                LaConnector::pgemm('N', 'N', m, n_far, k_p, 1.0, host_u_panel_.data(), 1, 1, cp.rect_panel,
+                                   host_sq.data(), 1, 1, sub_q, p == 0 ? 0.0 : 1.0, host_u_q_.data(), 1, 1, far_rect_);
+            }
+            std::vector<double>().swap(host_u_panel_);
+            far_ready_ = true;
+            return;
+        }
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            ensure_device_u_real();
+            ddla::vector<double> d_q(rect_.ddla_handle(), std::max<std::size_t>(1, count(desc_q)));
+            ddla::vector<double> d_uq(rect_.ddla_handle(), std::max<std::size_t>(1, count(far_rect_)));
+            LaConnector::copy_local(d_q.data(), host_q.data(), count(desc_q), desc_q);
+            LaConnector::pgemm('N', 'N', m, n_far, n, 1.0, device_u_->data(), 1, 1, rect_,
+                               d_q.data(), 1, 1, desc_q, 0.0, d_uq.data(), 1, 1, far_rect_);
+            LaConnector::copy_local(host_u_q_.data(), d_uq.data(), count(far_rect_), far_rect_);
+            LaConnector::synchronize(far_rect_);
+            evict_device_u_if_enabled();
+            far_ready_ = true;
+            return;
+        }
+#endif
+        LaConnector::pgemm('N', 'N', m, n_far, n, 1.0, host_u_real_ptr(), 1, 1, rect_,
+                           host_q.data(), 1, 1, desc_q, 0.0, host_u_q_.data(), 1, 1, far_rect_);
+        far_ready_ = true;
+    }
+
+    // Compute w_far = U_Q^T * W_small * U_Q (n_far x n_far) from the active W_small in begin_real_unfold*.
+    void compute_far_w_from_accum(double *far_sq_out)
+    {
+        if (!far_ready_)
+            throw std::logic_error("compute_far_w_from_accum requires set_far_Q");
+        const int m = small_.m();
+        const int n_far = far_sq_.m();
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (on_device())
+        {
+            const std::size_t cnt_uq = std::max<std::size_t>(1, count(far_rect_));
+            const std::size_t cnt_sq = std::max<std::size_t>(1, count(far_sq_));
+            ddla::vector<double> d_uq(rect_.ddla_handle(), cnt_uq);
+            ddla::vector<double> d_tmp(rect_.ddla_handle(), cnt_uq);
+            ddla::vector<double> d_out(rect_.ddla_handle(), cnt_sq);
+            LaConnector::copy_local(d_uq.data(), host_u_q_.data(), count(far_rect_), far_rect_);
+            LaConnector::pgemm('N', 'N', m, n_far, m, 1.0, device_accum_->data(), 1, 1, small_,
+                               d_uq.data(), 1, 1, far_rect_, 0.0, d_tmp.data(), 1, 1, far_rect_);
+            LaConnector::pgemm('T', 'N', n_far, n_far, m, 1.0, d_uq.data(), 1, 1, far_rect_,
+                               d_tmp.data(), 1, 1, far_rect_, 0.0, d_out.data(), 1, 1, far_sq_);
+            LaConnector::copy_local(far_sq_out, d_out.data(), count(far_sq_), far_sq_);
+            LaConnector::synchronize(far_sq_);
+            return;
+        }
+#endif
+        std::vector<double> host_tmp(std::max<std::size_t>(1, count(far_rect_)), 0.0);
+        LaConnector::pgemm('N', 'N', m, n_far, m, 1.0, host_accum_.data(), 1, 1, small_,
+                           host_u_q_.data(), 1, 1, far_rect_, 0.0, host_tmp.data(), 1, 1, far_rect_);
+        LaConnector::pgemm('T', 'N', n_far, n_far, m, 1.0, host_u_q_.data(), 1, 1, far_rect_,
+                           host_tmp.data(), 1, 1, far_rect_, 0.0, far_sq_out, 1, 1, far_sq_);
     }
 
     void end_real_unfold()

@@ -1693,6 +1693,10 @@ void G0W0::build_spacetime(
     direct_2d::SymPackedLayout wc_sym_layout;
     std::unique_ptr<DistributedAbfProjection> wc_unfold_proj;
     direct_2d::BlacsToGdlaWPlan wc_extract_plan;
+    bool far_w_split_active = false;
+    int far_w_split_rank = 0;
+    AtomicBasis atbasis_far_split;
+    direct_2d::BlacsToGdlaWPlan wc_far_extract_plan;
     const auto *tau_group = direct_2d::active_tau_group();
     const bool use_tau_group_gw =
         use_direct_2d_shrink_wc && tau_group != nullptr && tau_group->n_groups > 1;
@@ -2503,7 +2507,7 @@ void G0W0::build_spacetime(
                     100.0 * g10 / tot_pairs, 100.0 * g8 / tot_pairs,
                     100.0 * w_cnt / tot_pairs, w_cnt, std::size_t(natom) * natom);
             }
-            wc_extract_plan.set_active_pairs(std::move(w_mask));
+            if (!far_w_split_active) wc_extract_plan.set_active_pairs(std::move(w_mask));
         }
         if (use_atom_pair_Wc)
         {
@@ -2589,6 +2593,22 @@ void G0W0::build_spacetime(
             const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
             const std::size_t n_large = std::size_t(ld.m_loc()) * ld.n_loc();
             dtensor_map Wc_libri_tau;
+            dtensor_map w_far_libri_tau;
+            bool have_split_w_far = false;
+            const auto compute_split_w_far = [&]() {
+                if (!far_w_split_active) return;
+                const auto &fd = wc_unfold_proj->far_sq_desc();
+                const std::size_t n_far_sq = std::size_t(fd.m_loc()) * fd.n_loc();
+                auto far_sq = direct_2d::host_room<double>(std::max<std::size_t>(1, n_far_sq));
+                profiler.start("direct_wc_far_proj_gpu", "Direct GPU w_far = U_Q^T Wc_small U_Q");
+                wc_unfold_proj->compute_far_w_from_accum(far_sq.get());
+                profiler.stop("direct_wc_far_proj_gpu");
+                profiler.start("direct_wc_extract_gdla", "Direct 2D BLACS->LibGDLA Wc extract");
+                w_far_libri_tau = wc_far_extract_plan.extract_real_gamma(
+                    std::move(far_sq), fd.m_loc(), active_comm);
+                profiler.stop("direct_wc_extract_gdla");
+                have_split_w_far = true;
+            };
             const auto unfold_and_extract_panels = [&](bool use_upper_sym) {
                 std::vector<double *> pair_ptrs;
                 const auto ranges = wc_unfold_proj->panel_ranges();
@@ -2643,6 +2663,7 @@ void G0W0::build_spacetime(
                 wc_unfold_proj->begin_real_unfold_upper_half_diag(upper.get());
                 profiler.stop("direct_wc_unfold_gpu");
                 upper.reset();
+                compute_split_w_far();
                 unfold_and_extract_panels(true);
             }
             else if (use_direct_2d_shrink_wc_real && wc_unfold_proj->u_is_real())
@@ -2668,6 +2689,7 @@ void G0W0::build_spacetime(
                 wc_unfold_proj->begin_real_unfold(wc_small_proj.ptr());
                 profiler.stop("direct_wc_unfold_gpu");
                 wc_small_proj.clear();
+                compute_split_w_far();
                 unfold_and_extract_panels(false);
             }
             else
@@ -2759,6 +2781,9 @@ void G0W0::build_spacetime(
 #ifdef LIBRPA_USE_LIBGDLA
             if (wc_extract_plan.w_axes.empty())
                 gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
+            else if (have_split_w_far)
+                gdla_set_local_w_split(*gw_gdla, Wc_libri_tau, w_far_libri_tau,
+                                       far_w_split_rank, this->libri_threshold_Wc, 0);
             else
                 gdla_set_local_w(*gw_gdla, Wc_libri_tau, this->libri_threshold_Wc, 0);
 #endif
@@ -3119,7 +3144,49 @@ void G0W0::build_spacetime(
                         }
                     }
                     else if (gw_gdla)
+                    {
                         contract_signed(*gw_gdla, tau_gf_libri, sigc_posi_tau, sigc_nega_tau);
+                        if (use_direct_2d_shrink_wc && !far_w_split_active && wc_unfold_proj &&
+                            wc_unfold_proj->u_is_real() && !wc_extract_plan.w_axes.empty())
+                        {
+                            const char *split_env = std::getenv("LIBRPA_DIRECT_SPLIT_W");
+                            if (!split_env || std::atoi(split_env) != 0)
+                            {
+                                std::vector<std::pair<int, int>> near_pairs;
+                                std::map<int, std::vector<double>> atom_Q;
+                                if (gdla_query_far_w(*gw_gdla, far_w_split_rank, near_pairs, atom_Q, 0) &&
+                                    far_w_split_rank > 0)
+                                {
+                                    std::vector<std::uint8_t> near_mask(std::size_t(natom) * natom, 0);
+                                    for (const auto &[a, b] : near_pairs)
+                                        if (a >= 0 && a < natom && b >= 0 && b < natom)
+                                            near_mask[std::size_t(a) * natom + b] = 1;
+                                    std::vector<std::size_t> far_nbs(natom);
+                                    for (int a = 0; a < natom; ++a)
+                                        far_nbs[a] = std::min<std::size_t>(
+                                            atbasis_abf[a], static_cast<std::size_t>(far_w_split_rank));
+                                    atbasis_far_split.set(far_nbs);
+                                    profiler.start("direct_wc_far_setup", "Precompute U_Q = U * Q for split-W");
+                                    wc_unfold_proj->set_far_Q(*active_blacs_ptr, atbasis_abf,
+                                                              atbasis_far_split, atom_Q);
+                                    wc_far_extract_plan.init(*active_blacs_ptr,
+                                                             wc_unfold_proj->far_sq_desc(),
+                                                             atbasis_far_split);
+                                    wc_far_extract_plan.w_axes = wc_extract_plan.w_axes;
+                                    wc_extract_plan.set_active_pairs(std::move(near_mask));
+                                    far_w_split_active = true;
+                                    profiler.stop("direct_wc_far_setup");
+                                    printf_comm_root(
+                                        comm_h,
+                                        "Direct split-W active (rank=%d, near=%.1f%%, n_far=%zu): "
+                                        "unfolding near pairs only + direct U_Q^T Wc_small U_Q\n",
+                                        far_w_split_rank,
+                                        100.0 * double(near_pairs.size()) / std::max(1.0, double(natom) * natom),
+                                        atbasis_far_split.nb_total);
+                                }
+                            }
+                        }
+                    }
                     else
 #endif
                     for (auto t: taus)

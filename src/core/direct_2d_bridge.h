@@ -1119,14 +1119,33 @@ struct BlacsToGdlaWPlan
         {
             const int c0 = panels[p].first;
             const int c1 = panels[p].second;
-            int r_end = c1;
-            for (int a = 0; a < natom; ++a)
+            int r_end = 0;
+            if (active_pairs.empty())
             {
-                const int a0 = atom_global_off[a];
-                const int a1 = a0 + atom_nb[a];
-                if (a1 > c0 && a0 < c1 && a1 > r_end) r_end = a1;
+                r_end = c1;
+                for (int a = 0; a < natom; ++a)
+                {
+                    const int a0 = atom_global_off[a];
+                    const int a1 = a0 + atom_nb[a];
+                    if (a1 > c0 && a0 < c1 && a1 > r_end) r_end = a1;
+                }
             }
-            row_ends[p] = std::min(total_n, r_end);
+            else
+            {
+                for (int b = 0; b < natom; ++b)
+                {
+                    const int b0 = atom_global_off[b];
+                    const int b1 = b0 + atom_nb[b];
+                    if (b1 <= c0 || b0 >= c1) continue;
+                    for (int a = 0; a <= b; ++a)
+                    {
+                        if (!is_pair_active(a, b)) continue;
+                        const int a1 = atom_global_off[a] + atom_nb[a];
+                        if (a1 > r_end) r_end = a1;
+                    }
+                }
+            }
+            row_ends[p] = std::min(total_n, std::max(1, r_end));
         }
         return row_ends;
     }

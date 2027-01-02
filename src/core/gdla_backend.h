@@ -136,4 +136,37 @@ void gdla_set_local_w(Solver &solver, const Blocks &blocks, double threshold, lo
     solver.set_Ws(blocks, threshold);
 }
 
+// Query cached FarW rank, near atom-pair mask, and per-atom Q_I after the first superatom CWCG call.
+template <typename Solver>
+auto gdla_query_far_w(const Solver &solver, int &far_rank,
+                      std::vector<std::pair<int, int>> &near_pairs,
+                      std::map<int, std::vector<double>> &atom_Q, int)
+    -> decltype(solver.superatom_far_w_query(far_rank, near_pairs, atom_Q))
+{
+    return solver.superatom_far_w_query(far_rank, near_pairs, atom_Q);
+}
+
+template <typename Solver>
+bool gdla_query_far_w(const Solver &, int &, std::vector<std::pair<int, int>> &,
+                      std::map<int, std::vector<double>> &, long)
+{
+    return false;
+}
+
+// Set split local W: near_blocks holds only near atom pairs, far_blocks holds Q^T W Q.
+template <typename Solver, typename Blocks>
+auto gdla_set_local_w_split(Solver &solver, const Blocks &near_blocks, const Blocks &far_blocks,
+                            int far_rank, double threshold, int)
+    -> decltype(solver.set_local_superatom_Ws_split(near_blocks, far_blocks, far_rank, threshold))
+{
+    solver.set_local_superatom_Ws_split(near_blocks, far_blocks, far_rank, threshold);
+}
+
+template <typename Solver, typename Blocks>
+void gdla_set_local_w_split(Solver &solver, const Blocks &near_blocks, const Blocks &,
+                            int, double threshold, long)
+{
+    solver.set_Ws(near_blocks, threshold);
+}
+
 }  // namespace librpa_int
