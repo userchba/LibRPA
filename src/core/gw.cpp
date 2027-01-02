@@ -1607,7 +1607,8 @@ void G0W0::build_spacetime(
     std::map<double, std::map<Vector3_Order<int>, Matd>> *Wc_gamma_freq_R,
     [[maybe_unused]] bool use_gpu,
     std::map<double, std::map<Vector3_Order<int>, std::vector<double>>> *Wc_gamma_freq_sym_R,
-    std::function<void()> on_cs_consumed)
+    std::function<void()> on_cs_consumed,
+    std::shared_ptr<void> shared_superatom_cache)
 {
     using global::profiler;
     using global::lib_printf_root;
@@ -2175,7 +2176,19 @@ void G0W0::build_spacetime(
             if (!periodic_gdla && !use_input_sigc_symmetry && !use_gpu)
                 configure_gdla_cpu_panels(*gw_gdla, 0);
             gw_gdla->set_parallel(active_comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-            gw_gdla->set_Cs(use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri, this->libri_threshold_C);
+            bool adopted_superatom_cache = false;
+            if (!periodic_gdla && !use_input_sigc_symmetry && !use_tau_group_gw &&
+                shared_superatom_cache)
+            {
+                adopted_superatom_cache =
+                    gdla_adopt_superatom_cache(*gw_gdla, std::move(shared_superatom_cache), 0);
+                if (adopted_superatom_cache)
+                    printf_comm_root(comm_h,
+                                     "LibGDLA Gamma CWCG reusing shared superatom C cache from chi0\n");
+            }
+            if (!adopted_superatom_cache)
+                gw_gdla->set_Cs(use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri,
+                                this->libri_threshold_C);
             if (use_direct_2d_shrink_wc && !use_input_sigc_symmetry)
             {
                 wc_extract_plan.w_axes = gdla_w_axes(*gw_gdla, 0);
@@ -2333,24 +2346,32 @@ void G0W0::build_spacetime(
     if (use_b2_active_w_mask && natom > 0)
     {
         std::vector<std::uint8_t> cs_adj(std::size_t(natom) * natom, 0);
-        const auto &cs_src = use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri;
-        for (const auto &[I, rights] : cs_src)
+        bool got_cs_adj = false;
+#ifdef LIBRPA_USE_LIBGDLA
+        if (gw_gdla && gdla_superatom_c_adjacency(*gw_gdla, natom, cs_adj, 0))
+            got_cs_adj = true;
+#endif
+        if (!got_cs_adj)
         {
-            if (I < 0 || I >= natom) continue;
-            for (const auto &[JR, tensor] : rights)
+            const auto &cs_src = use_tau_group_gw ? tau_group->sub_Cs : LRI_Cs.data_libri;
+            for (const auto &[I, rights] : cs_src)
             {
-                const int K = JR.first;
-                if (K < 0 || K >= natom || tensor.empty()) continue;
-                if (tensor.norm(std::numeric_limits<double>::max()) > this->libri_threshold_C)
+                if (I < 0 || I >= natom) continue;
+                for (const auto &[JR, tensor] : rights)
                 {
-                    cs_adj[std::size_t(I) * natom + K] = 1;
-                    cs_adj[std::size_t(K) * natom + I] = 1;
+                    const int K = JR.first;
+                    if (K < 0 || K >= natom || tensor.empty()) continue;
+                    if (tensor.norm(std::numeric_limits<double>::max()) > this->libri_threshold_C)
+                    {
+                        cs_adj[std::size_t(I) * natom + K] = 1;
+                        cs_adj[std::size_t(K) * natom + I] = 1;
+                    }
                 }
             }
+            for (int I = 0; I < natom; ++I) cs_adj[std::size_t(I) * natom + I] = 1;
+            MPI_Allreduce(MPI_IN_PLACE, cs_adj.data(), static_cast<int>(cs_adj.size()),
+                          MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
         }
-        for (int I = 0; I < natom; ++I) cs_adj[std::size_t(I) * natom + I] = 1;
-        MPI_Allreduce(MPI_IN_PLACE, cs_adj.data(), static_cast<int>(cs_adj.size()),
-                      MPI_UNSIGNED_CHAR, MPI_BOR, active_comm);
         b2_nwords = (static_cast<std::size_t>(natom) + 63) / 64;
         b2_cs_bits.assign(static_cast<std::size_t>(natom) * b2_nwords, 0ULL);
         std::size_t cs_cnt = 0;

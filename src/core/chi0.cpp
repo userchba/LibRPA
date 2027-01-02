@@ -1099,7 +1099,9 @@ bool Chi0::wc_q_batch() const
 void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
                  const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
                  const AbfTransform &sinvS,
-                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma)
+                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma,
+                 std::function<void()> on_cs_consumed,
+                 std::shared_ptr<void> *out_superatom_cache)
 {
     using librpa_int::global::lib_printf;
 
@@ -1215,7 +1217,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
             }
         }
         build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, use_gpu,
-                               store_real_gamma);
+                               store_real_gamma, std::move(on_cs_consumed), out_superatom_cache);
     }
     else
     {
@@ -1359,7 +1361,9 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const AtomicBasis &abf_shrink,
                                    const AbfTransform &sinvS,
                                    const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
-                                   bool store_real_gamma)
+                                   bool store_real_gamma,
+                                   std::function<void()> on_cs_consumed,
+                                   std::shared_ptr<void> *out_superatom_cache)
 {
     const bool use_soc = mf.get_n_spinor() > 1;
    // int R_tau_size = Rlist_gf.size() * tfg_.size();
@@ -1378,7 +1382,9 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
         else
             build_chi0_q_space_time_LibRI_routing<double>(Cs, atpairs_ABF, abf_shrink, sinvS,
                                                           blacs_ctxt_h, request_gdla, use_gpu,
-                                                          store_real_gamma);
+                                                          store_real_gamma,
+                                                          std::move(on_cs_consumed),
+                                                          out_superatom_cache);
     }
     else if (routing == LIBRPA_ROUTING_RTAU)
     {
@@ -2388,7 +2394,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  const AbfTransform &sinvS,
                                                  const BlacsCtxtHandler &blacs_ctxt_h,
                                                  [[maybe_unused]] bool request_gdla,
-                                                 [[maybe_unused]] bool use_gpu, bool store_real_gamma)
+                                                 [[maybe_unused]] bool use_gpu, bool store_real_gamma,
+                                                 [[maybe_unused]] std::function<void()> on_cs_consumed,
+                                                 [[maybe_unused]] std::shared_ptr<void> *out_superatom_cache)
 {
     using global::profiler;
     using global::lib_printf;
@@ -2688,16 +2696,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             solver.set_Cs(use_tau_group_chi0 ? tau_group->sub_Cs : Cs.data_libri, libri_threshold_C);
         });
 
-    // Cs_libri.clear();
-    // librpa_int::utils::release_free_mem();
-    //
-    // if(mpi_comm_global_h.is_root())
-    // {
-    //     printf("After set Cs !!! \n");
-    //     librpa_int::utils::display_free_mem();
-    //     // printf("chi0_freq_q size: %d,  freq: %f, q:( %f, %f, %f )\n",chi0_wq.size(),freq, q.x,q.y,q.z );
-    // }
-    // cout << "Cs of rpa object set" << endl;
+#ifdef LIBRPA_USE_LIBGDLA
+    if constexpr (std::is_same_v<Tdata, double>)
+    {
+        if (out_superatom_cache != nullptr && !use_tau_group_chi0 && gdla_rpa &&
+            gdla_has_superatom_cache(*gdla_rpa, 0))
+        {
+            if (on_cs_consumed)
+            {
+                on_cs_consumed();
+                release_free_mem();
+            }
+        }
+    }
+#endif
     global::profiler.stop("chi0_libri_routing_set_cs");
 
     ArrayDesc desc_gf;
@@ -2825,9 +2837,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     zeros(direct_chi0_q_blacs[freq][qlist[0]]);
             }
             const std::size_t n_small = std::size_t(sd.m_loc()) * sd.n_loc();
-            if (real_direct_chi0)
-                direct_chi0_small_real.resize(std::max<std::size_t>(1, n_small));
-            else
+            if (!real_direct_chi0)
                 direct_chi0_small_cplx.resize(std::max<std::size_t>(1, n_small));
         }
         if (comm_h.is_root())
@@ -3235,7 +3245,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             for (const auto &freq : tfg.get_freq_nodes())
                                 direct_chi0_q_blacs_sym[freq][qlist[0]].assign(
                                     direct_chi0_sym_layout.packed_size, 0.0);
-                            direct_chi0_small_real.resize(std::max<std::size_t>(1, n_small));
                         }
                     }
 
@@ -3307,19 +3316,22 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             panel.reset();
                             global::profiler.stop("direct_chi0_2d_shrink_gpu");
                         }
-                        global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached real U)");
-                        direct_chi0_proj->finish_real_shrink(direct_chi0_small_real.data());
-                        global::profiler.stop("direct_chi0_2d_shrink_gpu");
-                        global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
-                        for (int ifreq = 0; ifreq < nfreq; ++ifreq)
                         {
-                            const double freq = tfg.get_freq_nodes()[ifreq];
-                            const double trans = tfg.get_costrans_t2f()(ifreq, it);
-                            direct_chi0_sym_layout.axpy_from_full(
-                                trans, direct_chi0_small_real.data(),
-                                direct_chi0_q_blacs_sym.at(freq).at(qlist[0]).data());
+                            auto small_real = direct_2d::host_room<double>(std::max<std::size_t>(1, n_small));
+                            global::profiler.start("direct_chi0_2d_shrink_gpu", "Direct GPU chi0 shrink (cached real U)");
+                            direct_chi0_proj->finish_real_shrink(small_real.get());
+                            global::profiler.stop("direct_chi0_2d_shrink_gpu");
+                            global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
+                            for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+                            {
+                                const double freq = tfg.get_freq_nodes()[ifreq];
+                                const double trans = tfg.get_costrans_t2f()(ifreq, it);
+                                direct_chi0_sym_layout.axpy_from_full(
+                                    trans, small_real.get(),
+                                    direct_chi0_q_blacs_sym.at(freq).at(qlist[0]).data());
+                            }
+                            global::profiler.stop("direct_chi0_2d_ft_tw");
                         }
-                        global::profiler.stop("direct_chi0_2d_ft_tw");
                     }
                 }
                 else
@@ -3536,6 +3548,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         direct_chi0_small_cplx.clear(); direct_chi0_small_cplx.shrink_to_fit();
         direct_chi0_proj.reset();
     }
+
+#ifdef LIBRPA_USE_LIBGDLA
+    if constexpr (std::is_same_v<Tdata, double>)
+    {
+        if (out_superatom_cache != nullptr && !use_tau_group_chi0 && gdla_rpa)
+            *out_superatom_cache = gdla_take_superatom_cache(*gdla_rpa, 0);
+    }
+#endif
 
     if (!use_shrink_chi || use_delayed_ft_shrink)
     {

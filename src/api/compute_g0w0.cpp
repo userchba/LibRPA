@@ -1037,11 +1037,49 @@ void librpa_int::api::build_gw_sigma_for_task(
     direct_2d::ScopedTauFreqGroup tau_group_guard(tau_group_ctx.get());
 #endif
 
-    profiler.start("chi0_build", "Build response function chi0");
-    chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
-               basis_aux_chi0, wc_range ? wc_range->u : sinvS_chi0, pds->blacs_h,
-               opts.use_gpu == LIBRPA_SWITCH_ON, !on_response);
-    profiler.stop("chi0_build");
+    std::shared_ptr<void> shared_superatom_cache;
+    bool cs_released_during_chi0 = false;
+    {
+        bool share_sa_env = true;
+        if (const char *env = std::getenv("LIBRPA_SHARE_SUPERATOM_CACHE"))
+            share_sa_env = std::atoi(env) != 0;
+        const std::size_t nat = pds->basis_aux.n_atoms;
+        const std::size_t n_full_blocks = nat * nat * pds->pbc.Rlist.size();
+        const bool sym_reduces_any =
+            (opts.use_symmetry_rpa == LIBRPA_SWITCH_ON || opts.use_symmetry_gw == LIBRPA_SWITCH_ON) &&
+            pds->symmetry_context.available &&
+            pds->symmetry_context.count_irreducible_blocks() < n_full_blocks;
+        const bool can_share_superatom_cache =
+            share_sa_env &&
+            global::dev_opts.release_consumed_g0w0_inputs &&
+            !chi0_export_requested && !on_response && !debug &&
+            routing == LIBRPA_ROUTING_LIBGDLA &&
+            opts.use_gpu == LIBRPA_SWITCH_ON &&
+            pds->comm_h.nprocs > 1 &&
+            (&cs_data_chi0 == &pds->cs_data) &&
+            (opts.libri_chi0_threshold_C == opts.libri_g0w0_threshold_C) &&
+            !sym_reduces_any &&
+            pds->pbc.klist_coul.size() == 1 && pds->pbc.Rlist.size() == 1 &&
+            pds->mf.get_n_kpoints() == 1 && pds->mf.get_n_spinor() == 1
+#ifdef LIBRPA_USE_LIBRI
+            && !tau_group_ctx
+#endif
+            ;
+        profiler.start("chi0_build", "Build response function chi0");
+        chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
+                   basis_aux_chi0, wc_range ? wc_range->u : sinvS_chi0, pds->blacs_h,
+                   opts.use_gpu == LIBRPA_SWITCH_ON, !on_response,
+                   can_share_superatom_cache
+                       ? std::function<void()>([&]() {
+                             pds->cs_data.clear();
+                             cs_released_during_chi0 = true;
+                             if (pds->comm_h.is_root())
+                                 lib_printf("Released consumed G0W0 Cs input after chi0 superatom cache setup\n");
+                         })
+                       : std::function<void()>{},
+                   can_share_superatom_cache ? &shared_superatom_cache : nullptr);
+        profiler.stop("chi0_build");
+    }
     if (export_bare_chi0) export_ds_chi0(*pds, opts, routing, LIBRPA_METHOD_SPACE_TIME);
     pds->comm_h.barrier();
     if (on_response) on_response(chi0.get_chi0_q());
@@ -1350,13 +1388,14 @@ void librpa_int::api::build_gw_sigma_for_task(
         have_real_Wc ? &Wc_gamma_freq_R : nullptr,
         opts.use_gpu == LIBRPA_SWITCH_ON,
         have_real_sym_Wc ? &Wc_gamma_freq_sym_R : nullptr,
-        release_cs_after_setup
+        (release_cs_after_setup && !cs_released_during_chi0)
             ? std::function<void()>([&]() {
                   pds->cs_data.clear();
                   if (pds->comm_h.is_root())
                       lib_printf("Released consumed G0W0 Cs input after self-energy solver setup\n");
               })
-            : std::function<void()>{});
+            : std::function<void()>{},
+        std::move(shared_superatom_cache));
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 

@@ -5,6 +5,7 @@
 #pragma once
 #include <complex>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -89,7 +90,9 @@ private:
                                  const AtomicBasis &abf_Cs,
                                  const AbfTransform &sinvS,
                                  const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
-                                 bool store_real_gamma);
+                                 bool store_real_gamma,
+                                 std::function<void()> on_cs_consumed = {},
+                                 std::shared_ptr<void> *out_superatom_cache = nullptr);
 
     // NOTE: the following three methods could be converted to static functions in chi0.cpp
     void build_chi0_q_space_time_atom_pair_routing(const Cs_LRI &Cs,
@@ -102,7 +105,9 @@ private:
                                                const AtomicBasis &abf_Cs,
                                                const AbfTransform &sinvS,
                                                const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla,
-                                               bool use_gpu, bool store_real_gamma);
+                                               bool use_gpu, bool store_real_gamma,
+                                               std::function<void()> on_cs_consumed = {},
+                                               std::shared_ptr<void> *out_superatom_cache = nullptr);
 
     //! Internal procedure to compute chi0_q in the conventional method, i.e. in frequency domain and reciprocal space
     void build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI &Cs,
@@ -170,7 +175,9 @@ public:
                const AtomicBasis &abf_Cs,
                const AbfTransform &sinvS,
                const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu = false,
-               bool store_real_gamma = false);
+               bool store_real_gamma = false,
+               std::function<void()> on_cs_consumed = {},
+               std::shared_ptr<void> *out_superatom_cache = nullptr);
     //! The optional real Gamma storage is for a consuming Wc calculation.
     //! Other builds keep the complex map contract used by RPA and cRPA.
     const Chi0QMap &get_chi0_q() const { return chi0_q; }

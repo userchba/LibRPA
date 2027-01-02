@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -9,6 +11,9 @@
 
 #include "pbc.h"
 
+#if __has_include(<gdla/contractions/detail/AtomPair_Device.h>)
+#include <gdla/contractions/detail/AtomPair_Device.h>
+#endif
 #if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
 #include <gdla/contractions/periodic_chi0.hpp>
 #endif
@@ -167,6 +172,66 @@ void gdla_set_local_w_split(Solver &solver, const Blocks &near_blocks, const Blo
                             int, double threshold, long)
 {
     solver.set_Ws(near_blocks, threshold);
+}
+
+// Check / transfer / adopt SuperAtomCache between Gamma chi0 and GW solvers.
+template <typename Solver>
+auto gdla_has_superatom_cache(const Solver &solver, int)
+    -> decltype(solver.has_superatom_cache())
+{
+    return solver.has_superatom_cache();
+}
+
+template <typename Solver>
+bool gdla_has_superatom_cache(const Solver &, long)
+{
+    return false;
+}
+
+template <typename Solver>
+auto gdla_take_superatom_cache(Solver &solver, int)
+    -> decltype(solver.take_superatom_cache(), std::shared_ptr<void>{})
+{
+    return std::shared_ptr<void>(solver.take_superatom_cache());
+}
+
+template <typename Solver>
+std::shared_ptr<void> gdla_take_superatom_cache(Solver &, long)
+{
+    return {};
+}
+
+#if __has_include(<gdla/contractions/detail/AtomPair_Device.h>)
+template <typename Solver>
+auto gdla_adopt_superatom_cache(Solver &solver, std::shared_ptr<void> cache, int)
+    -> decltype(solver.adopt_superatom_cache(
+        std::static_pointer_cast<gdla::contractions::detail::Pair2D::SuperAtomCoefficients>(
+            std::move(cache))))
+{
+    return solver.adopt_superatom_cache(
+        std::static_pointer_cast<gdla::contractions::detail::Pair2D::SuperAtomCoefficients>(
+            std::move(cache)));
+}
+#endif
+
+template <typename Solver>
+bool gdla_adopt_superatom_cache(Solver &, std::shared_ptr<void>, long)
+{
+    return false;
+}
+
+template <typename Solver>
+auto gdla_superatom_c_adjacency(const Solver &solver, int natom,
+                                std::vector<std::uint8_t> &adj, int)
+    -> decltype(solver.superatom_c_adjacency(natom, adj))
+{
+    return solver.superatom_c_adjacency(natom, adj);
+}
+
+template <typename Solver>
+bool gdla_superatom_c_adjacency(const Solver &, int, std::vector<std::uint8_t> &, long)
+{
+    return false;
 }
 
 }  // namespace librpa_int
