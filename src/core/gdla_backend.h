@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -9,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "abf_transform.h"
+#include "atomic_basis.h"
 #include "pbc.h"
 
 #if __has_include(<gdla/contractions/detail/AtomPair_Device.h>)
@@ -230,6 +233,106 @@ auto gdla_superatom_c_adjacency(const Solver &solver, int natom,
 
 template <typename Solver>
 bool gdla_superatom_c_adjacency(const Solver &, int, std::vector<std::uint8_t> &, long)
+{
+    return false;
+}
+
+#if __has_include(<gdla/contractions/detail/AtomPair_Device.h>)
+template <typename Solver>
+auto gdla_build_sparse_u(Solver &solver, const BlacsCtxtHandler &blacs_h,
+                         const AbfTransform &sinvS, const Vector3_Order<double> &q,
+                         const AtomicBasis &basis_large, double *out_density, int)
+    -> decltype(solver.try_build_superatom_sparse_u(
+        std::declval<const gdla::contractions::detail::Pair2D::SparseUInput &>(), out_density))
+{
+    if (!sinvS.has_sparse_real(q)) return false;
+    const auto &tile = sinvS.sparse_real_tiles.at(q);
+    gdla::contractions::detail::Pair2D::SparseUInput in;
+    in.n_small = sinvS.desc.m();
+    in.n_large = sinvS.desc.n();
+    in.mb = sinvS.desc.mb();
+    in.nb = sinvS.desc.nb();
+    in.m_loc = tile.m_loc;
+    in.n_loc = tile.n_loc;
+    in.nprows = blacs_h.nprows;
+    in.npcols = blacs_h.npcols;
+    in.myprow = blacs_h.myprow;
+    in.mypcol = blacs_h.mypcol;
+    for (std::size_t a = 0; a < basis_large.n_atoms; ++a)
+    {
+        in.atom_large_range[static_cast<int>(a)] = {
+            static_cast<int>(basis_large.get_part_range()[a]),
+            static_cast<int>(basis_large[a])};
+    }
+    in.col_ptr = tile.col_ptr.data();
+    in.row_idx = tile.row_idx.data();
+    in.values = tile.values.data();
+    return solver.try_build_superatom_sparse_u(in, out_density);
+}
+#endif
+
+template <typename Solver>
+bool gdla_build_sparse_u(Solver &, const BlacsCtxtHandler &, const AbfTransform &,
+                         const Vector3_Order<double> &, const AtomicBasis &, double *, long)
+{
+    return false;
+}
+
+template <typename Solver>
+auto gdla_release_sparse_u(Solver &solver, int)
+    -> decltype(solver.release_superatom_sparse_u(), void())
+{
+    solver.release_superatom_sparse_u();
+}
+
+template <typename Solver>
+void gdla_release_sparse_u(Solver &, long)
+{
+}
+
+template <typename Solver>
+auto gdla_chi0_shrink_blacs(Solver &solver, double factor, double *chi0_small_out, int lld_out, int)
+    -> decltype(solver.try_cal_chi0s_shrink_blacs(factor, chi0_small_out, lld_out))
+{
+    return solver.try_cal_chi0s_shrink_blacs(factor, chi0_small_out, lld_out);
+}
+
+template <typename Solver>
+bool gdla_chi0_shrink_blacs(Solver &, double, double *, int, long)
+{
+    return false;
+}
+
+template <typename Solver, typename Blocks>
+auto gdla_set_local_w_far_only(Solver &solver, const Blocks &far_blocks,
+                               int far_rank, double threshold, int)
+    -> decltype(solver.set_local_superatom_Ws_far_only(far_blocks, far_rank, threshold))
+{
+    solver.set_local_superatom_Ws_far_only(far_blocks, far_rank, threshold);
+}
+
+template <typename Solver, typename Blocks>
+void gdla_set_local_w_far_only(Solver &, const Blocks &, int, double, long)
+{
+}
+
+template <typename Solver, typename Result>
+auto gdla_try_paired_sigmas_from_small_w(Solver &solver, const double *w_small_ptr, int lld_s,
+                                         bool w_small_on_device, bool symmetric_w,
+                                         const std::array<std::string, 2> &signs, Result &result,
+                                         const std::function<void()> &on_w_small_consumed, int)
+    -> decltype(solver.try_cal_Sigmas_pair_from_small_w(w_small_ptr, lld_s, w_small_on_device,
+                                                        symmetric_w, signs, result,
+                                                        on_w_small_consumed))
+{
+    return solver.try_cal_Sigmas_pair_from_small_w(w_small_ptr, lld_s, w_small_on_device,
+                                                   symmetric_w, signs, result, on_w_small_consumed);
+}
+
+template <typename Solver, typename Result>
+bool gdla_try_paired_sigmas_from_small_w(Solver &, const double *, int, bool, bool,
+                                         const std::array<std::string, 2> &, Result &,
+                                         const std::function<void()> &, long)
 {
     return false;
 }

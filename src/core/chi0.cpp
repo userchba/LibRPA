@@ -2805,6 +2805,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         std::map<double, std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>>>;
     std::shared_ptr<SparseGammaChi0FreqMap> sparse_chi0_freq_map;
     bool real_direct_chi0 = false;
+    bool use_gdla_sparse_u_chi0 = false;
+    double gdla_sparse_u_chi0_dens = 1.0;
     bool sparse_stream_decided = false;
     bool use_sparse_freq_stream = false;
     std::vector<double> direct_chi0_small_real;
@@ -2815,8 +2817,26 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             active_blacs_h, abf_Cs.nb_total, sinvS.desc.m(),
             use_gpu || gpu_q_batch());
         direct_chi0_proj->set_U(sinvS, qlist[0]);
-        direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         real_direct_chi0 = std::is_same_v<Tdata, double> && direct_chi0_proj->u_is_real();
+#ifdef LIBRPA_USE_LIBGDLA
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            const char *su_env = std::getenv("LIBRPA_SPARSE_BLOCK_U");
+            const bool allow_su = (!su_env || std::atoi(su_env) != 0);
+            if (allow_su && real_direct_chi0 && !use_tau_group_chi0 && gdla_rpa &&
+                direct_chi0_proj->on_device() && direct_chi0_proj->u_is_sparse())
+            {
+                if (gdla_build_sparse_u(*gdla_rpa, active_blacs_h, sinvS, qlist[0],
+                                        abf_Cs, &gdla_sparse_u_chi0_dens, 0))
+                {
+                    use_gdla_sparse_u_chi0 = true;
+                    direct_chi0_proj->disable_dense_device_u();
+                }
+            }
+        }
+#endif
+        if (!use_gdla_sparse_u_chi0)
+            direct_chi0_scatter.init(active_blacs_h, direct_chi0_proj->large(), abf_Cs);
         const auto &sd = direct_chi0_proj->small();
         if (real_direct_chi0) direct_chi0_sym_layout.init(sd);
         const auto zeros = [&](auto &mat)
@@ -2824,7 +2844,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             mat = init_local_mat<std::decay_t<decltype(*mat.ptr())>>(sd, MAJOR::COL);
             mat.zero_out();
         };
-        const bool can_sparse_stream = real_direct_chi0 && !use_tau_group_chi0;
+        const bool can_sparse_stream = real_direct_chi0 && !use_tau_group_chi0 && !use_gdla_sparse_u_chi0;
         if (!can_sparse_stream)
         {
             sparse_stream_decided = true;
@@ -2841,9 +2861,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 direct_chi0_small_cplx.resize(std::max<std::size_t>(1, n_small));
         }
         if (comm_h.is_root())
-            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d sparse_U=%d ephem_dU=%d large=%d small=%d panels=%zu\n",
+            lib_printf("Direct 2D BLACS chi0 shrink enabled: GPU=%d real_U=%d sparse_U=%d gdla_sparse_U=%d(dens=%.2f%%) ephem_dU=%d large=%d small=%d panels=%zu\n",
                        int(direct_chi0_proj->on_device()), int(direct_chi0_proj->u_is_real()),
-                       int(direct_chi0_proj->u_is_sparse()), int(direct_chi0_proj->u_device_ephemeral()),
+                       int(direct_chi0_proj->u_is_sparse()), int(use_gdla_sparse_u_chi0),
+                       100.0 * gdla_sparse_u_chi0_dens, int(direct_chi0_proj->u_device_ephemeral()),
                        as_int(abf_Cs.nb_total), sinvS.desc.m(), direct_chi0_proj->panels().size());
     }
     else if (use_shrink_chi && sinvS.desc.m() != as_int(atbasis_abf.nb_total))
@@ -2861,6 +2882,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::clock_t cpu_clock_start_isp_tau = clock();
             double wtime_start_isp_tau = omp_get_wtime();
             std::array<bool, 2> paired_spin{};
+            bool gdla_chi0_shrunk = false;
 #ifdef LIBRPA_USE_LIBGDLA
             Chi0CollectMap<Tdata> pending_bubble;
 #endif
@@ -3115,8 +3137,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
                     bool calculated = false;
 #ifdef LIBRPA_USE_LIBGDLA
+                    // Full-VRAM GPU-direct sparse-U shrink computes chi0 and shrinks U * chi0 * U^T
+                    // inside LibGDLA without ever forming host chi0_large.
+                    if (use_gdla_sparse_u_chi0 && gdla_rpa)
+                    {
+                        const auto &sd_desc = direct_chi0_proj->small();
+                        const std::size_t n_small = std::size_t(sd_desc.m_loc()) * sd_desc.n_loc();
+                        const double spin_factor = 2.0 / mf.get_n_spins();
+                        direct_chi0_small_real.resize(std::max<std::size_t>(1, n_small));
+                        calculated = gdla_chi0_shrink_blacs(
+                            *gdla_rpa, spin_factor, direct_chi0_small_real.data(),
+                            std::max(1, sd_desc.lld()), 0);
+                        gdla_chi0_shrunk = calculated;
+                    }
                     // The 2D scatter takes the upper atom blocks from any rank.
-                    if (use_direct_2d_shrink_chi0 && gdla_rpa)
+                    if (!calculated && use_direct_2d_shrink_chi0 && gdla_rpa)
                         calculated = gdla_chi0_local_upper(*gdla_rpa, 0);
                     if constexpr (std::is_same_v<Tdata, std::complex<double>>)
                     {
@@ -3235,7 +3270,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                        sparse_bytes / (1024.0 * 1024.0 * 1024.0),
                                        dense_bytes / (1024.0 * 1024.0 * 1024.0),
                                        use_sparse_freq_stream ? "sparse_freq_stream" : "dense_range_sym");
-                        if (use_sparse_freq_stream)
+                        if (gdla_chi0_shrunk)
+                    {
+                        global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
+                        for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+                        {
+                            const double freq = tfg.get_freq_nodes()[ifreq];
+                            const double trans = tfg.get_costrans_t2f()(ifreq, it);
+                            direct_chi0_sym_layout.axpy_from_full(
+                                trans, direct_chi0_small_real.data(),
+                                direct_chi0_q_blacs_sym.at(freq).at(qlist[0]).data());
+                        }
+                        global::profiler.stop("direct_chi0_2d_ft_tw");
+                    }
+                    else if (use_sparse_freq_stream)
                         {
                             sparse_chi0_freq_map = std::make_shared<SparseGammaChi0FreqMap>();
                             for (const auto &freq : tfg.get_freq_nodes()) (*sparse_chi0_freq_map)[freq];
@@ -3248,7 +3296,20 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         }
                     }
 
-                    if (use_sparse_freq_stream)
+                    if (gdla_chi0_shrunk)
+                    {
+                        global::profiler.start("direct_chi0_2d_ft_tw", "Direct 2D BLACS chi0 CT(t->w)");
+                        for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+                        {
+                            const double freq = tfg.get_freq_nodes()[ifreq];
+                            const double trans = tfg.get_costrans_t2f()(ifreq, it);
+                            direct_chi0_sym_layout.axpy_from_full(
+                                trans, direct_chi0_small_real.data(),
+                                direct_chi0_q_blacs_sym.at(freq).at(qlist[0]).data());
+                        }
+                        global::profiler.stop("direct_chi0_2d_ft_tw");
+                    }
+                    else if (use_sparse_freq_stream)
                     {
                         if constexpr (std::is_same_v<Tdata, double>)
                         {
@@ -3552,6 +3613,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #ifdef LIBRPA_USE_LIBGDLA
     if constexpr (std::is_same_v<Tdata, double>)
     {
+        if (gdla_rpa) gdla_release_sparse_u(*gdla_rpa, 0);
         if (out_superatom_cache != nullptr && !use_tau_group_chi0 && gdla_rpa)
             *out_superatom_cache = gdla_take_superatom_cache(*gdla_rpa, 0);
     }

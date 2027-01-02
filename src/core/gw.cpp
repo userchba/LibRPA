@@ -1698,6 +1698,8 @@ void G0W0::build_spacetime(
     int far_w_split_rank = 0;
     AtomicBasis atbasis_far_split;
     direct_2d::BlacsToGdlaWPlan wc_far_extract_plan;
+    bool use_gdla_sparse_u_wc = false;
+    double gdla_sparse_u_wc_dens = 1.0;
     const auto *tau_group = direct_2d::active_tau_group();
     const bool use_tau_group_gw =
         use_direct_2d_shrink_wc && tau_group != nullptr && tau_group->n_groups > 1;
@@ -2194,6 +2196,25 @@ void G0W0::build_spacetime(
                 wc_extract_plan.w_axes = gdla_w_axes(*gw_gdla, 0);
                 if (!wc_extract_plan.w_axes.empty())
                     printf_comm_root(comm_h, "LibGDLA Wc routed directly to superatom owners\n");
+                const char *su_env = std::getenv("LIBRPA_SPARSE_BLOCK_U");
+                const bool allow_su = (!su_env || std::atoi(su_env) != 0);
+                if (allow_su && !periodic_gdla && !use_tau_group_gw &&
+                    (use_direct_2d_shrink_wc_sym || use_direct_2d_shrink_wc_real) &&
+                    wc_unfold_proj && wc_unfold_proj->on_device() &&
+                    wc_unfold_proj->u_is_real() && wc_unfold_proj->u_is_sparse() &&
+                    sinvS != nullptr && basis_aux_unfold != nullptr)
+                {
+                    if (gdla_build_sparse_u(*gw_gdla, *active_blacs_ptr, *sinvS, pbc.klist_coul[0],
+                                            *basis_aux_unfold, &gdla_sparse_u_wc_dens, 0))
+                    {
+                        use_gdla_sparse_u_wc = true;
+                        wc_unfold_proj->disable_dense_device_u();
+                        printf_comm_root(
+                            comm_h,
+                            "LibGDLA GPU-direct sparse-U Wc unfold enabled (dens=%.2f%%)\n",
+                            100.0 * gdla_sparse_u_wc_dens);
+                    }
+                }
             }
             printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks, groups=%d)\n",
                              periodic_gdla ? "periodic" : "Gamma",
@@ -2582,6 +2603,9 @@ void G0W0::build_spacetime(
         profiler.start("g0w0_setup_wc_set_Ws", LIBRPA_VERBOSE_DEBUG);
 #ifdef LIBRPA_USE_LIBGDLA
         bool real_wc = false;
+        const double *gdla_w_small_dev = nullptr;
+        int gdla_w_small_lld = 1;
+        bool gdla_w_small_sym = false;
 #endif
         size_t n_obj_wc_libri = 0;
         if (use_complex_tensor)
@@ -2631,6 +2655,15 @@ void G0W0::build_spacetime(
                 have_split_w_far = true;
             };
             const auto unfold_and_extract_panels = [&](bool use_upper_sym) {
+                if (use_gdla_sparse_u_wc)
+                {
+#ifdef LIBRPA_USE_LIBGDLA
+                    gdla_w_small_dev = wc_unfold_proj->device_accum_ptr();
+                    gdla_w_small_lld = std::max(1, sd.lld());
+                    gdla_w_small_sym = use_upper_sym;
+#endif
+                    return;
+                }
                 std::vector<double *> pair_ptrs;
                 const auto ranges = wc_unfold_proj->panel_ranges();
                 const auto &panels = wc_unfold_proj->panels();
@@ -2800,7 +2833,15 @@ void G0W0::build_spacetime(
             profiler.stop("direct_wc_unfold_stream");
             for (const auto &w : Wc_libri_tau) n_obj_wc_libri += w.second.size();
 #ifdef LIBRPA_USE_LIBGDLA
-            if (wc_extract_plan.w_axes.empty())
+            if (use_gdla_sparse_u_wc)
+            {
+                if (have_split_w_far)
+                    gdla_set_local_w_far_only(*gw_gdla, w_far_libri_tau,
+                                              far_w_split_rank, this->libri_threshold_Wc, 0);
+                else
+                    gw_gdla->free_Ws();
+            }
+            else if (wc_extract_plan.w_axes.empty())
                 gw_gdla->set_Ws(Wc_libri_tau, this->libri_threshold_Wc);
             else if (have_split_w_far)
                 gdla_set_local_w_split(*gw_gdla, Wc_libri_tau, w_far_libri_tau,
@@ -3099,7 +3140,27 @@ void G0W0::build_spacetime(
                         std::array<Blocks, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
                         // The backend can share C^T W across signs when their screened G layouts match.
-                        const bool paired = try_gdla_paired_sigmas(solver, signs, sigma, 0);
+                        bool paired = false;
+                        if constexpr (std::is_same_v<Blocks, dtensor_map>)
+                        {
+                            if (use_gdla_sparse_u_wc && gdla_w_small_dev != nullptr)
+                            {
+                                const bool last_spin = (ispin + 1 == mf.get_n_spins());
+                                std::function<void()> on_consumed;
+                                if (last_spin)
+                                {
+                                    on_consumed = [&]() {
+                                        wc_unfold_proj->end_real_unfold();
+                                        gdla_w_small_dev = nullptr;
+                                    };
+                                }
+                                paired = gdla_try_paired_sigmas_from_small_w(
+                                    solver, gdla_w_small_dev, gdla_w_small_lld,
+                                    /*w_small_on_device=*/true, gdla_w_small_sym,
+                                    signs, sigma, on_consumed, 0);
+                            }
+                        }
+                        if (!paired) paired = try_gdla_paired_sigmas(solver, signs, sigma, 0);
                         if (paired)
                             log_gdla_profile(solver, ispin + 1, itau + 1, "both", 0);
                         else
@@ -3441,6 +3502,11 @@ void G0W0::build_spacetime(
         }
         global::profiler.start("g0w0_build_spacetime_free_Ws");
 #ifdef LIBRPA_USE_LIBGDLA
+        if (use_gdla_sparse_u_wc && gdla_w_small_dev != nullptr && wc_unfold_proj)
+        {
+            wc_unfold_proj->end_real_unfold();
+            gdla_w_small_dev = nullptr;
+        }
         if (gw_gdla_cplx)
             gw_gdla_cplx->free_Ws();
         else if (gw_gdla)

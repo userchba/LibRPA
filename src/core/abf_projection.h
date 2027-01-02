@@ -344,6 +344,21 @@ public:
     bool u_is_real() const { return u_is_real_; }
     bool u_is_sparse() const { return sparse_u_ptr_ != nullptr; }
     bool u_device_ephemeral() const { return sparse_u_ptr_ != nullptr && sparse_use_device_u_; }
+    void disable_dense_device_u()
+    {
+        sparse_use_device_u_ = false;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        device_u_.reset();
+#endif
+    }
+    const double *device_accum_ptr() const
+    {
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        return (on_device() && device_accum_) ? device_accum_->data() : nullptr;
+#else
+        return nullptr;
+#endif
+    }
 
     // Collective on the grid of u, which can be larger than the grid of this object.
     void set_U(const AbfTransform &u, const Vector3_Order<double> &q)
